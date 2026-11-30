@@ -80,7 +80,18 @@ export function EtradeConnect({ status }: { status?: AuthStatus | null }) {
       setStartedAt(Date.now());
       setNow(Date.now());
       setVerifier("");
-      window.open(url, "_blank", "noopener,noreferrer");
+      // A plain tab, with no window-feature string.
+      //
+      // This was window.open(url, "_blank", "noopener,noreferrer"). Passing a
+      // feature string at all invites Chrome to treat the result as a popup
+      // rather than a tab, and noreferrer strips the Referer from the
+      // navigation that begins E*TRADE's own logon round trip. Neither is
+      // needed — we do not use the opener handle — and both are variables in a
+      // flow that stopped working without anybody changing it, around the time
+      // a Chrome update was sitting in the toolbar waiting to be relaunched.
+      // Removing what we do not need costs nothing and leaves one fewer thing
+      // between the click and the consent page.
+      window.open(url, "_blank");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Could not reach E*TRADE", { duration: 20000 });
     } finally {
