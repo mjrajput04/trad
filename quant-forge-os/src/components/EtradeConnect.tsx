@@ -34,6 +34,12 @@ export function EtradeConnect({ status }: { status?: AuthStatus | null }) {
   const [busy, setBusy] = useState(false);
   // Whether step 0 has been taken. Kept per browser, because the thing it
   // stands for — a live etrade.com session — is per browser too.
+  // Step 0 is advice, not a gate. It was briefly a gate, on the theory that the
+  // approval link was being spent inside the E*TRADE login — and the trader then
+  // produced a screenshot of themselves fully signed in, on the account
+  // dashboard, with the newest token, meeting the same banner. The theory was
+  // wrong, so the lock built on it is gone. Signing in first still costs nothing
+  // and removes one variable, which is all it was ever worth.
   const [signedIn, setSignedIn] = useState<boolean>(() => {
     try {
       return sessionStorage.getItem("nova_etrade_signed_in") === "1";
@@ -143,26 +149,12 @@ export function EtradeConnect({ status }: { status?: AuthStatus | null }) {
 
       <button
         onClick={begin}
-        disabled={busy || !signedIn}
-        title={signedIn ? undefined : "Take step 0 first — the approval link dies during the E*TRADE login"}
+        disabled={busy}
         className="mt-2.5 w-full h-10 rounded-lg bg-primary/15 text-primary text-xs font-semibold hover:bg-primary/25 transition inline-flex items-center justify-center gap-2 disabled:opacity-50"
       >
         {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ExternalLink className="h-3.5 w-3.5" />}
         {linkDead ? "1 — Start again on E*TRADE" : "1 — Authorise on E*TRADE"}
       </button>
-
-      {!signedIn && (
-        <div className="mt-2 rounded-md bg-surface-2 text-[11px] leading-relaxed px-2.5 py-2 text-muted-foreground">
-          Step 1 unlocks once step 0 is taken. This is not box-ticking: E*TRADE sends the approval
-          page through its own login, and the approval link is already spent by the time a password
-          and a one-time code have been typed — which is the "logon delay" in their error. Every
-          authorisation that has worked here finished in under half a minute, and every one that
-          failed went through a login first.{" "}
-          <button onClick={markSignedIn} className="text-primary underline">
-            I am already signed in to E*TRADE
-          </button>
-        </div>
-      )}
 
       {authorizeUrl && !linkDead && (
         <>
