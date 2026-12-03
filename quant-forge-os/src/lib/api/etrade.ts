@@ -594,12 +594,14 @@ export interface PlaceOrderParams {
   orderType: "MKT" | "LMT" | "STP" | "MIT";
   /** Limit price (LMT) or trigger price (STP / MIT). */
   price?: number;
-  /** Optional bracket: fixed stop-loss trigger for the opposite side. */
+  /** Optional bracket: fixed stop-loss trigger for the opposite side: below entry
+   *  for a BUY, above it for a SELL (short). */
   stopLoss?: number;
   /** Optional bracket: TRAILING stop-loss as a percent. Placed as a real broker-held
    *  TRAILING_STOP_PRCT order once the entry fills. Takes precedence over stopLoss. */
   trailingStopPct?: number;
-  /** Optional bracket: take-profit limit for the opposite side. */
+  /** Optional bracket: take-profit limit for the opposite side: above entry for a
+   *  BUY, below it for a SELL (short). */
   takeProfit?: number;
   tif?: "DAY" | "GTC";
   /** Allow execution outside regular hours. LIMIT only — E*TRADE, like IBKR, rejects
@@ -620,6 +622,22 @@ export async function placeOrder(params: PlaceOrderParams) {
   if (orderType !== "MKT" && !price) throw new Error(`${orderType} orders need a price`);
   if (params.outsideRth && orderType === "MKT") {
     throw new Error("Market orders are not accepted outside regular hours — use a limit order");
+  }
+
+  // A bracket's children must sit on the correct sides of the entry: a buy's
+  // stop below and target above, a short's stop above and target below. An
+  // inverted pair would fill the "stop" immediately on entry. Same guard, same
+  // messages as the IBKR layer: the broker layer is the last line before real
+  // money, whoever the caller is.
+  {
+    const ref = orderType !== "MKT" ? price ?? 0 : 0;
+    const longSide = side === "BUY";
+    if (stopLoss && takeProfit && (longSide ? stopLoss >= takeProfit : stopLoss <= takeProfit))
+      throw new Error(`Bracket inverted for a ${longSide ? "buy" : "short"}: stop ${stopLoss} vs target ${takeProfit}`);
+    if (ref > 0 && stopLoss && (longSide ? stopLoss >= ref : stopLoss <= ref))
+      throw new Error(`Stop ${stopLoss} is on the wrong side of the ${longSide ? "buy" : "short"} entry ${ref}`);
+    if (ref > 0 && takeProfit && (longSide ? takeProfit <= ref : takeProfit >= ref))
+      throw new Error(`Target ${takeProfit} is on the wrong side of the ${longSide ? "buy" : "short"} entry ${ref}`);
   }
 
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
@@ -672,6 +690,10 @@ export async function placeOrder(params: PlaceOrderParams) {
 
   // Brackets: the stop (or trailing stop) becomes a REAL broker order once the entry fills;
   // the take-profit is watched by the proxy. See oco-watcher.cjs for why that split.
+  // For a SELL_SHORT entry the stop sits ABOVE and the target BELOW; the proxy must
+  // place the stop as BUY_TO_COVER and watch the target as a buy-back. The app guards
+  // the orientation above; the proxy's handling of a short bracket is verified
+  // server-side, not here.
   if (trailingStopPct || stopLoss || takeProfit) {
     spec.bracket = {
       ...(trailingStopPct ? { trailingPercent: trailingStopPct } : {}),

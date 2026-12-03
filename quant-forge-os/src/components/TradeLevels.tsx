@@ -14,19 +14,23 @@ export function Level({ label, value, sub, tone }: { label: string; value: numbe
 }
 
 // Live position of the current price between Stop (left/red) and Target
-// (right/green), with Entry marked. The dot animates as the price ticks, so you
+// (right/green), with Entry marked. For a short the price axis is mirrored so
+// profit still reads to the right. The dot animates as the price ticks, so you
 // can see at a glance whether it's heading to target (profit) or stop (loss).
-export function LevelBar({ entry, target, stop, now }: { entry: number; target: number; stop: number; now?: number }) {
-  const lo = Math.min(stop, target);
-  const hi = Math.max(stop, target);
-  const span = hi - lo || 1;
+// `side` defaults to LONG so callers without it (the F&O page) render as before.
+export function LevelBar({ entry, target, stop, now, side = "LONG" }: { entry: number; target: number; stop: number; now?: number; side?: "LONG" | "SHORT" }) {
+  const dir = side === "SHORT" ? -1 : 1;
+  const lo = Math.min(stop, target), hi = Math.max(stop, target), span = hi - lo || 1;
   const clamp = (p: number) => Math.max(0, Math.min(100, p));
-  const pos = (v: number) => clamp(((v - lo) / span) * 100);
+  // Price axis runs left→right for a long and is MIRRORED for a short, so the
+  // stop is always the red left end and the target the green right end, and
+  // the dot moves right as the trade works whichever way the price goes.
+  const pos = (v: number) => clamp(((dir > 0 ? v - lo : hi - v) / span) * 100);
   const entryPos = pos(entry);
   const nowPos = now != null ? pos(now) : null;
-  const inProfit = now != null && now >= entry;
-  const toTarget = target !== entry ? (((now ?? entry) - entry) / (target - entry)) * 100 : 0;
-  const toStop = entry !== stop ? ((entry - (now ?? entry)) / (entry - stop)) * 100 : 0;
+  const inProfit = now != null && dir * (now - entry) >= 0;
+  const toTarget = target !== entry ? (dir * ((now ?? entry) - entry) / Math.abs(target - entry)) * 100 : 0;
+  const toStop = entry !== stop ? (dir * (entry - (now ?? entry)) / Math.abs(entry - stop)) * 100 : 0;
   return (
     <div>
       <div className="relative h-2 rounded-full bg-surface-2">
@@ -42,6 +46,7 @@ export function LevelBar({ entry, target, stop, now }: { entry: number; target: 
       </div>
       <div className="flex items-center justify-between text-[9px] mt-1">
         <span className="text-bear">Stop</span>
+        {now == null && side === "SHORT" && <span className="text-muted-foreground">price falls →</span>}
         {now != null && (
           <span className={`font-semibold ${inProfit ? "text-bull" : "text-bear"}`}>
             {inProfit

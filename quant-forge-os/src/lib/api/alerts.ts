@@ -26,6 +26,8 @@ export interface AlertNews {
   count: number;
 }
 
+export type AlertSide = "LONG" | "SHORT";
+
 export interface TsAlert {
   id: number;
   symbol: string;
@@ -36,11 +38,16 @@ export interface TsAlert {
   relVol: number;
   atrPct: number;
   reasons: string[];
-  /** Signal entry (buy) price. */
+  /**
+   * Direction of the setup. Absent on payloads from engine builds before the
+   * short side existed, which were long-only, so absent means LONG.
+   */
+  side?: AlertSide;
+  /** Signal entry price (buy for a LONG, sell-short for a SHORT). */
   entry: number;
-  /** Profit target (sell) price. */
+  /** Profit target. Above entry for a LONG, below for a SHORT; targetPct is negative for a SHORT. */
   target: number;
-  /** Current (possibly trailed) stop price. */
+  /** Current (possibly trailed) stop. Below entry for a LONG, above for a SHORT; stopPct is positive for a SHORT. */
   stop: number;
   /** Original stop at signal time — the right one for a fresh bracket. */
   stop0?: number;
@@ -53,6 +60,7 @@ export interface TsAlert {
   // present only on closed alerts:
   closedAt?: string;
   closePrice?: number;
+  /** Signed profit %: positive is a win on BOTH sides (engine flips the sign for shorts). */
   resultPct?: number;
 }
 
@@ -65,6 +73,12 @@ export interface TsAlertsResponse {
   bestTrade: TsAlert | null;
   alerts: TsAlert[];
   closed: TsAlert[];
+  /**
+   * SPY regime the engine reports for display only (close > EMA50 = ok, and
+   * EMA20 > EMA50 = strong). It no longer gates alerts. Optional: older engine
+   * builds do not send it; coordinate the field name with the server-side spec.
+   */
+  regime?: { ok: boolean; strong: boolean };
 }
 
 export interface TsQuote {
@@ -127,13 +141,41 @@ export const getTsQuotes = () => ts<{ updated: string; quotes: TsQuote[] }>("/qu
 export const getTsBacktest = () => ts<TsBacktest>("/backtest");
 export const getTsCharts = () => ts<{ updated: string; indices: TsIndex[] }>("/charts");
 
+/** Side of an alert; absent = LONG (pre-short engine builds were long-only). */
+export const alertSide = (a: Pick<TsAlert, "side">): AlertSide => (a.side === "SHORT" ? "SHORT" : "LONG");
+/** +1 for a LONG, -1 for a SHORT: multiplies a price move into "move in the trade's favour". */
+export const alertDir = (a: Pick<TsAlert, "side">): 1 | -1 => (alertSide(a) === "SHORT" ? -1 : 1);
+
 /**
  * The stop to use when opening a fresh bracket from an alert. The live `stop`
- * may have trailed above entry on a winning trade, which is invalid as an
- * initial stop-loss, so prefer the original `stop0` when present.
+ * may have trailed PAST entry on a winning trade (above entry for a long, below
+ * for a short), which is invalid as an initial stop-loss, so prefer the
+ * original `stop0` when present.
  */
 export function bracketStop(a: TsAlert): number {
   const s = a.stop0 && a.stop0 > 0 ? a.stop0 : a.stop;
-  // For a long, the stop must sit below entry; guard against odd data.
-  return s > 0 && s < a.entry ? s : 0;
+  if (!(s > 0) || !(a.entry > 0)) return 0;
+  // A long's protective stop sits below entry, a short's above; anything else
+  // is bad data and must not become a live order.
+  return alertSide(a) === "SHORT" ? (s > a.entry ? s : 0) : (s < a.entry ? s : 0);
 }
+
+/**
+ * The silent quality gate: a setup is WORKING while the live price is at or
+ * beyond entry in the trade's direction, or has retraced less than 15% of the
+ * entry→stop distance against it. Unknown price counts as working. Mirrored
+ * exactly for a short: "beyond entry" means at/below it, and the retrace is
+ * measured upward toward the stop above.
+ */
+export function isWorking(a: TsAlert, now?: number | null): boolean {
+  if (now == null || now <= 0) return true;
+  const dir = alertDir(a);
+  if (dir * (now - a.entry) >= 0) return true;
+  const span = dir * (a.entry - a.stop); // entry→stop distance, positive for either side
+  if (span <= 0) return true;
+  return (dir * (a.entry - now)) / span < 0.15;
+}
+
+/** Signed progress of the live price in the trade's favour, as a fraction of entry. Used to rank cards. */
+export const alertProgress = (a: TsAlert, now?: number | null): number =>
+  (alertDir(a) * ((now ?? a.entry) - a.entry)) / a.entry;

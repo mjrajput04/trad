@@ -9,7 +9,8 @@ import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
 import {
   getTsAlerts, getTsQuotes, getTsBacktest, getTsSymbolQuotes, bracketStop,
-  type TsAlert, type TsBacktest,
+  alertSide, isWorking, alertProgress,
+  type TsAlert, type TsBacktest, type AlertSide,
 } from "@/lib/api/alerts";
 import { getPositions, getQuotes, type Position } from "@/lib/api/broker";
 import { QuickTradeModal, type QuickTradeDefaults } from "@/components/QuickTradeModal";
@@ -19,7 +20,7 @@ import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
 
 export const Route = createFileRoute("/_app/alerts")({
-  head: () => ({ meta: [{ title: "AI Stock Alerts · NOVA" }, { name: "description", content: "Live AI buy alerts with entry / target / stop, powered by the TradeScope engine." }] }),
+  head: () => ({ meta: [{ title: "AI Stock Alerts · NOVA" }, { name: "description", content: "Live AI stock alerts, long and short, with entry / target / stop, powered by the TradeScope engine." }] }),
   component: Alerts,
 });
 
@@ -43,9 +44,9 @@ function sentimentColor(s?: string) {
   return "text-muted-foreground bg-surface-2";
 }
 
-// Inverse ETFs rise when the market falls — buying one is a bearish play, all
-// IBKR-tradable. Shown when the major indices are red so you're not stuck only
-// going long into a down market.
+// Inverse ETFs rise when the market falls — buying one is a bearish play
+// without a short sale (no borrow, cash account friendly). Shown when a major
+// index is red; the engine's own SHORT alerts cover single names.
 const INVERSE_ETFS = [
   { symbol: "SH", name: "Inverse S&P 500 (1x)" },
   { symbol: "PSQ", name: "Inverse NASDAQ-100 (1x)" },
@@ -98,6 +99,24 @@ function Alerts() {
   const openSell = (sym: string) => setTrade({ symbol: sym, side: "SELL" });
   /** Close a short: buy back exactly what is owed (the modal fills the size). */
   const openCover = (sym: string) => setTrade({ symbol: sym, side: "BUY" });
+  /** Open a fresh SHORT from a short alert: sell at entry, protective stop ABOVE, target BELOW. */
+  const openShort = (a: TsAlert) =>
+    setTrade({ symbol: a.symbol, side: "SELL", defaults: { price: a.entry, stop: bracketStop(a) || undefined, takeProfit: a.target } });
+  /** The two buttons under an alert card, resolved from the alert's side and what you hold. */
+  const cardActions = (a: TsAlert) => {
+    const owned = ownedBySym.get(a.symbol) ?? 0;
+    const short = alertSide(a) === "SHORT";
+    return {
+      // Already short → the buy is the cover. A long alert buys with its bracket.
+      // A SHORT alert's buy is a plain buy with NO bracket: its stop/target are
+      // on the wrong sides for a long and must never be attached to one.
+      onBuy: () => (owned < 0 ? openCover(a.symbol) : short ? setTrade({ symbol: a.symbol, side: "BUY" }) : openBuy(a)),
+      // Holding a long → the sell CLOSES it (modal pre-fills the size); it is not
+      // a short. Flat or already short on a SHORT alert → open/add the short with
+      // the alert's levels. Everything else is today's plain sell.
+      onSell: () => (short && owned <= 0 ? openShort(a) : openSell(a.symbol)),
+    };
+  };
 
   const quoteBySym = new Map((quotesData?.quotes ?? []).map((q) => [q.symbol, q]));
   const nowPrice = (sym: string) => quoteBySym.get(sym)?.price;
@@ -232,17 +251,12 @@ function Alerts() {
     !!a && !!a.symbol && Number(a.entry) > 0 && Number.isFinite(Number(a.score));
 
   // QUALITY GATE (silent): a setup only ever appears while it is WORKING —
-  // live price at/above entry, or at most a hair below (<15% of the way to the
-  // stop). Anything already sliding never shows up at all; no "hidden" notice,
-  // no padding to a fixed count. Re-checked every second.
-  const working = (a: TsAlert): boolean => {
-    const now = nowPrice(a.symbol);
-    if (now == null || now <= 0) return true;
-    if (now >= a.entry) return true; // at/above entry — heading to target
-    const span = a.entry - a.stop;
-    if (span <= 0) return true;
-    return (a.entry - now) / span < 0.15;
-  };
+  // live price at/beyond entry in the trade's direction, or at most a hair
+  // against it (<15% of the way to the stop). Anything already sliding never
+  // shows up at all; no "hidden" notice, no padding to a fixed count.
+  // Re-checked every second. The rule lives in isWorking so the F&O signals
+  // use the identical gate, mirrored for shorts.
+  const working = (a: TsAlert) => isWorking(a, nowPrice(a.symbol));
 
   // HOLDING override: once you actually own a symbol, its card NEVER hides —
   // not by the sliding gate, not by target/stop — until the position is sold.
@@ -251,12 +265,9 @@ function Alerts() {
   const alerts = (data?.alerts ?? [])
     .filter(valid)
     .filter((a) => working(a) || holding(a.symbol))
-    // Strongest first: in-profit distance toward target, then score.
-    .sort((x, y) => {
-      const px = ((nowPrice(x.symbol) ?? x.entry) - x.entry) / x.entry;
-      const py = ((nowPrice(y.symbol) ?? y.entry) - y.entry) / y.entry;
-      return py - px || y.score - x.score;
-    });
+    // Strongest first: in-profit distance toward target (signed by side, so a
+    // falling short ranks as a winner, not the weakest card), then score.
+    .sort((x, y) => alertProgress(y, nowPrice(y.symbol)) - alertProgress(x, nowPrice(x.symbol)) || y.score - x.score);
 
   // The engine may have CLOSED the alert (target/stop hit) while you still hold
   // the shares — resurrect the latest closed card per held symbol so the levels
@@ -297,7 +308,7 @@ function Alerts() {
             <Bell className="h-5 w-5 text-info" /> AI Stock Alerts
           </h1>
           <p className="text-sm text-muted-foreground">
-            Live stock buy setups — entry, target and stop for each. Re-scanned every ~10 min.
+            Live stock setups, long and short — entry, target and stop for each. Re-scanned every ~10 min.
           </p>
         </div>
         {data && (
@@ -306,6 +317,14 @@ function Alerts() {
               <span className={`h-1.5 w-1.5 rounded-full ${data.marketOpen ? "bg-bull animate-pulse" : "bg-muted-foreground"}`} />
               {data.marketOpen ? "Market Open" : "Market Closed"}
             </span>
+            {data.regime && (
+              <span
+                className={`rounded-full px-2.5 py-1 font-medium ${data.regime.strong ? "bg-bull/15 text-bull" : data.regime.ok ? "bg-warn/15 text-warn" : "bg-bear/15 text-bear"}`}
+                title="SPY vs its 20/50-day EMAs. Shown for context — it no longer blocks alerts: in the 550-day backtest the gate cut both-sides results from PF 1.30 / 9.1 trades a month to PF 1.12 / 3.9."
+              >
+                SPY {data.regime.strong ? "uptrend" : data.regime.ok ? "mixed" : "downtrend"}
+              </span>
+            )}
             <span className="text-muted-foreground inline-flex items-center gap-1">
               <Clock className="h-3 w-3" /> {timeAgo(data.updated)} · {data.scanned} scanned
             </span>
@@ -330,25 +349,24 @@ function Alerts() {
               now={livePrice(bestTrade.symbol)}
               owned={ownedBySym.get(bestTrade.symbol) ?? 0}
               pos={livePos(bestTrade.symbol)}
-              onBuy={() => ((ownedBySym.get(bestTrade.symbol) ?? 0) < 0 ? openCover(bestTrade.symbol) : openBuy(bestTrade))}
-              onSell={() => openSell(bestTrade.symbol)}
+              {...cardActions(bestTrade)}
             />
           )}
 
-          {/* ---- Short-side plays — ONLY while genuinely strong, else hidden ---- */}
+          {/* ---- Inverse-ETF plays — ONLY while genuinely strong, else hidden ---- */}
           {strongEtfs.length > 0 && (
           <section className="rounded-2xl glass p-5 border border-bear/30">
             <div className="flex items-center gap-2">
               <TrendingDown className="h-4 w-4 text-bear" />
               <h2 className="text-sm font-semibold">
                 {strongEtfs.some((e) => e.strong)
-                  ? <>Market falling{marketDown ? ` (${indexAvg.toFixed(2)}%)` : ""} — {strongEtfs.filter((e) => e.strong).length} SHORT play{strongEtfs.filter((e) => e.strong).length > 1 ? "s" : ""} working</>
-                  : <>Your short-side holdings</>}
+                  ? <>Market falling{marketDown ? ` (${indexAvg.toFixed(2)}%)` : ""} — {strongEtfs.filter((e) => e.strong).length} inverse-ETF play{strongEtfs.filter((e) => e.strong).length > 1 ? "s" : ""} working</>
+                  : <>Your inverse-ETF holdings</>}
               </h2>
             </div>
             <p className="text-[11px] text-muted-foreground mt-1 mb-3">
-              These go UP when the market falls — buying one = betting the market DOWN (all {brokerInfo().short}-tradable).
-              3x versions move faster and are riskier.
+              Bearish without shorting: these go UP when the market falls, so buying one bets the market DOWN with no borrow
+              (all {brokerInfo().short}-tradable). Single-stock shorts come as SHORT alerts below. 3x versions move faster and are riskier.
             </p>
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
               {strongEtfs
@@ -414,10 +432,10 @@ function Alerts() {
           </section>
           )}
 
-          {/* ---- Buy Alerts ---- */}
+          {/* ---- Stock Alerts (long and short) ---- */}
           <section>
             <div className="flex items-center gap-2 mb-3">
-              <h2 className="text-sm font-semibold">Buy Alerts</h2>
+              <h2 className="text-sm font-semibold">Stock Alerts</h2>
               <span className="text-[11px] text-muted-foreground">
                 {alerts.length} working{(heldClosed.length + bareHoldings.length) > 0 && <> · {heldClosed.length + bareHoldings.length} holding</>}
               </span>
@@ -435,8 +453,7 @@ function Alerts() {
                     now={livePrice(a.symbol)}
                     owned={ownedBySym.get(a.symbol) ?? 0}
                     pos={livePos(a.symbol)}
-                    onBuy={() => ((ownedBySym.get(a.symbol) ?? 0) < 0 ? openCover(a.symbol) : openBuy(a))}
-                    onSell={() => openSell(a.symbol)}
+                    {...cardActions(a)}
                   />
                 ))}
                 {bareHoldings.map((p) => (
@@ -550,9 +567,13 @@ function HoldingCard({ p, now, onBuy, onSell }: {
 // `qty` is the SIGNED position: positive long, negative short, zero flat. The
 // close is whichever side returns the position to zero — sell for a long, buy
 // for a short — and it is labelled with the size, so the exit is one tap and
-// never a guess. With trading switched off for the account the pair renders
-// faded and inert; the card still shows the setup, it just cannot be acted on.
-function TradeButtons({ qty, onBuy, onSell, tall }: { qty: number; onBuy: () => void; onSell: () => void; tall?: boolean }) {
+// never a guess. `side` is the ALERT's direction (default LONG, so HoldingCard
+// and the inverse-ETF cards are untouched): on a SHORT setup the primary,
+// solid button is the Sell that opens the short, because the primary action
+// under a card must be the action the alert is for. With trading switched off
+// for the account the pair renders faded and inert; the card still shows the
+// setup, it just cannot be acted on.
+function TradeButtons({ qty, onBuy, onSell, tall, side = "LONG" }: { qty: number; onBuy: () => void; onSell: () => void; tall?: boolean; side?: AlertSide }) {
   const h = tall ? "h-10" : "h-9";
   const { user } = useAuth();
   const { allowed } = useTradingAllowed(user?.email);
@@ -561,19 +582,39 @@ function TradeButtons({ qty, onBuy, onSell, tall }: { qty: number; onBuy: () => 
   const title = off ? TRADING_DISABLED_MESSAGE : undefined;
   const short = qty < 0;
   const size = Math.abs(qty);
+  const shortSetup = side === "SHORT";
 
   const buyLabel = short ? `Cover ${size}` : "Buy";
-  const sellLabel = qty > 0 ? `Sell ${size}` : "Sell short";
+  const sellLabel = qty > 0 ? `Sell ${size}` : short && shortSetup ? "Add short" : "Sell short";
   // A short's exit is the BUY, so that is the one that gets the solid treatment.
-  const showSell = qty > 0 || short;
+  // A SHORT setup with no short on → the Sell is the entry and gets it instead;
+  // holding a long on a SHORT setup → the Sell is the exit and still leads.
+  const showSell = qty > 0 || short || shortSetup;
+  const primarySell = shortSetup && qty >= 0;
+  const solidBuy = `bg-bull ${off ? "" : "glow-bull"} text-background`;
+  const solidSell = `bg-bear ${off ? "" : "glow-bear"} text-background`;
+  const muted = "hairline bg-surface-1 text-muted-foreground";
+
+  const buyTitle = short
+    ? `Buy ${size} back to close the short`
+    : shortSetup
+      ? "Plain buy — this is a SHORT setup, so no bracket is attached"
+      : undefined;
+  const sellTitle = qty > 0
+    ? shortSetup
+      ? `You hold ${size} — selling closes the long, it does not open a short`
+      : `Sell all ${size}`
+    : shortSetup && !short
+      ? "Open the short at the alert's entry with its stop above and target below"
+      : "Add to the short";
 
   return (
     <div className="flex gap-2 mt-auto">
       <button
         onClick={off ? undefined : onBuy}
         disabled={off}
-        title={off ? title : short ? `Buy ${size} back to close the short` : undefined}
-        className={`flex-1 ${h} rounded-lg bg-bull ${off ? "" : "glow-bull"} text-background text-sm font-bold inline-flex items-center justify-center gap-1.5 transition ${dim}`}
+        title={off ? title : buyTitle}
+        className={`flex-1 ${h} rounded-lg ${primarySell ? muted : solidBuy} text-sm font-bold inline-flex items-center justify-center gap-1.5 transition ${dim}`}
       >
         {off ? <Lock className="h-3.5 w-3.5" /> : <ArrowUpRight className="h-4 w-4" />} {buyLabel}
       </button>
@@ -581,8 +622,8 @@ function TradeButtons({ qty, onBuy, onSell, tall }: { qty: number; onBuy: () => 
         <button
           onClick={off ? undefined : onSell}
           disabled={off}
-          title={off ? title : qty > 0 ? `Sell all ${size}` : "Add to the short"}
-          className={`flex-1 ${h} rounded-lg ${short ? "hairline bg-surface-1 text-muted-foreground" : `bg-bear ${off ? "" : "glow-bear"} text-background`} text-sm font-bold inline-flex items-center justify-center gap-1.5 transition ${dim}`}
+          title={off ? title : sellTitle}
+          className={`flex-1 ${h} rounded-lg ${primarySell ? solidSell : short ? muted : solidSell} text-sm font-bold inline-flex items-center justify-center gap-1.5 transition ${dim}`}
         >
           {off ? <Lock className="h-3.5 w-3.5" /> : <ArrowDownRight className="h-4 w-4" />} {sellLabel}
         </button>
@@ -631,9 +672,10 @@ function YourPosition({ pos }: { pos?: Position }) {
 }
 
 function BestTrade({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
+  const side = alertSide(a);
   return (
     <div className="rounded-2xl glass p-5 relative overflow-hidden">
-      <div className="absolute -top-16 -right-10 h-48 w-48 rounded-full bg-bull/10 blur-3xl" />
+      <div className={`absolute -top-16 -right-10 h-48 w-48 rounded-full ${side === "SHORT" ? "bg-bear/10" : "bg-bull/10"} blur-3xl`} />
       <div className="flex items-center gap-2 mb-4">
         <Trophy className="h-4 w-4 text-warn" />
         <span className="text-[11px] font-bold uppercase tracking-[0.16em] text-warn">Best Trade of the Moment</span>
@@ -644,6 +686,8 @@ function BestTrade({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
             <Link to="/stock/$symbol" params={{ symbol: a.symbol }} className="text-2xl font-bold hover:text-primary transition" title="Open chart">
               {a.symbol}
             </Link>
+            {/* Setup direction. Distinct from PosBadge, which always carries a size ("SHORT 100" = you hold a short). */}
+            {side === "SHORT" && <span title="Short setup — sell first, buy back lower" className="rounded-md bg-bear/15 text-bear text-[11px] font-bold px-2 py-0.5">SHORT</span>}
             <span className="rounded-md bg-primary/15 text-primary text-[11px] font-bold px-2 py-0.5">Score {Math.round(a.score)}</span>
             <PosBadge qty={owned} big />
             <span className="text-[11px] text-muted-foreground">{a.timeframe}</span>
@@ -666,14 +710,17 @@ function BestTrade({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
           )}
         </div>
         <div className="flex flex-col items-stretch gap-3 w-full sm:w-auto sm:min-w-[280px]">
+          {/* The engine's pcts are signed per side and shown as-is: a short's
+              Target reads "-1.20%" in green (it is the profit) and its Stop
+              "+1.65%" in red. No arithmetic here. */}
           <div className="flex gap-2">
             <Level label="Entry" value={a.entry} tone="info" />
             <Level label="Target" value={a.target} sub={pct(a.targetPct)} tone="bull" />
             <Level label="Stop" value={a.stop} sub={pct(a.stopPct)} tone="bear" />
           </div>
-          <LevelBar entry={a.entry} target={a.target} stop={a.stop} now={now} />
+          <LevelBar entry={a.entry} target={a.target} stop={a.stop} now={now} side={side} />
           <YourPosition pos={pos} />
-          <TradeButtons qty={owned} onBuy={onBuy} onSell={onSell} tall />
+          <TradeButtons qty={owned} onBuy={onBuy} onSell={onSell} tall side={side} />
         </div>
       </div>
     </div>
@@ -681,6 +728,7 @@ function BestTrade({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
 }
 
 function AlertCard({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
+  const side = alertSide(a);
   return (
     <div className="rounded-2xl glass p-4 flex flex-col gap-3">
       <div className="flex items-center justify-between">
@@ -688,19 +736,22 @@ function AlertCard({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
           <Link to="/stock/$symbol" params={{ symbol: a.symbol }} className="text-lg font-bold hover:text-primary transition" title="Open chart">
             {a.symbol}
           </Link>
+          {/* Setup direction. Distinct from PosBadge, which always carries a size ("SHORT 100" = you hold a short). */}
+          {side === "SHORT" && <span title="Short setup — sell first, buy back lower" className="rounded bg-bear/15 text-bear text-[9px] font-bold px-1.5 py-0.5">SHORT</span>}
           <PosBadge qty={owned} />
           <span className="text-[10px] text-muted-foreground">{a.timeframe}</span>
         </div>
         <span className="rounded-md bg-primary/15 text-primary text-[10px] font-bold px-1.5 py-0.5">Score {Math.round(a.score)}</span>
       </div>
 
+      {/* Signed pcts straight from the engine (see BestTrade). */}
       <div className="flex gap-2">
         <Level label="Entry" value={a.entry} tone="info" />
         <Level label="Target" value={a.target} sub={pct(a.targetPct)} tone="bull" />
         <Level label="Stop" value={a.stop} sub={pct(a.stopPct)} tone="bear" />
       </div>
 
-      <LevelBar entry={a.entry} target={a.target} stop={a.stop} now={now} />
+      <LevelBar entry={a.entry} target={a.target} stop={a.stop} now={now} side={side} />
 
       <YourPosition pos={pos} />
 
@@ -708,6 +759,9 @@ function AlertCard({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
         <span>R/R {a.riskReward?.toFixed(1)} · RSI {Math.round(a.rsi)} · Vol {a.relVol?.toFixed(1)}x</span>
         {now != null && <span className="num">Now {money(now)}</span>}
       </div>
+      {side === "SHORT" && owned > 0 && (
+        <div className="text-[11px] text-warn">You hold {owned} long — Sell closes that position; the short setup needs you flat first.</div>
+      )}
 
       {a.reasons?.length > 0 && (
         <div className="flex flex-wrap gap-1">
@@ -724,7 +778,7 @@ function AlertCard({ a, now, owned, pos, onBuy, onSell }: TradeCardProps) {
         </div>
       )}
 
-      <TradeButtons qty={owned} onBuy={onBuy} onSell={onSell} />
+      <TradeButtons qty={owned} onBuy={onBuy} onSell={onSell} side={side} />
     </div>
   );
 }
@@ -761,12 +815,15 @@ function RealityCheck({ b, stats, closed }: { b: TsBacktest; stats?: { wins: num
           <div className="text-[11px] uppercase tracking-wider text-muted-foreground mb-2">Recently Closed</div>
           <div className="space-y-1.5">
             {closed.slice(0, 6).map((c) => {
+              // resultPct is sign-correct on both sides (the engine flips it for
+              // shorts), so "profit >= 0" is the win test whichever way it went.
               const win = (c.resultPct ?? 0) >= 0;
               return (
                 <div key={c.id} className="flex items-center justify-between rounded-lg hairline bg-surface-1 px-3 py-2 text-xs">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold">{c.symbol}</span>
                     <span className="text-[10px] text-muted-foreground">{c.status}</span>
+                    {alertSide(c) === "SHORT" && <span className="text-[9px] font-bold text-bear">SHORT</span>}
                   </div>
                   <div className="flex items-center gap-3 num">
                     <span className="text-muted-foreground">{money(c.entry)} → {money(c.closePrice ?? 0)}</span>

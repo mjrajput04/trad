@@ -648,7 +648,8 @@ export interface PlaceOrderParams {
   orderType: "MKT" | "LMT" | "STP" | "MIT";
   /** Limit price (LMT) or trigger price (STP / MIT). */
   price?: number;
-  /** Optional bracket: fixed stop-loss trigger for the opposite side. */
+  /** Optional bracket: fixed stop-loss trigger for the opposite side: below
+   *  entry for a BUY, above it for a SELL (short). */
   stopLoss?: number;
   /**
    * Optional bracket: TRAILING stop-loss as a percent. The stop follows the
@@ -656,7 +657,8 @@ export interface PlaceOrderParams {
    * pullback of this size. Takes precedence over the fixed stopLoss.
    */
   trailingStopPct?: number;
-  /** Optional bracket: take-profit limit for the opposite side. */
+  /** Optional bracket: take-profit limit for the opposite side: above entry
+   *  for a BUY, below it for a SELL (short). */
   takeProfit?: number;
   tif?: "DAY" | "GTC";
   /** Allow execution outside regular hours (pre/after-market). LMT only —
@@ -669,6 +671,23 @@ export async function placeOrder(params: PlaceOrderParams) {
   if (!quantity || quantity <= 0) throw new Error("Quantity must be positive");
   if (orderType !== "MKT" && !price) {
     throw new Error(`${orderType} orders need a price`);
+  }
+
+  // A bracket's children must sit on the correct sides of the entry: a buy's
+  // stop below and target above, a short's stop above and target below. An
+  // inverted pair would fill the "stop" immediately on entry. The children
+  // below already take closeSide, so a SELL entry's TRAIL/STP child is a BUY
+  // above the market and its LMT child a BUY below — a correct short bracket;
+  // this guard is the last line before real money for any caller.
+  {
+    const ref = orderType !== "MKT" ? price ?? 0 : 0;
+    const longSide = side === "BUY";
+    if (stopLoss && takeProfit && (longSide ? stopLoss >= takeProfit : stopLoss <= takeProfit))
+      throw new Error(`Bracket inverted for a ${longSide ? "buy" : "short"}: stop ${stopLoss} vs target ${takeProfit}`);
+    if (ref > 0 && stopLoss && (longSide ? stopLoss >= ref : stopLoss <= ref))
+      throw new Error(`Stop ${stopLoss} is on the wrong side of the ${longSide ? "buy" : "short"} entry ${ref}`);
+    if (ref > 0 && takeProfit && (longSide ? takeProfit <= ref : takeProfit >= ref))
+      throw new Error(`Target ${takeProfit} is on the wrong side of the ${longSide ? "buy" : "short"} entry ${ref}`);
   }
 
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);

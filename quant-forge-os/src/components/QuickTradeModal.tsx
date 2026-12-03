@@ -11,9 +11,9 @@ import { activeBroker } from "@/lib/broker";
 export interface QuickTradeDefaults {
   /** Suggested entry/limit price (e.g. the alert's entry). */
   price?: number;
-  /** Fixed stop level (used to derive the trailing % and position size). */
+  /** Fixed stop level: below `price` for a buy, ABOVE it for a sell-short. Used to derive the trailing % and the position size. */
   stop?: number;
-  /** Take-profit level. */
+  /** Take-profit level: above price for a buy, below for a sell-short. */
   takeProfit?: number;
 }
 
@@ -30,7 +30,8 @@ interface Props {
 /**
  * One-tap trade popup used by the Alerts page. Pre-fills sensible values
  * (alert levels, 1%-risk position size, owned quantity for sells, trailing
- * stop) but everything stays editable before the order is sent to IBKR.
+ * stop) for a buy OR a sell-short; brackets attach to whichever order opens
+ * exposure. Everything stays editable before the order is sent to the broker.
  */
 // Are we in IBKR's extended session (pre-market 4:00–9:30 or after-hours
 // 16:00–20:00 ET on a weekday)? Regular-hours MKT orders don't work there.
@@ -54,6 +55,12 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours());
 
   const [side, setSide] = useState<"BUY" | "SELL">(initialSide);
+  // Does this order OPEN exposure (buy when flat/long, sell when flat/short) or
+  // CLOSE it (sell a long, buy back a short)? Brackets belong to opening orders
+  // only: a child attached to a close would re-open the position the other way
+  // the moment it fired. `side` is state, so these follow the BUY/SELL toggle.
+  const opening = side !== closingSide;
+  const shortEntry = opening && side === "SELL";
   const [qty, setQty] = useState<number>(0);
   // extended hours accepts LMT only — default accordingly
   const [type, setType] = useState<"MKT" | "LMT" | "MIT">(() => (inExtendedHours() ? "LMT" : "MKT"));
@@ -80,17 +87,23 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   });
 
   // Seed qty + trailing % once prices are known:
-  //  - SELL: everything you own (editable).
-  //  - BUY: size the position so a stop-out loses ~1% of the account —
-  //    the single most effective "small losses" rule there is.
-  //  - trail % = distance from entry to the alert's stop (min 0.5%).
+  //  - closing order: everything you own / owe (editable).
+  //  - opening orders (BUY, or SELL short): size the position so a stop-out
+  //    loses ~1% of the account — the single most effective "small losses"
+  //    rule there is, and the same on both sides; only the direction of the
+  //    risk flips.
+  //  - trail % = distance from entry to the alert's stop, in the adverse direction.
   useEffect(() => {
     const ref = defaults?.price || now;
     if (qty === 0) {
       if (closingSide && side === closingSide && closingQty > 0) setQty(closingQty);
-      else if (side === "BUY" && ref > 0) {
+      else if (opening && ref > 0) {
         const stopRef = defaults?.stop ?? 0;
-        const perShareRisk = stopRef > 0 ? ref - stopRef : ref * 0.02;
+        // Risk per share is the distance to the stop in the ADVERSE direction:
+        // down to it for a buy, up to it for a short. A stop on the wrong side
+        // falls back to 2% so the size is never computed from a negative risk.
+        const dist = side === "BUY" ? ref - stopRef : stopRef - ref;
+        const perShareRisk = stopRef > 0 && dist > 0 ? dist : ref * 0.02;
         const netLiq = summary?.netLiquidation ?? 0;
         if (netLiq > 0 && perShareRisk > 0) {
           const suggested = Math.floor((netLiq * 0.01) / perShareRisk);
@@ -101,11 +114,12 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
         }
       }
     }
-    if (trailPct === 0 && ref > 0 && defaults?.stop && defaults.stop < ref) {
-      setTrailPct(Number((((ref - defaults.stop) / ref) * 100).toFixed(2)));
+    if (trailPct === 0 && ref > 0 && defaults?.stop) {
+      const dist = side === "BUY" ? ref - defaults.stop : defaults.stop - ref;
+      if (dist > 0) setTrailPct(Number(((dist / ref) * 100).toFixed(2)));
     }
     if (price === 0 && ref > 0) setPrice(Number(ref.toFixed(2)));
-  }, [now, summary, side, ownedQty, closingSide, closingQty, defaults, qty, trailPct, price]);
+  }, [now, summary, side, opening, ownedQty, closingSide, closingQty, defaults, qty, trailPct, price]);
 
   const order = useMutation({
     mutationFn: async () => {
@@ -119,21 +133,34 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
         await cancelWorkingOrders({ symbol }).catch(() => {});
       }
       if (afterHours && type !== "LMT") throw new Error("After-hours ma LIMIT order j chale — LMT select karo");
+      // Bracket orientation: a buy's stop below / target above, a short's stop
+      // above / target below. An inverted pair would fill the "stop" on entry,
+      // so it must never reach a broker. A MKT order with no quote yet has no
+      // price to check against and must not be blocked by that.
+      if (opening) {
+        const ref = type !== "MKT" ? price : now;
+        const stopOk = slMode !== "fixed" || !(ref > 0) || (side === "BUY" ? fixedStop < ref : fixedStop > ref);
+        const tpOk = !(tp > 0) || !(ref > 0) || (side === "BUY" ? tp > ref : tp < ref);
+        if (!stopOk) throw new Error(side === "BUY" ? "A buy's stop must sit BELOW the entry price" : "A short's stop must sit ABOVE the entry price");
+        if (!tpOk) throw new Error(side === "BUY" ? "A buy's take-profit must sit ABOVE the entry price" : "A short's take-profit must sit BELOW the entry price");
+        if (slMode === "fixed" && tp > 0 && (side === "BUY" ? fixedStop >= tp : fixedStop <= tp)) throw new Error("Stop and take-profit are on the wrong sides of each other");
+      }
       return placeOrder({
         symbol,
         side,
         quantity: qty,
         orderType: type,
         price: type !== "MKT" ? price : undefined,
-        trailingStopPct: side === "BUY" && slMode === "trail" ? trailPct : undefined,
-        stopLoss: side === "BUY" && slMode === "fixed" ? fixedStop : undefined,
-        takeProfit: side === "BUY" && tp > 0 ? tp : undefined,
+        // Brackets ride on the order that OPENS exposure, whichever side that is.
+        trailingStopPct: opening && slMode === "trail" ? trailPct : undefined,
+        stopLoss: opening && slMode === "fixed" ? fixedStop : undefined,
+        takeProfit: opening && tp > 0 ? tp : undefined,
         tif: type === "MKT" ? "DAY" : tif,
         outsideRth: afterHours && type === "LMT",
       });
     },
     onSuccess: (result) => {
-      toast.success(`${side} ${qty} ${symbol} sent to ${brokerInfo().short} — #${result.orderId} (${result.status})`);
+      toast.success(`${shortEntry ? "SELL SHORT" : side} ${qty} ${symbol} sent to ${brokerInfo().short} — #${result.orderId} (${result.status})`);
       // The gateway has ACKed and still dropped an order before (dead bridge,
       // live money) — always confirm it exists in the real order book.
       verifyOrderLive(result.orderId).then((st) => {
@@ -157,11 +184,11 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   const refPx = type !== "MKT" ? price : now;
   const est = qty * refPx;
   const riskPct =
-    side === "BUY" && summary?.netLiquidation && qty > 0
+    opening && summary?.netLiquidation && qty > 0
       ? slMode === "trail" && trailPct > 0
         ? ((qty * refPx * (trailPct / 100)) / summary.netLiquidation) * 100
         : slMode === "fixed" && fixedStop > 0
-          ? ((qty * (refPx - fixedStop)) / summary.netLiquidation) * 100
+          ? ((qty * (side === "BUY" ? refPx - fixedStop : fixedStop - refPx)) / summary.netLiquidation) * 100
           : null
       : null;
 
@@ -240,7 +267,13 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
           </span>
         </label>
 
-        {side === "BUY" && (
+        {/* Bracket controls exist for the order that OPENS exposure — a buy, or
+            a sell-short — never for a close (its bracket would re-open the
+            other way). The default "trail" mode works on both sides: the % is
+            a positive distance and both brokers trail in the closing side's
+            direction (IBKR TRAIL child side BUY trails above; E*TRADE
+            TRAILING_STOP_PRCT on BUY_TO_COVER). */}
+        {opening && (
           <>
             <div className="mb-3">
               <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">Stop Loss</div>
@@ -258,22 +291,22 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
               {slMode === "trail" && (
                 <div className="flex items-center gap-2">
                   <input type="number" min={0.1} step="0.1" value={trailPct || ""} onChange={(e) => setTrailPct(+e.target.value)} className="w-24 h-9 rounded-lg bg-surface-1 hairline px-3 text-sm num text-bear focus:outline-none" />
-                  <span className="text-xs text-muted-foreground">% trail — the stop follows the price up and locks in profit</span>
+                  <span className="text-xs text-muted-foreground">{side === "BUY" ? "% trail — the stop follows the price up and locks in profit" : "% trail — the stop follows the price DOWN and locks in the short's profit"}</span>
                 </div>
               )}
               {slMode === "fixed" && (
-                <input type="number" min={0} step="0.01" value={fixedStop || ""} onChange={(e) => setFixedStop(+e.target.value)} placeholder="Stop price" className="w-full h-9 rounded-lg bg-surface-1 hairline px-3 text-sm num text-bear focus:outline-none" />
+                <input type="number" min={0} step="0.01" value={fixedStop || ""} onChange={(e) => setFixedStop(+e.target.value)} placeholder={side === "BUY" ? "Stop price (below entry)" : "Stop price (above entry)"} className="w-full h-9 rounded-lg bg-surface-1 hairline px-3 text-sm num text-bear focus:outline-none" />
               )}
             </div>
             <label className="block mb-3">
-              <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">Take Profit (optional)</div>
+              <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">Take Profit (optional{shortEntry ? ", below entry" : ""})</div>
               <input type="number" min={0} step="0.01" value={tp || ""} onChange={(e) => setTp(+e.target.value)} className="w-full h-9 rounded-lg bg-surface-1 hairline px-3 text-sm num text-bull focus:outline-none" />
             </label>
           </>
         )}
 
         <div className="rounded-xl hairline bg-surface-1 p-3 space-y-1.5 text-xs mb-3">
-          {est > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Estimated {side === "BUY" ? "cost" : "proceeds"}</span><span className="num font-semibold">${fmtMoney(est, 0)}</span></div>}
+          {est > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Estimated {side === "BUY" ? "cost" : shortEntry ? "short proceeds (margin)" : "proceeds"}</span><span className="num font-semibold">${fmtMoney(est, 0)}</span></div>}
           {riskPct != null && Number.isFinite(riskPct) && riskPct > 0 && (
             <div className="flex justify-between">
               <span className="text-muted-foreground">Risk if stopped out</span>
@@ -284,7 +317,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
 
         {side === "SELL" && longQty === 0 && shortQty === 0 && (
           <div className="mb-3 rounded-lg bg-warn/10 border border-warn/20 px-3 py-2 text-[11px] text-warn flex items-center gap-2">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> You don't hold {symbol} — selling would open a SHORT position.
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> Sell short — you hold no {symbol}, so this SELL opens a short position: profit if it is bought back lower, loss if it rises. The stop above protects it.
           </div>
         )}
         {side === "SELL" && longQty > 0 && qty > longQty && (
@@ -305,7 +338,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
             disabled={order.isPending}
             className={`flex-1 h-10 rounded-lg text-sm font-bold text-background ${side === "BUY" ? "bg-bull glow-bull" : "bg-bear glow-bear"} disabled:opacity-50 inline-flex items-center justify-center gap-2`}
           >
-            {order.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : `${side} ${qty || ""} ${symbol}`}
+            {order.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : `${shortEntry ? "SELL SHORT" : side} ${qty || ""} ${symbol}`}
           </button>
         </div>
       </div>

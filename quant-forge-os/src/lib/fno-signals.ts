@@ -1,15 +1,16 @@
 // Shared AI F&O signal engine. Each signal is the OPTIONS expression of a
 // working stock alert from the same TradeScope engine that drives the stock
-// alerts page — a working BUY alert becomes a slightly-ITM CALL, and a
-// genuinely falling market becomes a slightly-ITM SPY PUT. It reuses the exact
-// same silent quality gate as the stock alerts (nothing sliding toward its stop
-// ever shows), plus an option-level gate so a card VANISHES the moment its
-// premium reaches target or stop — just like a stock alert disappearing when it
-// hits its level. Premium target/stop are honest delta-mapped ESTIMATES from
-// the underlying alert's levels (options add leverage + theta; not a promise).
+// alerts page — a working LONG alert becomes a slightly-ITM CALL, a working
+// SHORT alert a slightly-ITM PUT, and a genuinely falling market a SPY PUT. It
+// reuses the exact same silent quality gate as the stock alerts (nothing
+// sliding toward its stop ever shows), plus an option-level gate so a card
+// VANISHES the moment its premium reaches target or stop — just like a stock
+// alert disappearing when it hits its level. Premium target/stop are honest
+// delta-mapped ESTIMATES from the underlying alert's levels (options add
+// leverage + theta; not a promise).
 
 import { useQuery } from "@tanstack/react-query";
-import { getTsAlerts, type TsAlert } from "./api/alerts";
+import { getTsAlerts, alertSide, alertDir, isWorking, type TsAlert } from "./api/alerts";
 import {
   getQuotes, getOptionQuotes, findOptionPlay, getPositions,
   type OptionContract, type OptionQuote, type SymbolQuote,
@@ -89,15 +90,9 @@ export function useFnoSignals(): FnoContext {
   const indexAvg = idx.length ? idx.reduce((a, q) => a + (q.changePct || 0), 0) / idx.length : 0;
   const marketFalling = idx.length > 0 && indexAvg <= -0.3;
 
-  // Same silent WORKING gate as the stock alerts page.
-  const working = (a: TsAlert) => {
-    const now = nowPrice(a.symbol);
-    if (now == null || now <= 0) return true;
-    if (now >= a.entry) return true;
-    const span = a.entry - a.stop;
-    if (span <= 0) return true;
-    return (a.entry - now) / span < 0.15;
-  };
+  // Same silent WORKING gate as the stock alerts page — one implementation,
+  // mirrored for shorts, so the two pages can never disagree.
+  const working = (a: TsAlert) => isWorking(a, nowPrice(a.symbol));
   const workingAlerts = validAlerts
     .filter((a) => working(a) || heldOptUnderlyings.has(a.symbol))
     .slice(0, 6);
@@ -111,8 +106,10 @@ export function useFnoSignals(): FnoContext {
       const out: Array<Pick<FnoSignal, "key" | "label" | "underlying" | "right" | "score" | "contract" | "alert">> = [];
       for (const a of workingAlerts) {
         const u = uBySym.get(a.symbol);
-        const c = await findOptionPlay(a.symbol, "C", u?.last || a.entry).catch(() => null);
-        if (c) out.push({ key: `${a.symbol}-C`, label: `${a.symbol} CALL`, underlying: a.symbol, right: "C", score: a.score, contract: c, alert: a });
+        // A long setup is expressed as a slightly-ITM CALL, a short setup as a PUT.
+        const right: "C" | "P" = alertSide(a) === "SHORT" ? "P" : "C";
+        const c = await findOptionPlay(a.symbol, right, u?.last || a.entry).catch(() => null);
+        if (c) out.push({ key: `${a.symbol}-${right}`, label: `${a.symbol} ${right === "C" ? "CALL" : "PUT"}`, underlying: a.symbol, right, score: a.score, contract: c, alert: a });
       }
       if (marketFalling) {
         const spy = uBySym.get("SPY");
@@ -146,8 +143,11 @@ export function useFnoSignals(): FnoContext {
 
     let target = 0, stop = 0;
     if (s.alert && u?.last && mid > 0) {
-      target = Math.max(0.01, mid + delta * (s.alert.target - u.last));
-      stop = Math.max(0.01, mid - delta * (u.last - s.alert.stop));
+      // Move of the underlying in the trade's favour, mapped through |delta|. For a
+      // put the premium rises as the stock falls to the short's target below.
+      const dir = alertDir(s.alert);
+      target = Math.max(0.01, mid + delta * dir * (s.alert.target - u.last));
+      stop = Math.max(0.01, mid - delta * dir * (u.last - s.alert.stop));
     } else if (mid > 0 && u?.last) {
       // Index PUT: ±1.5% / ±1% underlying move mapped through delta.
       target = mid + delta * (u.last * 0.015);

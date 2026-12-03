@@ -5,7 +5,7 @@ import {
   Sparkles, Loader2, Trophy, Clock, Gauge, Zap, TrendingDown, Lock,
 } from "lucide-react";
 import { useFnoSignals, type FnoSignal } from "@/lib/fno-signals";
-import { getTsBacktest, type TsBacktest, type TsAlert } from "@/lib/api/alerts";
+import { getTsBacktest, alertSide, type TsBacktest, type TsAlert } from "@/lib/api/alerts";
 import { OptionTradeModal, fmtExpiry } from "@/components/OptionTradeModal";
 import { Level, LevelBar } from "@/components/TradeLevels";
 import { type OptionContract, type OptionQuote } from "@/lib/api/broker";
@@ -89,8 +89,8 @@ function FnoAlerts() {
             <div className="flex justify-center py-16"><Loader2 className="h-6 w-6 animate-spin text-primary" /></div>
           ) : (
             <div className="rounded-2xl glass p-8 text-center text-muted-foreground text-sm">
-              No strong F&O setups right now. Quality over quantity — a call appears when a stock setup is working,
-              a SPY put only when the market is genuinely falling.
+              No strong F&O setups right now. Quality over quantity — a call appears for a working long setup,
+              a put for a working short setup, and a SPY put only when the market is genuinely falling.
             </div>
           )
         ) : (
@@ -260,6 +260,7 @@ function FnoRealityCheck({ b, active, closed, marketFalling, indexAvg }: {
                   <div className="flex items-center gap-2">
                     <span className="font-semibold">{c.symbol}</span>
                     <span className="text-[10px] text-muted-foreground">{c.status}</span>
+                    {alertSide(c) === "SHORT" && <span className="text-[9px] font-bold text-bear">SHORT</span>}
                   </div>
                   <div className="flex items-center gap-3 num">
                     <span className="text-muted-foreground">{money(c.entry)} → {money(c.closePrice ?? 0)}</span>
