@@ -78,7 +78,16 @@ export interface TsAlertsResponse {
    * EMA20 > EMA50 = strong). It no longer gates alerts. Optional: older engine
    * builds do not send it; coordinate the field name with the server-side spec.
    */
-  regime?: { ok: boolean; strong: boolean };
+  regime?: { ok: boolean; strong: boolean; strongDown?: boolean; checkedAt?: string | null };
+  /**
+   * Whether the engine is issuing NEW alerts right now. It issues only inside
+   * `issueWindow` ("09:45-15:45 ET"); open alerts are managed all session.
+   * Absent on engines older than 2026-12-03 (treat as unknown, not false).
+   */
+  issuing?: boolean;
+  issueWindow?: string;
+  /** Most open alerts per side (3 → up to 3 long + 3 short). */
+  maxPerSide?: number;
 }
 
 export interface TsQuote {

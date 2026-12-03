@@ -308,7 +308,7 @@ function Alerts() {
             <Bell className="h-5 w-5 text-info" /> AI Stock Alerts
           </h1>
           <p className="text-sm text-muted-foreground">
-            Live stock setups, long and short — entry, target and stop for each. Re-scanned every ~10 min.
+            Live stock setups, long and short — up to {data?.maxPerSide ?? 3} of each, with entry, target and stop. New setups 9:45 AM – 3:45 PM ET.
           </p>
         </div>
         {data && (
@@ -317,12 +317,18 @@ function Alerts() {
               <span className={`h-1.5 w-1.5 rounded-full ${data.marketOpen ? "bg-bull animate-pulse" : "bg-muted-foreground"}`} />
               {data.marketOpen ? "Market Open" : "Market Closed"}
             </span>
-            {data.regime && (
+            {/* Hidden until the engine has measured SPY (checkedAt null right after a restart). */}
+            {data.regime && data.regime.checkedAt !== null && (
               <span
                 className={`rounded-full px-2.5 py-1 font-medium ${data.regime.strong ? "bg-bull/15 text-bull" : data.regime.ok ? "bg-warn/15 text-warn" : "bg-bear/15 text-bear"}`}
                 title="SPY vs its 20/50-day EMAs. Shown for context — it no longer blocks alerts: in the 550-day backtest the gate cut both-sides results from PF 1.30 / 9.1 trades a month to PF 1.12 / 3.9."
               >
                 SPY {data.regime.strong ? "uptrend" : data.regime.ok ? "mixed" : "downtrend"}
+              </span>
+            )}
+            {data.issuing === false && (
+              <span className="rounded-full px-2.5 py-1 font-medium bg-surface-2 text-muted-foreground" title="Open alerts keep being tracked; new ones are only issued inside this window.">
+                New alerts {data.issueWindow === "09:45-15:45 ET" || !data.issueWindow ? "9:45 AM – 3:45 PM ET" : data.issueWindow}
               </span>
             )}
             <span className="text-muted-foreground inline-flex items-center gap-1">
@@ -442,7 +448,9 @@ function Alerts() {
             </div>
             {alerts.length === 0 && heldClosed.length === 0 && bareHoldings.length === 0 ? (
               <div className="rounded-2xl glass p-8 text-center text-muted-foreground text-sm">
-                No strong setups right now. Quality over quantity — new ones appear as soon as they qualify.
+                {data?.issuing === false
+                  ? "No open setups. New long and short setups are issued 9:45 AM – 3:45 PM ET, US market days."
+                  : "No strong setups right now. Quality over quantity — new long and short setups appear as soon as they qualify."}
               </div>
             ) : (
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">

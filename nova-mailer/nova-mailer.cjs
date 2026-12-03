@@ -245,17 +245,23 @@ async function pollAlerts() {
     data = await res.json();
   } catch (_) { return; }
   const alerts = Array.isArray(data?.alerts) ? data.alerts : [];
+  // Key on id + symbol + side + open time, not the id alone: engines before
+  // 2026-12-03 restarted ids at 1 on every pm2 restart, so a new alert could reuse
+  // an id that was already emailed and be silently skipped.
+  const alertKey = (a) => [a.id, a.symbol, a.side || "LONG", a.openedAt || a.entry].join("|");
   const seen = new Set(state.seenAlerts);
-  const fresh = alerts.filter((a) => a?.id != null && a.symbol && !seen.has(String(a.id)));
+  const fresh = alerts.filter((a) => a?.id != null && a.symbol && !seen.has(alertKey(a)));
   if (fresh.length) {
-    for (const a of fresh) state.seenAlerts.push(String(a.id));
+    for (const a of fresh) state.seenAlerts.push(alertKey(a));
     saveState();
   }
   if (firstAlertPoll) { firstAlertPoll = false; return; } // don't re-mail existing alerts on boot
   for (const a of fresh) {
+    const short = a.side === "SHORT";
+    const what = short ? "🔴 SELL (SHORT) setup — sell first, buy back lower" : "🟢 BUY (LONG) setup";
     const html = `
       <div style="font-family:Arial,sans-serif;font-size:14px;color:#111">
-        <h2 style="margin:0 0 4px">🔔 ${a.symbol} — BUY setup (Score ${Math.round(a.score)})</h2>
+        <h2 style="margin:0 0 4px">🔔 ${a.symbol} — ${what} (Score ${Math.round(a.score)})</h2>
         <table style="border-collapse:collapse;border:1px solid #ddd;margin:8px 0">
           <tr style="background:#f4f4f6"><th style="padding:6px 12px">Entry</th><th style="padding:6px 12px">Target</th><th style="padding:6px 12px">Stop</th></tr>
           <tr>
@@ -268,7 +274,7 @@ async function pollAlerts() {
         <p><a href="https://nassphx.com/alerts">Open NOVA → trade it</a></p>
         <p style="color:#777;font-size:12px">Stock alerts only · NOVA Terminal</p>
       </div>`;
-    await sendMail(ALERT_EMAIL, `🔔 NOVA Alert: ${a.symbol} — entry ${money(a.entry)} (Score ${Math.round(a.score)})`, html)
+    await sendMail(ALERT_EMAIL, `🔔 NOVA Alert: ${short ? "SELL SHORT" : "BUY"} ${a.symbol} — entry ${money(a.entry)} (Score ${Math.round(a.score)})`, html)
       .catch((e) => console.error("alert mail:", e.message));
   }
 }
