@@ -9,7 +9,7 @@ import { supabase } from "@/integrations/supabase/client";
 // ---------------------------------------------------------------------------
 
 /** The one account that owns the controls and keeps the original layout. */
-export const CONTROL_EMAIL = "vivekvora32262@gmail.com";
+export const CONTROL_EMAIL = "vivekvora3226@gmail.com";
 
 export const isControlAccount = (email?: string | null) =>
   !!email && email.toLowerCase() === CONTROL_EMAIL;

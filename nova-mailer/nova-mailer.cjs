@@ -51,7 +51,7 @@ const ALERT_EMAIL = process.env.ALERT_EMAIL || "nassphx@gmail.com";
 // registered NOVA user is skipped, so a typo can never mail a stranger; if none is
 // registered, nothing is sent and the log says so. Fills are not affected: they
 // still go to ALERT_EMAIL, the account owner, as before.
-const NOTIFY_ONLY = (process.env.NOTIFY_ONLY || "vivekvora32262@gmail.com")
+const NOTIFY_ONLY = (process.env.NOTIFY_ONLY || "vivekvora3226@gmail.com")
   .split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
 const onlyListed = (rows) => rows.filter((r) => NOTIFY_ONLY.includes(String(r.email || "").toLowerCase()));
 // IMPORTANT: go through the ibkr-proxy (8002), NOT the raw gateway (7175) —

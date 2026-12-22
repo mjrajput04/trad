@@ -37,7 +37,7 @@ const PORT = Number(process.env.ENGINE_PORT || 8066);
 const GW = process.env.GW_URL || "http://127.0.0.1:8002/v1/api";
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON = process.env.SUPABASE_ANON;
-const CONTROL_EMAIL = (process.env.CONTROL_EMAIL || "vivekvora32262@gmail.com").toLowerCase();
+const CONTROL_EMAIL = (process.env.CONTROL_EMAIL || "vivekvora3226@gmail.com").toLowerCase();
 const DATA_DIR = process.env.ENGINE_DATA || path.join(__dirname, "data");
 const JOURNAL_DIR = path.join(DATA_DIR, "journal");
 fs.mkdirSync(JOURNAL_DIR, { recursive: true });

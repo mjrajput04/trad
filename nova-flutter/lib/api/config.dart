@@ -37,5 +37,5 @@ class ApiConfig {
   static const ibkrAccountId = 'U25901412';
 
   /// The one account that owns the global switches (app-flags.ts).
-  static const controlEmail = 'vivekvora32262@gmail.com';
+  static const controlEmail = 'vivekvora3226@gmail.com';
 }
