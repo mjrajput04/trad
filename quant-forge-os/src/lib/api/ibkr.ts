@@ -29,7 +29,25 @@ export const GATEWAY_LOGIN_URL = `${GATEWAY_URL}/sso/Login`;
 // "whoever logged into THIS gateway" — which is what lets one build serve a
 // different client on their own gateway/proxy instance.
 const ENV_ACCOUNT: string = import.meta.env.VITE_IBKR_ACCOUNT_ID ?? "";
+const ACCOUNT_KEY = "nova_ibkr_account";
 let CURRENT_ACCOUNT = ENV_ACCOUNT;
+
+// Restore the account this browser already learned, the way etrade.ts does.
+//
+// Without this the module starts blank on every reload and gets its account
+// from exactly two places: adoptDetectedAccount(), which only fires when
+// initBrokerage()'s own probe returned 200, and TradingProvider, which pushes
+// the account through the ACTIVE-broker facade — so with E*TRADE selected the
+// push lands in etrade.ts and IBKR is left with "". That was invisible while
+// one desk was on screen at a time. Now both report side by side, and a blank
+// account turns `/portfolio/{acct}/positions/0` into `/portfolio//positions/0`,
+// which the gateway answers 400 — the trader's real shares vanish from the
+// page while the same browser on another machine, where IBKR happened to be
+// the selected desk, still shows them. Read it back here and IBKR stands up
+// its own account whichever desk the trader last picked.
+if (typeof window !== "undefined" && !CURRENT_ACCOUNT) {
+  try { CURRENT_ACCOUNT = localStorage.getItem(ACCOUNT_KEY) ?? ""; } catch { /* private mode */ }
+}
 
 export function setIBKRAccount(id: string) {
   if (id) CURRENT_ACCOUNT = id;
@@ -42,7 +60,7 @@ function adoptDetectedAccount(json: any) {
   if (!acct || acct === CURRENT_ACCOUNT) return;
   CURRENT_ACCOUNT = acct;
   if (typeof window !== "undefined") {
-    try { localStorage.setItem("nova_ibkr_account", acct); } catch { /* private mode */ }
+    try { localStorage.setItem(ACCOUNT_KEY, acct); } catch { /* private mode */ }
     window.dispatchEvent(new CustomEvent("nova:ibkr-account", { detail: acct }));
   }
 }
@@ -124,6 +142,34 @@ async function initBrokerage() {
   }
   await brokeragePromise;
   brokeragePromise = null; // allow a retry next call if it didn't take
+}
+
+/**
+ * Make sure we know the account number before anything that needs it goes out.
+ *
+ * initBrokerage() adopts the account as a side effect, but only when ITS probe
+ * came back 200 — and it gives up after a handful of reauth attempts. Anything
+ * that embeds the account then fails in a way that reads like a different
+ * problem than it is: a path with an empty account segment is a flat 400 from
+ * the gateway ("positions are not shown — IBKR did not answer"), and the order
+ * calls refuse with "log in to the gateway" at a gateway that is already
+ * logged in. One cheap re-ask fixes both, because /iserver/accounts answers
+ * fine on a live session even when the brokerage bridge is still coming up.
+ */
+let accountPromise: Promise<void> | null = null;
+async function resolveAccount(): Promise<void> {
+  if (CURRENT_ACCOUNT) return;
+  if (!accountPromise) {
+    accountPromise = (async () => {
+      const r = await rawFetch("/iserver/accounts").catch(() => null);
+      if (r?.ok) adoptDetectedAccount(await r.json().catch(() => null));
+    })();
+  }
+  try {
+    await accountPromise;
+  } finally {
+    accountPromise = null; // allow a retry on the next call if it didn't take
+  }
 }
 
 async function bootstrapSession(): Promise<boolean> {
@@ -267,9 +313,13 @@ async function ibkr<T>(path: string, options?: RequestInit): Promise<T> {
 
   // Callers build `/portfolio/${CURRENT_ACCOUNT}/…` BEFORE this runs; on the
   // very first call of an auto-detected instance the account was still "" and
-  // the path has an empty segment ("//"). Patch it in now that we know it.
-  if (CURRENT_ACCOUNT && path.includes("//")) {
-    path = path.replace("//", `/${CURRENT_ACCOUNT}/`);
+  // the path has an empty segment ("//"). Patch it in now that we know it —
+  // asking the gateway outright if initBrokerage() did not come back with one,
+  // because sending the gap costs a 400 and the page then reports the whole
+  // desk as down.
+  if (path.includes("//")) {
+    if (!CURRENT_ACCOUNT) await resolveAccount();
+    if (CURRENT_ACCOUNT) path = path.replace("//", `/${CURRENT_ACCOUNT}/`);
   }
 
   let res = await rawFetch(path, options);
@@ -691,6 +741,12 @@ export async function placeOrder(params: PlaceOrderParams) {
   }
 
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
+  // Ask before refusing. The account is not pushed into this module unless
+  // IBKR is the selected desk, so a trader sending an IBKR order from a
+  // browser set to E*TRADE used to be told to log into a gateway they were
+  // already logged into. If /iserver/accounts still will not name one, the
+  // session really is gone and the message below is the right one.
+  await resolveAccount();
   if (!CURRENT_ACCOUNT) {
     throw new Error("IBKR account not detected yet — log in to the gateway, then retry.");
   }
@@ -811,6 +867,12 @@ export async function cancelWorkingOrders(filter: { symbol?: string; conid?: num
 export async function closePosition(conid: number, quantity: number) {
   if (!quantity) throw new Error("Nothing to close");
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
+  // Ask before refusing. The account is not pushed into this module unless
+  // IBKR is the selected desk, so a trader sending an IBKR order from a
+  // browser set to E*TRADE used to be told to log into a gateway they were
+  // already logged into. If /iserver/accounts still will not name one, the
+  // session really is gone and the message below is the right one.
+  await resolveAccount();
   if (!CURRENT_ACCOUNT) {
     throw new Error("IBKR account not detected yet — log in to the gateway, then retry.");
   }
@@ -862,6 +924,12 @@ export async function protectPosition(conid: number, quantity: number, trailPct:
   if (!quantity) throw new Error("Nothing to protect");
   if (!(trailPct > 0)) throw new Error("Trail percent must be greater than zero");
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
+  // Ask before refusing. The account is not pushed into this module unless
+  // IBKR is the selected desk, so a trader sending an IBKR order from a
+  // browser set to E*TRADE used to be told to log into a gateway they were
+  // already logged into. If /iserver/accounts still will not name one, the
+  // session really is gone and the message below is the right one.
+  await resolveAccount();
   if (!CURRENT_ACCOUNT) {
     throw new Error("IBKR account not detected yet — log in to the gateway, then retry.");
   }

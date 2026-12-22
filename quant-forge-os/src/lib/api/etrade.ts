@@ -112,7 +112,21 @@ async function api<T>(path: string, options?: RequestInit): Promise<T> {
   return body as T;
 }
 
-function requireAccount(): string {
+/**
+ * The account key, asking the proxy for it if this browser has not been told.
+ *
+ * It used to be enough to read the remembered value: whichever desk was
+ * selected got its account pushed in by TradingProvider and polled by the
+ * header, and the other desk was not on screen. With both desks reporting at
+ * once, the FIRST load in a browser that only ever had IBKR selected has no
+ * E*TRADE account in localStorage and nothing has polled /api/status yet — so
+ * a straight throw here reported a connected broker as "did not answer".
+ * getAuthStatus() adopts the key as a side effect, so one call settles it.
+ */
+async function requireAccount(): Promise<string> {
+  if (!CURRENT_ACCOUNT) {
+    await getAuthStatus().catch(() => null);
+  }
   if (!CURRENT_ACCOUNT) {
     throw new Error("E*TRADE account not detected yet — connect the broker, then retry.");
   }
@@ -395,7 +409,7 @@ export async function searchSymbols(query: string) {
 // ---------------------------------------------------------------------------
 
 export async function getAccountSummary() {
-  const b = await api<any>(`/api/accounts/${requireAccount()}/balance`);
+  const b = await api<any>(`/api/accounts/${await requireAccount()}/balance`);
   return {
     netLiquidation: num(b.netAccountValue),
     buyingPower: num(b.buyingPower),
@@ -430,7 +444,7 @@ export interface Position {
 }
 
 export async function getPositions(): Promise<Position[]> {
-  const raw = await api<any[]>(`/api/accounts/${requireAccount()}/portfolio`);
+  const raw = await api<any[]>(`/api/accounts/${await requireAccount()}/portfolio`);
   return (raw ?? [])
     .filter((p) => num(p.quantity) !== 0)
     .map((p) => {
@@ -535,7 +549,7 @@ export async function getOrders() {
   // At 104 orders this account lost the four that opened an NVDA short, and
   // every later NVDA fill was matched against a long 200 that never existed —
   // $983 of invented loss, a +$803 day shown as -$180.
-  const raw = await api<any[]>(`/api/accounts/${requireAccount()}/orders?count=1000`);
+  const raw = await api<any[]>(`/api/accounts/${await requireAccount()}/orders?count=1000`);
   return (raw ?? []).map((o) => {
     const sym = String(o.symbol ?? "").toUpperCase();
     const isOption = o.securityType === "OPTN";
@@ -641,7 +655,7 @@ export async function placeOrder(params: PlaceOrderParams) {
   }
 
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
-  const account = requireAccount();
+  const account = await requireAccount();
   const ref = params.conid ? refFor(params.conid) : null;
   const isOption = ref?.kind === "OPT";
 
@@ -779,7 +793,7 @@ export async function cancelWorkingOrders(filter: { symbol?: string; conid?: num
 export async function closePosition(conid: number, quantity: number) {
   if (!quantity) throw new Error("Nothing to close");
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
-  const account = requireAccount();
+  const account = await requireAccount();
   const ref = refFor(conid);
   if (!ref) throw new Error("Unknown contract — refresh positions and retry");
 
@@ -872,7 +886,7 @@ export async function protectPosition(conid: number, quantity: number, trailPct:
   if (!quantity) throw new Error("Nothing to protect");
   if (!(trailPct > 0)) throw new Error("Trail percent must be greater than zero");
   if (!isRuntimeTradingAllowed()) throw new Error(TRADING_DISABLED_MESSAGE);
-  const account = requireAccount();
+  const account = await requireAccount();
   const ref = refFor(conid);
   if (!ref) throw new Error("Unknown contract — refresh positions and retry");
   const isOption = ref.kind === "OPT";
@@ -1010,7 +1024,7 @@ export async function getTrades(days = 6): Promise<Trade[]> {
 }
 
 export async function cancelOrder(orderId: string) {
-  return api<any>(`/api/accounts/${requireAccount()}/orders/cancel`, {
+  return api<any>(`/api/accounts/${await requireAccount()}/orders/cancel`, {
     method: "PUT",
     body: JSON.stringify({ orderId }),
   });
