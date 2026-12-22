@@ -7,7 +7,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { activeBroker, BROKERS, type BrokerId } from "./broker";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
-import { getTrades, getOrders, type Trade } from "./api/broker";
+import { getTrades, type Trade } from "./api/broker";
 
 /**
  * Ask each broker for everything it has, and let the broker layer clamp to
@@ -110,12 +110,12 @@ export async function getArchivedTrades(): Promise<Trade[]> {
 const etDay = (t: number) =>
   new Date(t).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
 
-async function getProvisionalFills(real: Trade[]): Promise<Trade[]> {
+async function getProvisionalFills(real: Trade[], broker: BrokerId = activeBroker()): Promise<Trade[]> {
   // E*TRADE needs none of this: its executions are BUILT from the order book
   // (see getTrades there), so an order can never be ahead of its own trade.
   // Running it anyway only risks counting the same fill twice.
-  if (activeBroker() === "etrade") return [];
-  const orders = await getOrders().catch(() => [] as any[]);
+  if (broker === "etrade") return [];
+  const orders = await ibkrApi.getOrders().catch(() => [] as any[]);
   const today = etDay(Date.now());
   const out: Trade[] = [];
   for (const o of orders as any[]) {
@@ -279,6 +279,19 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
     archiveOk,
     error,
   };
+}
+
+/**
+ * getBrokerHistory plus IBKR's filled-but-not-yet-reported orders — the same
+ * trades getTradesAllTime gives the selected broker, for any named one. The
+ * Analysis page reads both brokers through this, so today's fills show up in
+ * seconds there for each desk.
+ */
+export async function getBrokerHistoryLive(broker: BrokerId): Promise<BrokerHistory> {
+  const h = await getBrokerHistory(broker);
+  if (!h.liveOk) return h;
+  const provisional = await getProvisionalFills(h.trades, broker).catch(() => [] as Trade[]);
+  return provisional.length ? { ...h, trades: [...provisional, ...h.trades].sort((a, b) => b.time - a.time) } : h;
 }
 
 /** Open positions at one named broker, or null if it could not be asked. */
