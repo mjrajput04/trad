@@ -60,6 +60,8 @@ export interface EnginePosition {
 export interface AutoPosition {
   id: string;
   kind: "paper" | "live";
+  /** The desk it lives at. Missing on positions from before E*TRADE support: IBKR. */
+  broker?: "ibkr" | "etrade";
   symbol: string;
   conid: number;
   dir: 1 | -1;
@@ -113,6 +115,10 @@ export interface AutoStatus {
   bigTrailPct: number;
   /** Stated by the engine so no UI can imply leverage is used. */
   sizing?: "cash-only";
+  /** The desk NEW trades go to. An open position keeps its own (position.broker). */
+  broker?: "ibkr" | "etrade";
+  /** E*TRADE as the engine sees it: session state, and whether its server token is installed. */
+  etrade?: { state: string; connected: boolean; engineAccess: boolean };
   /** True when AUTO only simulates. Armed means real money unless this is set. */
   paper?: boolean;
   /** The inverse of paper, as the engine reports it. */
@@ -225,6 +231,10 @@ export const killEngine = () => engineFetch<EngineStatus>("/kill", {});
 /** Arm or disarm the auto-trader. Arming requires confirm: "AUTO". */
 export const setEngineAuto = (enabled: boolean, confirm?: string) =>
   engineFetch<EngineStatus>("/auto", { enabled, confirm });
+
+/** Which desk the auto-trader sends NEW trades to. An open position stays where it is. */
+export const setEngineAutoBroker = (broker: "ibkr" | "etrade") =>
+  engineFetch<EngineStatus>("/config", { autoBroker: broker });
 
 /** Close the auto position at market — with no stop, the only exit from a loser. */
 export const closeEngineAuto = () => engineFetch<EngineStatus>("/auto/close", {});

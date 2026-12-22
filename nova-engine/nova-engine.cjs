@@ -42,6 +42,11 @@ const DATA_DIR = process.env.ENGINE_DATA || path.join(__dirname, "data");
 const JOURNAL_DIR = path.join(DATA_DIR, "journal");
 fs.mkdirSync(JOURNAL_DIR, { recursive: true });
 
+// E*TRADE: where AUTO's orders and cash live when autoBroker is "etrade". The
+// market data still comes from IBKR; see etrade-desk.cjs for the proxy link.
+if (!process.env.ETRADE_ENGINE_TOKEN_FILE) process.env.ETRADE_ENGINE_TOKEN_FILE = path.join(DATA_DIR, "etrade-engine.token");
+let etrade = require("./etrade-desk.cjs").createDesk();
+
 // ---------------------------------------------------------------------------
 // Config + persisted state
 // ---------------------------------------------------------------------------
@@ -72,6 +77,12 @@ const DEFAULT_CONFIG = {
   // Note the broker enforces FINRA 4210 regardless of what is set here.
   minEquityUsd: 0,
   autoEnabled: false,       // the on/off switch the control account owns
+  // Which desk AUTO trades at: "etrade" or "ibkr". This decides where the
+  // ORDERS go and whose CASH sizes them; the scanner, quotes and bars come
+  // from IBKR either way. E*TRADE is the default because it holds the account
+  // above the $25k PDT line. An open position always stays with the desk it
+  // was opened at (pos.broker), so switching this never strands one.
+  autoBroker: "etrade",
   autoPaper: false,         // true = simulate instead of sending real orders.
                             // Not on the Engine page: AUTO is meant to be one
                             // switch. Flip it over the API to rehearse.
@@ -580,31 +591,49 @@ async function decide() {
  * forced liquidation. Cash only, and a margin call becomes arithmetically
  * impossible on the resulting position.
  */
-async function autoCashSize(symbol) {
+async function autoCashSize(symbol, broker = "ibkr") {
   const cfg = state.config;
-  let sum;
-  try {
-    sum = await gw(`/portfolio/${gwStatus.account}/summary`);
-  } catch (e) {
-    log("warn", `auto ${symbol}: cannot read the account summary (${e.message}) — skipping`);
-    return 0;
+  let room;
+  let detail;
+  if (broker === "etrade") {
+    // E*TRADE's "cash available for investment" is already the unborrowed
+    // figure — its margin buying power is reported separately and not used.
+    try {
+      const b = await etrade.balance();
+      room = Math.max(b.cash, 0);
+      detail = `E*TRADE cash available for investment $${b.cash.toFixed(0)}, margin not used`;
+    } catch (e) {
+      log("warn", `auto ${symbol}: cannot read the E*TRADE balance (${e.message}) — skipping`);
+      return 0;
+    }
+  } else {
+    let sum;
+    try {
+      sum = await gw(`/portfolio/${gwStatus.account}/summary`);
+    } catch (e) {
+      log("warn", `auto ${symbol}: cannot read the account summary (${e.message}) — skipping`);
+      return 0;
+    }
+
+    const avail = num(sum?.availablefunds?.amount);
+    const excess = num(sum?.excessliquidity?.amount);
+    const cash = num(sum?.totalcashvalue?.amount);
+    const bp = num(sum?.buyingpower?.amount);
+
+    // The binding constraint is whichever of these is smallest and positive.
+    // availablefunds is what may be committed; excessliquidity is the distance
+    // to a margin call; cash above zero means nothing is currently borrowed.
+    // Negative cash (an existing loan) is not a reason to borrow more, so it
+    // clamps to zero rather than being ignored.
+    room = Math.min(
+      Math.max(avail, 0),
+      Math.max(excess, 0),
+      Math.max(cash, 0),
+    );
+    detail =
+      `available $${avail.toFixed(0)}, excess liq $${excess.toFixed(0)}, cash $${cash.toFixed(0)}, ` +
+      `buying power $${bp.toFixed(0)} — not used, it is borrowed money`;
   }
-
-  const avail = num(sum?.availablefunds?.amount);
-  const excess = num(sum?.excessliquidity?.amount);
-  const cash = num(sum?.totalcashvalue?.amount);
-  const bp = num(sum?.buyingpower?.amount);
-
-  // The binding constraint is whichever of these is smallest and positive.
-  // availablefunds is what may be committed; excessliquidity is the distance
-  // to a margin call; cash above zero means nothing is currently borrowed.
-  // Negative cash (an existing loan) is not a reason to borrow more, so it
-  // clamps to zero rather than being ignored.
-  const room = Math.min(
-    Math.max(avail, 0),
-    Math.max(excess, 0),
-    Math.max(cash, 0),
-  );
 
   const notional = Math.min(
     room * (cfg.autoFundsPct / 100),
@@ -613,16 +642,14 @@ async function autoCashSize(symbol) {
 
   if (notional < cfg.autoMinNotionalUsd) {
     log("warn",
-      `auto ${symbol}: only $${room.toFixed(0)} of cash free ` +
-      `(available $${avail.toFixed(0)}, excess liq $${excess.toFixed(0)}, cash $${cash.toFixed(0)}, ` +
-      `buying power $${bp.toFixed(0)} — not used, it is borrowed money) — ` +
+      `auto ${symbol}: only $${room.toFixed(0)} of cash free (${detail}) — ` +
       `below the $${cfg.autoMinNotionalUsd} minimum, skipping`);
     return 0;
   }
 
   log("info",
     `auto ${symbol}: sizing $${notional.toFixed(0)} from $${room.toFixed(0)} free cash ` +
-    `(${cfg.autoFundsPct}%), no leverage`);
+    `at ${broker === "etrade" ? "E*TRADE" : "IBKR"} (${cfg.autoFundsPct}%), no leverage`);
   return notional;
 }
 
@@ -639,11 +666,16 @@ async function autoCashSize(symbol) {
  * So the number is still read, still logged, and still reported in status —
  * it just does not stand in the way.
  */
-async function equityInfo() {
+async function equityInfo(broker = "ibkr") {
   try {
-    const acct = gwStatus.account;
-    const s = await gw(`/portfolio/${acct}/summary`);
-    const nl = num(s?.netliquidation?.amount);
+    let nl;
+    if (broker === "etrade") {
+      nl = (await etrade.balance()).netValue;
+    } else {
+      const acct = gwStatus.account;
+      const s = await gw(`/portfolio/${acct}/summary`);
+      nl = num(s?.netliquidation?.amount);
+    }
     const min = state.config.minEquityUsd;
     const ok = !(min > 0) || nl >= min;
     if (!ok) {
@@ -1037,6 +1069,16 @@ function autoLive() {
   return !state.config.autoPaper;
 }
 
+/** The desk NEW auto trades go to (state.config.autoBroker). */
+function autoDesk() {
+  return state.config.autoBroker === "etrade" ? "etrade" : "ibkr";
+}
+/** The desk an existing position lives at. Anything opened before E*TRADE support is IBKR's. */
+const posBroker = (pos) => (pos && pos.broker === "etrade" ? "etrade" : "ibkr");
+const deskName = (b) => (b === "etrade" ? "E*TRADE" : "IBKR");
+// E*TRADE's pre-market opens at 07:00 ET; IBKR's at 04:00.
+const ETRADE_PRE_OPEN_MIN = 7 * 60;
+
 /**
  * The session AUTO may open a trade in right now, or null.
  *
@@ -1176,6 +1218,20 @@ async function autoDecide(t) {
   if (!session) return;
   if (cfg.autoReentryMinutes <= 0 && state.auto.lastEntryKey === day.key) return;
   if (cfg.autoReentryMinutes > 0 && Date.now() - state.auto.lastScanAt < cfg.autoReentryMinutes * 60000) return;
+  const desk = autoDesk();
+  if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) return;
+  if (desk === "etrade" && autoLive()) {
+    // E*TRADE's session expires at midnight ET and needs a person to renew it.
+    // Until then there is nowhere to send an order, so do not even scan.
+    const es = await etrade.status();
+    if (!es.connected) {
+      if (Date.now() - (state.auto.etradeWarnAt || 0) > 30 * 60000) {
+        state.auto.etradeWarnAt = Date.now();
+        log("warn", `AUTO waiting: E*TRADE is ${es.state} — authorise it on the Broker page`);
+      }
+      return;
+    }
+  }
   state.auto.lastScanAt = Date.now();
 
   let picks = await autoScan(session);
@@ -1194,7 +1250,7 @@ async function autoDecide(t) {
   let qtyBefore = 0;
   if (autoLive()) {
     try {
-      qtyBefore = await positionQtyOrThrow(p.conid);
+      qtyBefore = desk === "etrade" ? await etrade.positionQty(p.symbol) : await positionQtyOrThrow(p.conid);
     } catch (e) {
       log("warn", `auto ${p.symbol}: cannot read the account position (${e.message}) — skipping`);
       return;
@@ -1208,7 +1264,7 @@ async function autoDecide(t) {
   // Cash-only sizing. In paper mode there is no account to read, so fall back
   // to the ceiling — paper is for watching the logic, not the balance.
   const notional = autoLive()
-    ? await autoCashSize(p.symbol)
+    ? await autoCashSize(p.symbol, desk)
     : Math.min(cfg.autoMaxNotionalUsd, 12000);
   if (!(notional > 0)) return;
 
@@ -1218,6 +1274,7 @@ async function autoDecide(t) {
   const pos = {
     id: `auto-${day.key.replace(/-/g, "")}-${p.symbol}-${Date.now() % 100000}`,
     kind: autoLive() ? "live" : "paper",
+    broker: desk,                     // the desk this position lives at, for its whole life
     symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
     qtyBefore,                        // shares of this symbol held before auto entered
     session,                          // which session it was opened in — decides MKT vs marketable LMT
@@ -1246,6 +1303,17 @@ async function autoDecide(t) {
     try {
       await autoPlace(pos);
     } catch (e) {
+      if (desk === "etrade") {
+        // An E*TRADE submit is preview -> place -> verify over HTTP, and an
+        // error on the way back does not prove the order never landed. Keep
+        // the slot and let autoManageEtrade() look for it in the order book;
+        // it frees the slot only after a clean read that shows nothing.
+        pos.lostSubmit = { at: Date.now(), action: p.dir > 0 ? "BUY" : "SELL_SHORT", error: e.message.slice(0, 120) };
+        pos.orders = { parent: null, parentId: null, trail: null, trailId: null };
+        log("error", `AUTO ${p.symbol} E*TRADE entry: ${e.message} — checking the order book before freeing the slot`);
+        save();
+        return;
+      }
       pos.status = "closed";
       pos.why = `submit error: ${e.message.slice(0, 60)}`;
       pos.closed = Date.now();
@@ -1255,7 +1323,7 @@ async function autoDecide(t) {
       return;
     }
   }
-  log("trade", `AUTO ${pos.kind.toUpperCase()} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
+  log("trade", `AUTO ${pos.kind.toUpperCase()} ${deskName(desk)} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
     `(${SESSION_LABEL[session]}, ${p.chgPct > 0 ? "+" : ""}${p.chgPct}% today, $${round2(qty * ref)} cash) — ` +
     `runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
   notify.entered(pos);
@@ -1269,6 +1337,7 @@ async function autoDecide(t) {
  * position would sit with no resting exit at all until the engine noticed.
  */
 async function autoPlace(pos) {
+  if (posBroker(pos) === "etrade") return autoPlaceEtrade(pos);
   if (!gwStatus.account) throw new Error("no IBKR account");
   const acctId = gwStatus.account;
   const side = pos.dir > 0 ? "BUY" : "SELL";
@@ -1297,6 +1366,31 @@ async function autoPlace(pos) {
       : { acctId, conid: pos.conid, cOID, orderType: "MKT", side, quantity: pos.qty, tif: "DAY" },
   ]);
   void close;
+}
+
+/**
+ * The same entry at E*TRADE: market in regular hours, a marketable DAY limit
+ * in the EXTENDED session outside them (E*TRADE takes nothing else there).
+ * E*TRADE has no client order ref to look an order up by later, so the order
+ * is tracked by the id E*TRADE hands back.
+ */
+async function autoPlaceEtrade(pos) {
+  const outside = pos.session !== "rth";
+  pos.orders = { parent: null, parentId: null, trail: null, trailId: null };
+  const r = await etrade.submit({
+    symbol: pos.symbol,
+    action: pos.dir > 0 ? "BUY" : "SELL_SHORT",
+    quantity: pos.qty,
+    priceType: outside ? "LIMIT" : "MARKET",
+    ...(outside ? { limitPrice: pos.limit } : {}),
+    orderTerm: "GOOD_FOR_DAY",
+    marketSession: outside ? "EXTENDED" : "REGULAR",
+  });
+  pos.orders.parent = r.orderId;
+  pos.orders.parentId = r.orderId;
+  if (!r.verified) {
+    log("warn", `AUTO ${pos.symbol}: E*TRADE took order #${r.orderId} but it is not in the order book yet — tracking it by id`);
+  }
 }
 
 /**
@@ -1349,6 +1443,7 @@ async function autoTrail(pos) {
   if (want == null) return;                       // not in profit enough yet
 
   const price = autoPriceForProfit(pos, want);
+  if (posBroker(pos) === "etrade") return autoTrailEtrade(pos, want, price);
   // Only act when the level actually moves, or nothing is resting yet.
   if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.01) return;
 
@@ -1379,6 +1474,65 @@ async function autoTrail(pos) {
   }
 }
 
+/**
+ * The profit stop at E*TRADE. Same rule, three differences:
+ *
+ *   - E*TRADE confirms a cancel later (CANCEL_REQUESTED first), and a sell
+ *     placed while the old stop still holds the shares is rejected. So the
+ *     old stop must be seen CANCELLED before the new one goes in; if it is
+ *     not, the old one stays and the move is retried — the profit it locks is
+ *     lower, never none.
+ *   - every replace is a cancel + preview + place + verify, so the stop moves
+ *     at most every 15 s and by at least 5 cents.
+ *   - E*TRADE stops trigger in the regular session only.
+ */
+async function autoTrailEtrade(pos, want, price) {
+  if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.05) return;
+  // Every attempt — placed, failed or left waiting on a cancel — stamps trailAt,
+  // so a stop E*TRADE keeps refusing is retried every 15 s, not every tick.
+  if (pos.trailAt && Date.now() - pos.trailAt < 15000) return;
+  const action = pos.dir > 0 ? "SELL" : "BUY_TO_COVER";
+  try {
+    if (pos.trailArmed && pos.orders.trailId) {
+      await etrade.cancel(pos.orders.trailId);
+      const old = await etrade.waitFinal(pos.symbol, pos.orders.trailId);
+      if (old.status === "Filled") {
+        return autoClosePos(pos, old.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+      }
+      if (old.status === "Working") {
+        pos.trailAt = Date.now();
+        log("warn", `AUTO ${pos.symbol}: E*TRADE has not confirmed the old stop's cancel — keeping it at $${pos.trailStop}, retrying`);
+        return;
+      }
+      pos.trailArmed = false;
+      pos.orders.trailId = null;
+    }
+    const r = await etrade.submit({
+      symbol: pos.symbol,
+      action,
+      quantity: pos.qty,
+      priceType: "STOP",
+      stopPrice: price,
+      orderTerm: "GOOD_UNTIL_CANCEL",
+      marketSession: "REGULAR",
+    });
+    pos.orders.trail = r.orderId;
+    pos.orders.trailId = r.orderId;
+    pos.trailArmed = true;
+    pos.trailStop = price;
+    pos.trailLevelUsd = want;
+    pos.trailAt = Date.now();
+    log("trade",
+      `AUTO ${pos.symbol} E*TRADE profit stop → $${price} (locks +$${want.toFixed(0)}, peak +$${(pos.peakPnl || 0).toFixed(0)}; ` +
+      `triggers in regular hours only)`);
+    save();
+  } catch (e) {
+    pos.trailArmed = false;
+    pos.trailAt = Date.now();
+    log("warn", `AUTO ${pos.symbol} could not set the E*TRADE profit stop at $${price}: ${e.message}`);
+  }
+}
+
 /** Watch the open auto position: fills, P&L, and the underwater warning. */
 async function autoManage() {
   const pos = state.auto.position;
@@ -1400,6 +1554,8 @@ async function autoManage() {
         if (live <= want) return autoClosePos(pos, pos.trailStop, `trail +$${want.toFixed(0)}`);
       }
     }
+  } else if (posBroker(pos) === "etrade") {
+    if (await autoManageEtrade(pos)) return;
   } else if (pos.closing) {
     // A hand close / kill is in flight. Book it only when IBKR says we are
     // actually out; if the close order came back rejected, say so loudly —
@@ -1492,6 +1648,141 @@ async function autoManage() {
   save();
 }
 
+/**
+ * autoManage() for a position at E*TRADE: a lost entry, the entry fill, the
+ * profit stop's fill, a close in flight, and shares that left the account.
+ * Returns true when it has dealt with the position and autoManage() should
+ * stop there; false lets the P&L and the trail run as usual.
+ *
+ * The broker is read at most every 5 s — E*TRADE is REST and rate-limited, and
+ * the price itself still comes from IBKR every tick. An unreadable order book
+ * or portfolio concludes NOTHING: empty during a hiccup is not gone.
+ */
+async function autoManageEtrade(pos) {
+  if (Date.now() - (pos.etCheckAt || 0) < 5000) return !!pos.closing || pos.status !== "open";
+  pos.etCheckAt = Date.now();
+
+  let book = null;
+  try {
+    book = await etrade.orders(pos.symbol);
+  } catch (e) {
+    if (Date.now() - (state.auto.etBookWarnAt || 0) > 5 * 60000) {
+      state.auto.etBookWarnAt = Date.now();
+      log("warn", `AUTO ${pos.symbol}: cannot read the E*TRADE order book (${e.message}) — concluding nothing`);
+    }
+  }
+  const byId = new Map((book || []).map((o) => [o.id, o]));
+
+  // A hand close / kill is in flight: booked only once E*TRADE shows us out.
+  if (pos.closing) {
+    const held = await etrade.positionQty(pos.symbol).catch(() => null);
+    const co = pos.orders.closeId ? byId.get(String(pos.orders.closeId)) : null;
+    if (held !== null && autoHeldQty(pos, held) < 1) {
+      autoClosePos(pos, (co && co.avgPrice) || pos.last, pos.closeWhy || "manual");
+      return true;
+    }
+    if (co && (co.status === "Cancelled" || co.status === "Rejected")) {
+      pos.closing = false;
+      pos.orders.close = null;
+      pos.orders.closeId = null;
+      log("error", `AUTO ${pos.symbol} E*TRADE close order ${co.rawStatus} — STILL OPEN with no exit order. ` +
+        `Close it on E*TRADE with a limit order.`);
+      notify.closeFailed(pos, co.rawStatus);
+      save();
+      return true;
+    }
+    if (Date.now() - (pos.closeSentAt || 0) > 60000) {
+      pos.closeSentAt = Date.now();
+      log("warn", `AUTO ${pos.symbol} close still unfilled at E*TRADE (${pos.closeWhy}) — holding the slot`);
+    }
+    save();
+    return true;
+  }
+  if (!book) return pos.status !== "open";
+
+  // An entry whose submit errored on the way back: find it, or free the slot
+  // once 90 s of clean reads have shown nothing.
+  if (pos.status === "pending" && !pos.orders.parentId && pos.lostSubmit) {
+    const found = book.find((o) =>
+      o.action === pos.lostSubmit.action &&
+      (o.placedTime === 0 || o.placedTime >= pos.opened - 5000) &&
+      o.status !== "Cancelled" && o.status !== "Rejected");
+    if (found) {
+      pos.orders.parent = found.id;
+      pos.orders.parentId = found.id;
+      log("warn", `AUTO ${pos.symbol}: the errored E*TRADE entry did land — order #${found.id}, tracking it`);
+      delete pos.lostSubmit;
+      notify.entered(pos);
+      save();
+    } else if (Date.now() - pos.lostSubmit.at > 90000) {
+      pos.status = "closed";
+      pos.why = `submit error: ${pos.lostSubmit.error.slice(0, 60)}`;
+      pos.closed = Date.now();
+      state.auto.position = null;
+      log("error", `AUTO ${pos.symbol} E*TRADE entry never reached the order book (${pos.lostSubmit.error}) — slot freed`);
+      save();
+      return true;
+    } else {
+      return true;
+    }
+  }
+
+  // Entry fill. A DAY limit that expires part-filled still leaves shares.
+  const parent = pos.orders.parentId ? byId.get(String(pos.orders.parentId)) : null;
+  if (pos.status === "pending" && parent) {
+    const dead = parent.status === "Cancelled" || parent.status === "Rejected";
+    if (parent.status === "Filled" || (dead && parent.filledQty > 0)) {
+      pos.entry = parent.avgPrice || pos.ref;
+      if (parent.filledQty > 0 && parent.filledQty !== pos.qty) {
+        log("warn", `AUTO ${pos.symbol}: E*TRADE filled ${parent.filledQty} of ${pos.qty} — carrying ${parent.filledQty}`);
+        pos.qty = parent.filledQty;
+      }
+      pos.status = "open";
+      pos.filledAt = Date.now();
+      log("trade", `AUTO ${pos.symbol} entry filled @ ${pos.entry} (E*TRADE)`);
+    } else if (dead) {
+      pos.status = "closed";
+      pos.why = `entry ${parent.rawStatus}`;
+      pos.closed = Date.now();
+      state.auto.position = null;
+      log("warn", `AUTO ${pos.symbol} E*TRADE entry ${parent.rawStatus}`);
+      save();
+      return true;
+    }
+  }
+
+  // The profit stop filled: out, at its own price.
+  const tr = pos.orders.trailId ? byId.get(String(pos.orders.trailId)) : null;
+  if (pos.status === "open" && tr && tr.status === "Filled") {
+    autoClosePos(pos, tr.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+    return true;
+  }
+  // Cancelled or rejected from outside (the E*TRADE app, an expiry): the
+  // profit is unprotected — autoTrail() puts a new one in.
+  if (tr && (tr.status === "Cancelled" || tr.status === "Rejected")) {
+    pos.trailArmed = false;
+    pos.orders.trailId = null;
+    log("warn", `AUTO ${pos.symbol}: E*TRADE profit stop ${tr.rawStatus} — re-arming`);
+  }
+
+  // The shares left the account (sold by hand in E*TRADE, a borrow recall).
+  // E*TRADE's portfolio can trail an execution by seconds, so flat has to be
+  // seen twice, 30 s apart, and not in the first minute after the fill.
+  if (pos.status === "open") {
+    const live = await etrade.positionQty(pos.symbol).catch(() => null);
+    if (live !== null && autoHeldQty(pos, live) < 1) {
+      if (!pos.flatSeenAt) pos.flatSeenAt = Date.now();
+      else if (Date.now() - pos.flatSeenAt > 30000 && Date.now() - (pos.filledAt || pos.opened) > 60000) {
+        autoClosePos(pos, pos.last, "closed at broker");
+        return true;
+      }
+    } else if (live !== null) {
+      pos.flatSeenAt = null;
+    }
+  }
+  return pos.status !== "open";
+}
+
 function autoClosePos(pos, px, why) {
   pos.exit = round2(px);
   pos.why = why;
@@ -1525,6 +1816,7 @@ async function autoCloseManual(why = "manual") {
   if (pos.closing) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
 
   if (pos.kind === "paper") { autoClosePos(pos, pos.last, why); return pos; }
+  if (posBroker(pos) === "etrade") return autoCloseEtrade(pos, why);
 
   // Read the real quantity BEFORE cancelling anything: if the gateway cannot
   // be reached we must not strip the exit order off a live position.
@@ -1584,6 +1876,88 @@ async function autoCloseManual(why = "manual") {
   return pos;
 }
 
+/**
+ * autoCloseManual() at E*TRADE. The same rules — read the real quantity first,
+ * sell back only auto's own shares, stay `closing` until the account is flat —
+ * plus one of E*TRADE's: a resting stop holds the shares, and a sell placed
+ * against them is rejected. So the stop (and a still-working entry) must be
+ * seen CANCELLED before the close goes in; if E*TRADE has not confirmed it,
+ * this throws and leaves the stop where it is rather than closing half-blind.
+ */
+async function autoCloseEtrade(pos, why) {
+  let acctQty;
+  try {
+    acctQty = await etrade.positionQty(pos.symbol);
+  } catch (e) {
+    throw new Error(`Cannot read the ${pos.symbol} position at E*TRADE (${e.message}) — not closing blind`);
+  }
+
+  const toCancel = [pos.orders.trailId, pos.status === "pending" ? pos.orders.parentId : null].filter(Boolean);
+  for (const id of toCancel) {
+    await etrade.cancel(id).catch((e) => log("warn", `E*TRADE cancel #${id}: ${e.message}`));
+    const o = await etrade.waitFinal(pos.symbol, id);
+    if (o.status === "Working") {
+      throw new Error(`E*TRADE has not confirmed cancelling order #${id} yet — try the close again in a few seconds`);
+    }
+    if (String(id) === String(pos.orders.trailId)) {
+      pos.orders.trailId = null;
+      pos.trailArmed = false;
+      if (o.status === "Filled") {
+        // The profit stop beat us to it: already out, at its price.
+        autoClosePos(pos, o.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+        return pos;
+      }
+    } else if (o.filledQty > 0 && pos.status === "pending") {
+      pos.entry = o.avgPrice || pos.ref;
+      pos.qty = o.filledQty;
+      pos.status = "open";
+      pos.filledAt = Date.now();
+    }
+  }
+  if (toCancel.length) {
+    // What is held may have changed while the cancels settled (an entry that
+    // filled at the last moment). If the re-read fails, the first one stands.
+    acctQty = await etrade.positionQty(pos.symbol).catch(() => acctQty);
+  }
+
+  const mine = Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0);
+  const sellQty = Math.min(pos.qty, Math.max(0, Math.round(mine)));
+  if (sellQty < 1) { autoClosePos(pos, pos.last, why); return pos; }
+  if (sellQty < pos.qty) {
+    log("warn", `AUTO ${pos.symbol}: only ${sellQty} of ${pos.qty} shares still held at E*TRADE — closing that much`);
+  }
+
+  // Extended hours at E*TRADE take DAY limits only; in regular hours, or when
+  // no session is open at all, a market order (queued for the next open).
+  const t = et();
+  const s = sessionNow(t);
+  const extended = (s === "pre" && t.min >= ETRADE_PRE_OPEN_MIN) || s === "post";
+  const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
+  const limit = round2(ref * (1 - pos.dir * state.config.autoLimitSlipPct / 100));
+  const useLimit = extended && ref > 0;
+  const r = await etrade.submit({
+    symbol: pos.symbol,
+    action: pos.dir > 0 ? "SELL" : "BUY_TO_COVER",
+    quantity: sellQty,
+    priceType: useLimit ? "LIMIT" : "MARKET",
+    ...(useLimit ? { limitPrice: limit } : {}),
+    orderTerm: "GOOD_FOR_DAY",
+    marketSession: useLimit ? "EXTENDED" : "REGULAR",
+  });
+  pos.orders.close = r.orderId;
+  pos.orders.closeId = r.orderId;
+  pos.closeLimit = useLimit ? limit : null;
+  pos.closing = true;
+  pos.closeWhy = why;
+  pos.closeSentAt = Date.now();
+  log("warn",
+    `AUTO ${pos.symbol} E*TRADE close order #${r.orderId} sent (${why}` +
+    `${useLimit ? `, limit $${limit} in extended hours` : s === "rth" ? ", market" : ", market — queued for the next regular session"}` +
+    `) — position stays open until E*TRADE confirms`);
+  save();
+  return pos;
+}
+
 function autoStatus() {
   const pos = state.auto.position;
   const cfg = state.config;
@@ -1599,6 +1973,14 @@ function autoStatus() {
     bigProfitUsd: cfg.autoBigProfitUsd,
     bigTrailPct: cfg.autoBigTrailPct,
     sizing: "cash-only",     // stated so no UI can imply leverage is used
+    // Where new trades go, and whether that desk can take one. The open
+    // position (below) carries its own broker.
+    broker: autoDesk(),
+    etrade: {
+      state: etradeSeen.state,
+      connected: !!etradeSeen.connected,
+      engineAccess: etrade.hasToken(),   // the server-to-server token is installed
+    },
     paper: !!cfg.autoPaper,  // AUTO runs for real unless this is set
     live: autoLive(),
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
@@ -1637,6 +2019,8 @@ function autoStatus() {
 // ---------------------------------------------------------------------------
 let ticking = false;
 let lastGwCheck = 0;
+let lastEtCheck = 0;
+let etradeSeen = { state: "UNKNOWN", connected: false };
 async function tick() {
   if (ticking) return;
   ticking = true;
@@ -1649,6 +2033,7 @@ async function tick() {
     const session = sessionNow(t);
     const marketWindow = !!session;
     if (Date.now() - lastGwCheck > (marketWindow ? 20000 : 120000)) { lastGwCheck = Date.now(); await checkGateway(); }
+    if (Date.now() - lastEtCheck > (marketWindow ? 20000 : 120000)) { lastEtCheck = Date.now(); etradeSeen = await etrade.status(true); }
     if (!marketWindow) {
       day.phase = "closed";
       return;
@@ -1659,7 +2044,9 @@ async function tick() {
     // MANAGE FIRST, ALWAYS. An open position is money at risk; finding the
     // next trade is not. If one of them has to be skipped because the gateway
     // is slow, it must never be this one.
-    if (gwStatus.authenticated || state.auto.position?.kind === "paper") {
+    // A position at E*TRADE is managed even with IBKR down: its fills, its stop
+    // and its close are E*TRADE's, and only the mark-to-market price goes stale.
+    if (gwStatus.authenticated || state.auto.position?.kind === "paper" || posBroker(state.auto.position) === "etrade") {
       await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
     }
     // Then look for an entry. autoDecide re-checks the session, the arm switch
@@ -1810,6 +2197,10 @@ function setConfig(body) {
   for (const k of ["autoPremarket", "autoAfterHours", "autoLongOnly"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
+  if (body.autoBroker !== undefined) {
+    if (!["ibkr", "etrade"].includes(body.autoBroker)) throw new Error("autoBroker must be ibkr or etrade");
+    next.autoBroker = body.autoBroker;
+  }
   state.config = next;
   log("info", `config updated: ${JSON.stringify(body)}`);
 }
@@ -1879,10 +2270,20 @@ const server = http.createServer(async (req, res) => {
         // "off" on this box, so the branch never ran. They key off AUTO's own
         // live/paper flag now.
         if (autoLive()) {
-          if (!(await checkGateway())) return send(409, { error: "IBKR session is not authenticated" });
+          // IBKR is needed either way: it supplies the scanner and the quotes.
+          if (!(await checkGateway())) return send(409, { error: "IBKR session is not authenticated (it supplies AUTO's market data)" });
+          const desk = autoDesk();
+          if (desk === "etrade") {
+            if (!etrade.hasToken()) {
+              return send(409, { error: "The engine has no E*TRADE access token on the server yet — it cannot place E*TRADE orders" });
+            }
+            const es = await etrade.status(true);
+            etradeSeen = es;
+            if (!es.connected) return send(409, { error: `E*TRADE is ${es.state} — authorise it on the Broker page first` });
+          }
           // No equity floor by default. The figure is still read so the PDT
           // position is on the record rather than silently ignored.
-          const eq = await equityInfo();
+          const eq = await equityInfo(desk);
           if (eq.blocked) {
             return send(409, { error: `Net liquidation $${eq.netLiquidation.toFixed(0)} is under the configured floor of $${state.config.minEquityUsd}` });
           }
@@ -1893,7 +2294,7 @@ const server = http.createServer(async (req, res) => {
       }
       state.config.autoEnabled = on;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · ${state.config.autoFundsPct}% of free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · trades at ${deskName(autoDesk())} · ${state.config.autoFundsPct}% of free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
       save();
       return send(200, status());
     }
@@ -1949,4 +2350,9 @@ if (require.main === module) {
 }
 
 // Exposed for the offline replay test (test-replay.cjs); not used in production.
-module.exports = { state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot };
+module.exports = {
+  state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot,
+  // AUTO, for test-etrade.cjs: the E*TRADE desk is swapped for a fake there.
+  autoDecide, autoManage, autoCloseManual, autoStatus, setConfig,
+  _setEtradeDesk: (d) => { etrade = d; },
+};

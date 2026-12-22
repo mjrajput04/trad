@@ -134,6 +134,7 @@ function entered(p) {
       ["Notional", money(p.qty * p.ref)],
       ["Target", `${money(p.target)} (${signed(p.targetUsd)})`, "#0a7d38"],
       ["Stop loss", "NONE — held until target", "#b3232c"],
+      ["Broker", p.broker === "etrade" ? "E*TRADE" : "IBKR"],
       ["Mode", p.kind.toUpperCase()],
     ],
     "This position is held until the target fills. There is no stop and no end-of-day exit. NOVA Auto-Trader · https://nassphx.com/engine"
@@ -193,8 +194,9 @@ function underwater(p, pct) {
 // with no exit order resting against them. This is the one notice that asks
 // for action at the broker, so it says exactly what to do.
 function closeFailed(p, status) {
+  const etrade = p.broker === "etrade";
   const title = `🚨 ${p.symbol} close ${status} — position STILL OPEN`;
-  const body = `${p.qty} shares still held with no exit order. Close it in TWS.`;
+  const body = `${p.qty} shares still held with no exit order. Close it ${etrade ? "on E*TRADE" : "in TWS"}.`;
   const html = shell(
     `🚨 Close failed — ${p.symbol} is still open`,
     [
@@ -205,7 +207,9 @@ function closeFailed(p, status) {
       ["Close order", String(status), "#b3232c"],
       ["Exit order resting", "NONE — cancelled", "#b3232c"],
     ],
-    "The market order sent to close this position came back " + status + ". Outside regular trading hours IBKR rejects market orders — the 23x5 night session accepts limit orders only. The take-profit order was already cancelled, so these shares currently have no exit order of any kind. Close the position with a LIMIT order in TWS or IBKR mobile. The engine is holding the trade slot and will not open anything new. NOVA Auto-Trader · https://nassphx.com/engine"
+    etrade
+      ? "The order sent to close this position at E*TRADE came back " + status + ". The profit stop was already cancelled, so these shares currently have no exit order of any kind. Close the position on E*TRADE (website or app) — outside regular hours with a LIMIT order, which is all E*TRADE accepts then. The engine is holding the trade slot and will not open anything new. NOVA Auto-Trader · https://nassphx.com/engine"
+      : "The market order sent to close this position came back " + status + ". Outside regular trading hours IBKR rejects market orders — the 23x5 night session accepts limit orders only. The take-profit order was already cancelled, so these shares currently have no exit order of any kind. Close the position with a LIMIT order in TWS or IBKR mobile. The engine is holding the trade slot and will not open anything new. NOVA Auto-Trader · https://nassphx.com/engine"
   );
   fire(title, body, html, { type: "fill", route: "/engine", symbol: p.symbol });
 }

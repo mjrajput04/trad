@@ -9,7 +9,7 @@ import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
 import { fmtMoney } from "@/lib/market-data";
 import {
-  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto,
+  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto, setEngineAutoBroker,
   type AutoStatus, type EngineStatus,
 } from "@/lib/api/engine";
 import { getAllBalances } from "@/lib/api/multi-broker";
@@ -112,12 +112,16 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
     onSuccess: (s) => { refresh(s); toast.warning("Kill switch: everything flattened, auto-trader OFF"); },
     onError: (e: Error) => toast.error(e.message),
   });
+  const moveDesk = useMutation({
+    mutationFn: (b: BrokerId) => setEngineAutoBroker(b),
+    onSuccess: (s, b) => { refresh(s); toast.success(`New auto trades go to ${brokerInfo(b).name}`); },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   // BOTH DESKS, like every other page. The auto-trader sizes from free cash,
   // so free cash is the number that decides whether it can trade at all —
   // and the money sits at two firms. This comes from the browser's own broker
-  // layer rather than the engine, which reaches only one of them (see the
-  // note on the IBKR badge below).
+  // layer; the engine reads the cash of the one desk it trades at itself.
   const { data: balances } = useQuery({
     queryKey: ["all-balances"],
     queryFn: getAllBalances,
@@ -169,20 +173,31 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         {BROKERS.map((b) => {
           const r = deskOf(b.id);
-          const tradesHere = b.id === "ibkr";
+          // An engine from before E*TRADE support sends no broker: it trades IBKR.
+          const tradesHere = b.id === (auto.broker ?? "ibkr");
           return (
             <div key={b.id} className="rounded-2xl glass p-4">
               <div className="flex items-center gap-2">
                 <BrokerBadge broker={b.id} />
                 <span className="text-sm font-semibold">{brokerInfo(b.id).name}</span>
-                <span
-                  className={cn(
-                    "ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold",
-                    tradesHere ? "bg-bull/15 text-bull" : "bg-surface-2 text-muted-foreground",
-                  )}
-                >
-                  {tradesHere ? "trades here" : "reporting only"}
-                </span>
+                {tradesHere ? (
+                  <span className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold bg-bull/15 text-bull">
+                    trades here
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!auto.broker || moveDesk.isPending}
+                    onClick={() => {
+                      if (window.confirm(`Send the auto-trader's NEW trades to ${brokerInfo(b.id).name}? An open position stays where it is.`)) {
+                        moveDesk.mutate(b.id);
+                      }
+                    }}
+                    className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold bg-surface-2 text-muted-foreground hover:text-foreground disabled:opacity-50"
+                  >
+                    {moveDesk.isPending ? "switching…" : "trade here"}
+                  </button>
+                )}
               </div>
               {r && !r.ok ? (
                 <div className="mt-3 text-[11px] text-bear">Did not answer — {r.error}</div>
@@ -204,10 +219,28 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
                   </div>
                 </div>
               )}
-              {!tradesHere && (
+              {tradesHere && b.id === "etrade" && auto.etrade && !auto.etrade.engineAccess && (
+                <div className="mt-2 text-[10px] text-bear">
+                  The engine has no E*TRADE access token on the server — it cannot place orders here yet.
+                </div>
+              )}
+              {tradesHere && b.id === "etrade" && auto.etrade?.engineAccess && !auto.etrade.connected && (
+                <div className="mt-2 text-[10px] text-warn">
+                  E*TRADE session is {auto.etrade.state.toLowerCase()} — authorise it on the Broker page.
+                  No trade opens until it is connected.
+                </div>
+              )}
+              {tradesHere && b.id === "etrade" && auto.etrade?.connected && (
                 <div className="mt-2 text-[10px] text-muted-foreground">
-                  The engine reaches IBKR directly. Sending its orders here needs a server-to-server
-                  login at the E*TRADE proxy, which it does not have yet.
+                  Orders and cash here; the scanner and quotes still come from IBKR. E*TRADE takes
+                  limit orders only outside regular hours (pre-market from 07:00 ET), and its
+                  profit stop triggers in regular hours only.
+                </div>
+              )}
+              {!tradesHere && b.id === "ibkr" && (
+                <div className="mt-2 text-[10px] text-muted-foreground">
+                  No orders go here. IBKR still supplies the auto-trader's scanner and quotes, so its
+                  gateway has to stay logged in.
                 </div>
               )}
             </div>
@@ -439,6 +472,7 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
               {p.dir > 0 ? "LONG" : "SHORT"}
             </span>
             <span className="font-semibold">{p.symbol}</span>
+            <BrokerBadge broker={p.broker === "etrade" ? "etrade" : "ibkr"} />
             <span className="text-[11px] text-muted-foreground">
               {p.qty} sh · ${fmtMoney(p.notional)} · held {p.heldDays ? `${p.heldDays}d` : "today"}
               {p.kind === "paper" && " · PAPER"}
@@ -482,9 +516,9 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
           )}
           {auto.closing ? (
             <div className="rounded-lg border border-bear/45 bg-bear/10 p-2.5 text-[11px] text-bear">
-              Close order sent — waiting for IBKR to confirm the fill. The shares are still held and the
-              target order has been cancelled. Outside regular hours IBKR rejects market orders, so if this
-              does not clear, close it with a limit order in TWS.
+              {p.broker === "etrade"
+                ? "Close order sent — waiting for E*TRADE to confirm the fill. The shares are still held and the profit stop has been cancelled. If this does not clear, close it on E*TRADE with a limit order."
+                : "Close order sent — waiting for IBKR to confirm the fill. The shares are still held and the target order has been cancelled. Outside regular hours IBKR rejects market orders, so if this does not clear, close it with a limit order in TWS."}
             </div>
           ) : (
             <button
