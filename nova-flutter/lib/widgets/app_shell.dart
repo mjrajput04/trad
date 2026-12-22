@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../push/push.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import 'glass.dart';
@@ -12,12 +14,44 @@ import 'top_nav.dart';
 /// routes/_app.tsx: maintenance gate, nav, ticker, session banner, then the
 /// page. A page's own crash must not blank the chrome, so the body is wrapped
 /// in an error boundary keyed on the route.
-class AppShell extends ConsumerWidget {
+class AppShell extends ConsumerStatefulWidget {
   final Widget child;
   const AppShell({super.key, required this.child});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends ConsumerState<AppShell> {
+  static const _askedKey = 'nova_push_asked_v1';
+
+  @override
+  void initState() {
+    super.initState();
+    // The shell only ever builds behind a session, so this is the first moment
+    // the app has a user to attach a push token to.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _setUpPush());
+  }
+
+  /// Ask for notifications once, the first time someone reaches a signed-in
+  /// page — not at launch, where the sheet lands before they have seen what
+  /// the app even is, and Android only lets you ask twice. Afterwards the
+  /// Settings page is the way back in.
+  Future<void> _setUpPush() async {
+    if (!Push.available) return;
+    if (await Push.isAllowed()) {
+      await Push.refreshToken(); // keep last_seen fresh and re-attach the token
+      Push.flushPendingRoute();
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_askedKey) == true) return;
+    await prefs.setBool(_askedKey, true);
+    await Push.requestPermission();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final maintenance = ref.watch(maintenanceFlagProvider).data == true;
     final isControl = ref.watch(isControlProvider);
 
@@ -38,7 +72,7 @@ class AppShell extends ConsumerWidget {
             Expanded(
               child: RouteErrorBoundary(
                 key: ValueKey(GoRouterState.of(context).uri.path),
-                child: child,
+                child: widget.child,
               ),
             ),
           ],

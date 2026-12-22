@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'api/config.dart';
 import 'api/ibkr.dart';
+import 'push/push.dart';
 import 'router.dart';
 import 'state/poller.dart';
 import 'state/providers.dart';
@@ -27,6 +28,11 @@ Future<void> main() async {
   // The gateway cookie jar must exist before any brokerage call.
   await Ibkr.init();
 
+  // Push, if this build has a Firebase project. It never throws and never
+  // blocks: a terminal that would not start because notifications are
+  // misconfigured would be a worse app than one that simply doesn't buzz.
+  await Push.init();
+
   runApp(const ProviderScope(child: NovaApp()));
 }
 
@@ -44,6 +50,9 @@ class _NovaAppState extends ConsumerState<NovaApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     // Keep the brokerage session warm; the gateway drops idle ones in minutes.
     Ibkr.startKeepalive(onRevived: PollerRegistry.refreshAll);
+    // A push that launched the app has a page it wants open; the router only
+    // exists once the first frame is built.
+    WidgetsBinding.instance.addPostFrameCallback((_) => Push.flushPendingRoute());
   }
 
   @override
@@ -62,6 +71,7 @@ class _NovaAppState extends ConsumerState<NovaApp> with WidgetsBindingObserver {
       case AppLifecycleState.resumed:
         PollerRegistry.resumeAll();
         Ibkr.onResumed(onRevived: PollerRegistry.refreshAll);
+        Push.flushPendingRoute();
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:
       case AppLifecycleState.hidden:

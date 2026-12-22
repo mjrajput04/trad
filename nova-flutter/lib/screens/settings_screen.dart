@@ -4,6 +4,8 @@ import 'package:go_router/go_router.dart';
 
 import '../api/config.dart';
 import '../api/ibkr.dart';
+import '../push/notify_prefs.dart';
+import '../push/push.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../widgets/glass.dart';
@@ -97,6 +99,9 @@ class SettingsScreen extends ConsumerWidget {
         ),
         const SizedBox(height: 14),
 
+        const _NotificationSettings(),
+        const SizedBox(height: 14),
+
         /* Appearance — the theme switch that lives in the web header. */
         _Section(
           title: 'Appearance',
@@ -126,6 +131,203 @@ class SettingsScreen extends ConsumerWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/* ------------------------------------------------------- notifications */
+
+/// Who gets told what.
+///
+/// The switches live in Supabase, not on the phone: nova-mailer reads them
+/// before it sends, so turning one off actually stops the mail or the push
+/// rather than hiding it after the fact. A failed save puts the switch back
+/// where it was — a toggle that silently didn't take is worse than one that
+/// refuses.
+class _NotificationSettings extends ConsumerStatefulWidget {
+  const _NotificationSettings();
+
+  @override
+  ConsumerState<_NotificationSettings> createState() =>
+      _NotificationSettingsState();
+}
+
+class _NotificationSettingsState extends ConsumerState<_NotificationSettings> {
+  NotifyPrefs _p = NotifyPrefs.defaults;
+  bool _loading = true;
+  bool _saving = false;
+  bool _allowed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final p = await NotifyPrefs.load();
+    final allowed = await Push.isAllowed();
+    if (!mounted) return;
+    setState(() {
+      _p = p;
+      _allowed = allowed;
+      _loading = false;
+    });
+  }
+
+  Future<void> _set(NotifyPrefs next) async {
+    final before = _p;
+    setState(() {
+      _p = next;
+      _saving = true;
+    });
+    final ok = await NotifyPrefs.save(next);
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      if (!ok) _p = before;
+    });
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save — check your connection')),
+      );
+    }
+  }
+
+  Future<void> _ask() async {
+    final ok = await Push.requestPermission();
+    if (!mounted) return;
+    setState(() => _allowed = ok);
+    if (!ok) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Notifications are blocked. Turn them on in Android Settings → '
+            'Apps → NOVA Terminal → Notifications.',
+          ),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    final email = ref.watch(userProvider)?.email ?? 'your email';
+
+    if (_loading) {
+      return _Section(
+        title: 'Notifications',
+        rows: const [],
+        footer: Row(
+          children: [
+            SizedBox(
+              width: 13,
+              height: 13,
+              child: CircularProgressIndicator(strokeWidth: 2, color: c.primary),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Loading your preferences…',
+              style: NovaText.display(size: 11.5, color: c.mutedFg),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // No Firebase project in this build: say so plainly instead of showing
+    // push switches that cannot do anything.
+    final pushRow = !Push.available
+        ? Text(
+            'Push is not enabled in this build. Email still works.',
+            style: NovaText.display(size: 11, color: c.mutedFg, height: 1.45),
+          )
+        : !_allowed
+            ? Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Android has not granted NOVA permission to notify you, '
+                      'so no push can arrive.',
+                      style:
+                          NovaText.display(size: 11, color: c.warn, height: 1.45),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: _ask,
+                    child: Text(
+                      'Allow',
+                      style: NovaText.display(size: 11.5, color: c.primary),
+                    ),
+                  ),
+                ],
+              )
+            : const SizedBox.shrink();
+
+    return _Section(
+      title: 'Notifications',
+      rows: [
+        _Row('Email', email),
+        _Row('Push', !Push.available
+            ? 'Not in this build'
+            : _allowed
+                ? 'Allowed'
+                : 'Blocked'),
+      ],
+      footer: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (pushRow is! SizedBox) ...[pushRow, const SizedBox(height: 12)],
+          _Toggle(
+            label: 'Stock alerts — push',
+            note: 'A buzz the moment a new BUY or SELL setup is issued, with '
+                'its entry, target and stop. Tapping it opens the symbol.',
+            on: _p.alertsPush && _allowed && Push.available,
+            onColor: c.primary,
+            busy: _saving,
+            onChanged: (v) => _set(_p.copyWith(alertsPush: v)),
+          ),
+          const SizedBox(height: 12),
+          _Toggle(
+            label: 'Stock alerts — email',
+            note: 'The same setup as a full email, levels laid out in a table.',
+            on: _p.alertsEmail,
+            onColor: c.info,
+            busy: _saving,
+            onChanged: (v) => _set(_p.copyWith(alertsEmail: v)),
+          ),
+          const SizedBox(height: 12),
+          _Toggle(
+            label: 'Order fills — push',
+            note: 'Your IBKR orders filling, and brackets being hit.',
+            on: _p.fillsPush && _allowed && Push.available,
+            onColor: c.primary,
+            busy: _saving,
+            onChanged: (v) => _set(_p.copyWith(fillsPush: v)),
+          ),
+          const SizedBox(height: 12),
+          _Toggle(
+            label: 'Order fills — email',
+            note: 'A contract note for every execution.',
+            on: _p.fillsEmail,
+            onColor: c.info,
+            busy: _saving,
+            onChanged: (v) => _set(_p.copyWith(fillsEmail: v)),
+          ),
+          const SizedBox(height: 12),
+          _Toggle(
+            label: 'Daily statement — email',
+            note: 'The 16:10 ET summary: trades, commission and realised P&L, '
+                'plus the month rollup on the last trading day.',
+            on: _p.dailyEmail,
+            onColor: c.info,
+            busy: _saving,
+            onChanged: (v) => _set(_p.copyWith(dailyEmail: v)),
+          ),
+        ],
+      ),
     );
   }
 }

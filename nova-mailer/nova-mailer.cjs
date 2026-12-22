@@ -3,13 +3,23 @@
 //
 // What it does, all times US/Eastern:
 //  1) Every 60s pulls today's IBKR executions from the local gateway, archives
-//     them into Supabase (ibkr_trades) and emails each NEW fill to ALERT_EMAIL.
-//  2) Every 60s polls the TradeScope engine for STOCK alerts and emails each
-//     new alert to ALERT_EMAIL.
+//     them into Supabase (ibkr_trades), then mails and pushes each NEW fill.
+//  2) Every 60s polls the TradeScope engine for STOCK alerts and mails and
+//     pushes each new alert.
 //  3) Weekdays at 16:10 ET sends a contract-note style DAILY summary (trades,
 //     per-trade commission, FIFO realized P&L) to EVERY registered user.
 //  4) On the last day of the month (16:20 ET) sends the MONTH rollup to every
 //     registered user.
+//
+// Who gets what is per user, in public.notify_prefs, read through the
+// notify_targets view (nova-flutter/supabase/001_notifications.sql). A user
+// with no row gets everything — the view resolves that, so the rule lives in
+// one place. ALERT_EMAIL is now only the fallback for when the database is
+// unreachable: a message that can reach nobody is still worth one copy in the
+// owner's inbox.
+//
+// Push goes through nova-push.cjs (FCM HTTP v1). With no service-account file
+// that module is a no-op and everything below still sends mail.
 //
 // Test: node nova-mailer.cjs --test   (sends today's summary to ALERT_EMAIL only)
 
@@ -17,6 +27,7 @@ const fs = require("fs");
 const path = require("path");
 const nodemailer = require("nodemailer");
 const { Pool } = require("pg");
+const push = require("./nova-push.cjs");
 
 // ---- env (reuse admin-api's .env for Gmail + Postgres creds) ----
 const ENV_PATH = process.env.ENV_PATH || "/var/www/admin-api/.env";
@@ -70,7 +81,26 @@ const num = (v) => { const n = parseFloat(String(v ?? "").replace(/[$,]/g, ""));
 
 async function sendMail(to, subject, html) {
   await mailer.sendMail({ from: `NOVA Terminal <${GMAIL_USER}>`, to, subject, html });
-  console.log(`[mail] "${subject}" -> ${Array.isArray(to) ? to.join(",") : to}`);
+  console.log(`[mail] "${subject}" -> ${Array.isArray(to) ? `${to.length} recipient(s)` : to}`);
+}
+
+// Send one message to many users WITHOUT showing them each other.
+//
+// Passing an array as `to` puts every address in the To: header, so each
+// subscriber learns the address of every other subscriber. BCC with the
+// sender as the only visible recipient is the fix. (The daily statement did
+// this the exposing way until Dec 2026.)
+async function sendBulkMail(recipients, subject, html) {
+  const list = [...new Set(recipients.filter(Boolean))];
+  if (!list.length) return;
+  await mailer.sendMail({
+    from: `NOVA Terminal <${GMAIL_USER}>`,
+    to: `NOVA Terminal <${GMAIL_USER}>`,
+    bcc: list,
+    subject,
+    html,
+  });
+  console.log(`[mail] "${subject}" -> ${list.length} recipient(s) (bcc)`);
 }
 
 async function allUserEmails() {
@@ -81,6 +111,103 @@ async function allUserEmails() {
   } catch (e) {
     console.error("user emails:", e.message);
     return [ALERT_EMAIL];
+  }
+}
+
+// ---- who gets this ----
+//
+// What travels to whom:
+//
+//   stock alerts   every user who wants them. They are engine signals about
+//                  the market — nothing personal in them.
+//   fills, P&L     the account owner only. There is one brokerage account
+//                  behind this app, and its executions are the owner's book.
+//   daily summary  unchanged from how it has always run (every user), but
+//                  blind-copied now rather than exposing the list.
+//
+// Rules worth keeping straight:
+//  - A user with no prefs row wants everything; notify_targets already applies
+//    that, so there is no second copy of the default here.
+//  - If the query fails we fall back to ALERT_EMAIL, never to "everyone": a
+//    database blip must not turn into a broadcast.
+
+/** Every user who wants stock alerts, by mail and by push. */
+async function alertAudience() {
+  try {
+    const { rows } = await pool.query(
+      `select user_id, email, alerts_email, alerts_push from public.notify_targets`
+    );
+    const recipients = rows.filter((r) => r.alerts_email).map((r) => r.email);
+
+    let tokens = [];
+    if (push.enabled()) {
+      const ids = rows.filter((r) => r.alerts_push).map((r) => r.user_id);
+      if (ids.length) {
+        const { rows: t } = await pool.query(
+          `select token from public.device_tokens where user_id = any($1::uuid[])`,
+          [ids]
+        );
+        tokens = t.map((r) => r.token);
+      }
+    }
+    return { recipients, tokens };
+  } catch (e) {
+    console.error("alertAudience:", e.message);
+    return { recipients: [ALERT_EMAIL], tokens: [] };
+  }
+}
+
+/**
+ * Who still wants the daily statement and the month rollup.
+ *
+ * Unchanged in reach from how this has always run — every registered user —
+ * but now anyone can switch it off in Settings, and [sendBulkMail] blind-
+ * copies the list instead of showing each subscriber all the others.
+ */
+async function dailyRecipients() {
+  try {
+    const { rows } = await pool.query(
+      `select email from public.notify_targets where daily_email`
+    );
+    const list = rows.map((r) => r.email).filter(Boolean);
+    return list.length ? list : [ALERT_EMAIL];
+  } catch (e) {
+    // notify_targets missing (SQL not run yet) — fall back to the old query so
+    // the statement still goes out on the day of the upgrade.
+    console.error("dailyRecipients:", e.message);
+    return allUserEmails();
+  }
+}
+
+/** The account owner's own phones — for fills, which go nowhere else. */
+async function ownerTokens() {
+  if (!push.enabled()) return [];
+  try {
+    const { rows } = await pool.query(
+      `select t.token
+         from public.device_tokens t
+         join auth.users u on u.id = t.user_id
+        where lower(u.email) = lower($1)`,
+      [ALERT_EMAIL]
+    );
+    return rows.map((r) => r.token);
+  } catch (e) {
+    console.error("ownerTokens:", e.message);
+    return [];
+  }
+}
+
+// Send a push and clear out the tokens FCM reports as dead, so a reinstalled
+// phone does not cost a failed request on every alert from here to eternity.
+async function sendPush(tokens, msg) {
+  if (!tokens.length) return;
+  const { sent, dead } = await push.sendToTokens(tokens, msg);
+  if (sent) console.log(`[push] "${msg.title}" -> ${sent} device(s)`);
+  if (dead.length) {
+    await pool
+      .query(`delete from public.device_tokens where token = any($1::text[])`, [dead])
+      .then(() => console.log(`[push] pruned ${dead.length} dead token(s)`))
+      .catch((e) => console.error("prune:", e.message));
   }
 }
 
@@ -231,7 +358,30 @@ async function pollTrades() {
       </table>
       <p style="color:#777;font-size:12px">NOVA Terminal · https://nassphx.com</p>
     </div>`;
+  // Fills stay with the account owner, exactly as before. They are the owner's
+  // own trading activity — which symbols, which direction, what size — and
+  // there is only one brokerage account behind this app. Broadcasting them to
+  // every registered user would hand all of them the owner's book. Stock
+  // alerts are different: those are engine signals about the market, and they
+  // do go to everyone who wants them (see pollAlerts).
   await sendMail(ALERT_EMAIL, subj, html).catch((e) => console.error("trade mail:", e.message));
+
+  // Push, same audience: the owner's own phones.
+  const first = fresh[0];
+  await sendPush(await ownerTokens(), {
+    title: fresh.length === 1
+      ? `${first.side} ${first.quantity} ${first.symbol} filled`
+      : `${fresh.length} executions on IBKR`,
+    body: fresh.length === 1
+      ? `at ${money(first.price)} · ${money(Math.abs(first.netAmount || first.price * first.quantity))}`
+      : fresh.map((f) => `${f.side} ${f.quantity} ${f.symbol}`).join(" · ").slice(0, 160),
+    channel: "nova_fills",
+    data: {
+      type: "fill",
+      route: fresh.length === 1 ? `/stock/${first.symbol}` : "/positions",
+      symbol: fresh.length === 1 ? first.symbol : "",
+    },
+  }).catch((e) => console.error("trade push:", e.message));
 }
 let firstTradePoll = true;
 
@@ -256,6 +406,12 @@ async function pollAlerts() {
     saveState();
   }
   if (firstAlertPoll) { firstAlertPoll = false; return; } // don't re-mail existing alerts on boot
+  if (!fresh.length) return;
+
+  // Resolved once for the whole batch: the engine can open several setups in
+  // the same scan, and the subscriber list cannot change between them.
+  const { recipients, tokens } = await alertAudience();
+
   for (const a of fresh) {
     const short = a.side === "SHORT";
     const what = short ? "🔴 SELL (SHORT) setup — sell first, buy back lower" : "🟢 BUY (LONG) setup";
@@ -274,8 +430,27 @@ async function pollAlerts() {
         <p><a href="https://nassphx.com/alerts">Open NOVA → trade it</a></p>
         <p style="color:#777;font-size:12px">Stock alerts only · NOVA Terminal</p>
       </div>`;
-    await sendMail(ALERT_EMAIL, `🔔 NOVA Alert: ${short ? "SELL SHORT" : "BUY"} ${a.symbol} — entry ${money(a.entry)} (Score ${Math.round(a.score)})`, html)
+    const subject = `🔔 NOVA Alert: ${short ? "SELL SHORT" : "BUY"} ${a.symbol} — entry ${money(a.entry)} (Score ${Math.round(a.score)})`;
+    await sendBulkMail(recipients, subject, html)
       .catch((e) => console.error("alert mail:", e.message));
+
+    // The banner carries the three numbers somebody needs to decide whether to
+    // open the app at all; tapping it lands on that symbol's page.
+    await sendPush(tokens, {
+      title: `${short ? "🔴 SELL" : "🟢 BUY"} ${a.symbol} — score ${Math.round(a.score)}`,
+      body: `Entry ${money(a.entry)} · Target ${money(a.target)} (${a.targetPct >= 0 ? "+" : ""}${(a.targetPct ?? 0).toFixed(1)}%) · Stop ${money(a.stop)}`,
+      channel: "nova_alerts",
+      data: {
+        type: "alert",
+        route: `/stock/${a.symbol}`,
+        symbol: a.symbol,
+        side: short ? "SHORT" : "LONG",
+        entry: a.entry,
+        target: a.target,
+        stop: a.stop,
+        score: Math.round(a.score),
+      },
+    }).catch((e) => console.error("alert push:", e.message));
   }
 }
 
@@ -334,8 +509,8 @@ async function maybeDaily(now) {
   state.lastDailyKey = et.key;
   saveState();
   const { html, count, realized } = await buildDailySummary(et.key);
-  const to = await allUserEmails();
-  await sendMail(to, `📒 NOVA Daily Statement ${et.key} — ${count} trades, ${signed(realized)}`, html)
+  const to = await dailyRecipients();
+  await sendBulkMail(to, `📒 NOVA Daily Statement ${et.key} — ${count} trades, ${signed(realized)}`, html)
     .catch((e) => console.error("daily mail:", e.message));
 
   // last day of the month? send the month rollup too
@@ -367,7 +542,7 @@ async function sendMonthly(monthKey, to) {
       </table>
       <p style="color:#777;font-size:12px;margin-top:14px">NOVA Terminal · https://nassphx.com/analysis</p>
     </div>`;
-  await sendMail(to, `📊 NOVA Monthly Statement ${monthKey} — ${signed(realized)} realized`, html);
+  await sendBulkMail(to, `📊 NOVA Monthly Statement ${monthKey} — ${signed(realized)} realized`, html);
 }
 
 // ---- main ----
@@ -379,7 +554,37 @@ async function sendMonthly(monthKey, to) {
     await sendMail(ALERT_EMAIL, `🧪 TEST — NOVA Daily Statement ${et.key} — ${count} trades, ${signed(realized)}`, html);
     process.exit(0);
   }
-  console.log("nova-mailer up — alerts+trades to", ALERT_EMAIL, "· daily/monthly to all users");
+
+  // node nova-mailer.cjs --test-push
+  //
+  // Sends one push to the owner's phones and prints what happened. Worth
+  // running right after the service account lands: the alternative is
+  // discovering that push never worked at the moment a real setup fires.
+  if (process.argv.includes("--test-push")) {
+    if (!push.enabled()) {
+      console.error(`TEST: push is OFF — no usable service account at ${push.KEY_PATH}`);
+      process.exit(1);
+    }
+    const tokens = await ownerTokens();
+    console.log(`TEST: ${tokens.length} device(s) registered for the owner`);
+    if (!tokens.length) {
+      console.error("TEST: nothing to send to. Sign in on the phone, allow notifications, then retry.");
+      process.exit(1);
+    }
+    const { sent, dead } = await push.sendToTokens(tokens, {
+      title: "🧪 NOVA test push",
+      body: "If you can read this, alerts will reach this phone.",
+      channel: "nova_alerts",
+      data: { type: "test", route: "/alerts" },
+    });
+    console.log(`TEST: sent to ${sent}, ${dead.length} dead token(s)`);
+    process.exit(sent ? 0 : 1);
+  }
+
+  console.log(
+    `nova-mailer up — alerts to every opted-in user, fills to the owner, ` +
+    `daily/monthly to all users · push ${push.enabled() ? "ON" : "OFF"}`
+  );
   setInterval(() => pollTrades().catch((e) => console.error("pollTrades:", e.message)), 60_000);
   setInterval(() => pollAlerts().catch((e) => console.error("pollAlerts:", e.message)), 60_000);
   setInterval(() => maybeDaily(new Date()).catch((e) => console.error("daily:", e.message)), 30_000);

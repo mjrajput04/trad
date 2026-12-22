@@ -46,3 +46,11 @@ app.*.map.json
 
 # Built APKs — large binaries, rebuilt by `flutter build apk --release`.
 /dist/
+
+# Firebase. Not a secret (it ships inside every APK) but it pins the build to
+# one Firebase project, and a stray copy from another project is a confusing
+# way to lose every push.
+android/app/google-services.json
+# The FCM service account IS a secret — it can push to every user. It belongs
+# on the VPS at /var/www/nova-mailer/, never here.
+**/fcm-service-account.json

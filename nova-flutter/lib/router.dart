@@ -20,6 +20,10 @@ import 'screens/stock_screen.dart';
 import 'screens/watchlist_screen.dart';
 import 'widgets/app_shell.dart';
 
+/// The root navigator, so code outside the widget tree can navigate — a push
+/// being tapped is the one case the app has (lib/push/push.dart).
+final rootNavigatorKey = GlobalKey<NavigatorState>();
+
 /// Re-emits whenever Supabase's auth state changes, so the router re-runs its
 /// redirect the moment a session appears or goes away.
 class _AuthRefresh extends ChangeNotifier {
@@ -43,6 +47,7 @@ final routerProvider = Provider<GoRouter>((ref) {
   ref.onDispose(refresh.dispose);
 
   return GoRouter(
+    navigatorKey: rootNavigatorKey,
     initialLocation: '/alerts',
     refreshListenable: refresh,
     // Every page but /auth lives behind a session, as routes/_app.tsx does.

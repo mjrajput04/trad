@@ -3,4 +3,7 @@
     <!-- The app's own background token, so the splash cannot flash a
          different dark than the first Flutter frame. -->
     <color name="novaBackground">#0A0D12</color>
+    <!-- The brand blue, tinting the status-bar icon on a push. Same value as
+         NovaColors.primary in lib/theme/tokens.dart. -->
+    <color name="novaPrimary">#00B9FF</color>
 </resources>
