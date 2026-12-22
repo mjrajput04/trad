@@ -91,7 +91,7 @@ function Portfolio() {
             )}
           </div>
 
-          <div className="grid lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <div className="lg:col-span-2 rounded-2xl glass p-5">
               <div className="text-sm font-semibold mb-3">Open Positions Summary</div>
               {positions.length === 0 ? (
@@ -158,7 +158,7 @@ function Portfolio() {
               <div className="h-7 w-7 rounded-md gradient-primary grid place-items-center"><Brain className="h-4 w-4 text-background" /></div>
               <div className="text-sm font-semibold">Account Overview</div>
             </div>
-            <div className="grid md:grid-cols-3 gap-3 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
               {[
                 { label: "Total Cash", value: `$${fmtMoney(summary?.totalCash ?? 0)}` },
                 { label: "Init Margin Req", value: `$${fmtMoney(summary?.initMarginReq ?? 0)}` },

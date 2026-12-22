@@ -286,7 +286,7 @@ function Analysis() {
         <>
           {/* ---- Biggest winner / loser ---- */}
           {(best || worst) && (
-            <div className="grid sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {best && best.realized > 0 && (
                 <div className="rounded-2xl glass p-4 flex items-center gap-3">
                   <div className="h-9 w-9 rounded-lg bg-bull/15 grid place-items-center"><Trophy className="h-4 w-4 text-bull" /></div>

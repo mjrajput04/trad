@@ -239,7 +239,7 @@ function Combined() {
       </div>
 
       {/* ---- per broker ---- */}
-      <div className="grid md:grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {sides.map((s) => (
           <div key={s.broker} className="rounded-2xl glass hairline p-4">
             <div className="flex items-center justify-between gap-2">

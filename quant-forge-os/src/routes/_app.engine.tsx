@@ -166,7 +166,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
       <SessionBar session={session} />
 
       {/* ---- the desks ---- */}
-      <div className="grid sm:grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         {BROKERS.map((b) => {
           const r = deskOf(b.id);
           const tradesHere = b.id === "ibkr";
@@ -215,7 +215,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
         })}
       </div>
 
-      <div className="grid lg:grid-cols-5 gap-5">
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
         {/* ---- what the scan is seeing ---- */}
         <section className="lg:col-span-3 rounded-2xl glass overflow-hidden">
           <div className="px-5 py-3 hairline-b flex items-center justify-between gap-3">

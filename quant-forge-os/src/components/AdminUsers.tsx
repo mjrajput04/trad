@@ -186,7 +186,7 @@ export function AdminUsers({ adminEmail }: { adminEmail: string }) {
                 </div>
 
                 {isEditing && (
-                  <div className="mt-3 rounded-lg hairline bg-surface-1 p-3 grid sm:grid-cols-2 gap-2">
+                  <div className="mt-3 rounded-lg hairline bg-surface-1 p-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <label className="block">
                       <div className="text-[9px] uppercase tracking-wider text-muted-foreground mb-1">New email</div>
                       <input value={editEmail} onChange={(e) => setEditEmail(e.target.value)} type="email"

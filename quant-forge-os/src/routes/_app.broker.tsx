@@ -214,7 +214,11 @@ function Broker() {
   const connected = auth?.authenticated && auth?.connected;
 
   return (
-    <div className="p-6 grid lg:grid-cols-2 gap-4">
+    // grid-cols-1, not a bare grid: an implicit column is as wide as its widest
+    // unbreakable line, and E*TRADE's 22-character account key pushed both desk
+    // cards past the edge of a phone. minmax(0, 1fr) holds the column to the
+    // screen and lets that line truncate as it was meant to.
+    <div className="p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-2 gap-4">
       {/* BOTH DESKS, ALWAYS.
           This page used to render whichever broker the header switcher had
           selected, so half the money was simply not on screen: a trader with
@@ -222,7 +226,7 @@ function Broker() {
           the other. The switcher is gone, so the page shows a card per desk
           and each one polls, connects and reconnects only itself — E*TRADE
           expiring overnight must not blank out IBKR beside it. */}
-      <div className="space-y-4">
+      <div className="min-w-0 space-y-4">
         {BROKERS.map((b) => (
           <DeskCard
             key={b.id}
@@ -487,14 +491,14 @@ function DeskCard({
   };
 
   return (
-    <div className="rounded-2xl glass p-5 relative overflow-hidden">
+    <div className="rounded-2xl glass p-4 sm:p-5 relative overflow-hidden">
       <div className={`absolute -top-12 -right-12 h-40 w-40 rounded-full blur-3xl ${connected ? "bg-bull/15" : "bg-bear/10"}`} />
       <div className="flex items-center gap-3">
-        <div className="h-10 w-10 rounded-lg gradient-primary grid place-items-center glow-primary">
+        <div className="h-10 w-10 shrink-0 rounded-lg gradient-primary grid place-items-center glow-primary">
           <Plug className="h-5 w-5 text-background" />
         </div>
-        <div className="min-w-0">
-          <div className="text-sm font-semibold flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-sm font-semibold flex flex-wrap items-center gap-x-2 gap-y-0.5">
             {info.name} <BrokerBadge broker={broker} title="" />
           </div>
           <div className="text-[11px] text-muted-foreground truncate">
