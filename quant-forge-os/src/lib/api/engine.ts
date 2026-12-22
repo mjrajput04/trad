@@ -67,9 +67,17 @@ export interface AutoPosition {
   entry: number | null;
   exit: number | null;
   ref: number;
-  target: number;
-  targetUsd: number;
-  /** Always null. This mode never places a stop — see nova-engine.cjs AUTO. */
+  /** Null: there is no fixed take-profit any more, the winner runs. */
+  target: number | null;
+  /** Best unrealized profit the trade has reached, in dollars. */
+  peakPnl?: number;
+  /** True once the protective profit stop is resting at the broker. */
+  trailArmed?: boolean;
+  /** The price that stop currently sits at. */
+  trailStop?: number | null;
+  /** The dollar profit that stop locks in. */
+  trailLevelUsd?: number;
+  /** Always null. This mode never places a LOSS stop — see nova-engine.cjs AUTO. */
   stop: null;
   notional: number;
   status: "pending" | "open" | "closed";
@@ -85,8 +93,24 @@ export interface AutoPosition {
 export interface AutoStatus {
   enabled: boolean;
   disarmedOnBoot: boolean;
-  notionalUsd: number;
-  targetUsd: number;
+  /** % of a broker's AVAILABLE CASH committed to one trade. Never buying power. */
+  fundsPct: number;
+  /** Hard ceiling per position, whatever the account holds. */
+  maxNotionalUsd: number;
+  /** The trail arms here, and the trade can never exit below it. */
+  minProfitUsd: number;
+  /** Dollars handed back from the peak while the profit is small. */
+  giveBackUsd: number;
+  /** Past this peak the trail widens to a percentage. */
+  bigProfitUsd: number;
+  /** Percent of peak profit given back once past bigProfitUsd. */
+  bigTrailPct: number;
+  /** Stated by the engine so no UI can imply leverage is used. */
+  sizing?: "cash-only";
+  /** True when AUTO only simulates. Armed means real money unless this is set. */
+  paper?: boolean;
+  /** The inverse of paper, as the engine reports it. */
+  live?: boolean;
   longOnly: boolean;
   reentryMinutes: number;
   stopLoss: null;

@@ -82,7 +82,20 @@ class AutoPosition {
   final int conid, qty, dir;
   final double? entry;
   final double? exit;
-  final double ref, target, last, pnl, notional, targetUsd;
+  final double ref, last, pnl, notional;
+
+  /// No fixed take-profit any more: the winner runs and the trail protects it.
+  final double? target;
+
+  /// Best unrealized profit this trade has reached, in dollars.
+  final double peakPnl;
+
+  /// True once the protective profit stop is resting at the broker.
+  final bool trailArmed;
+
+  /// The price that stop currently sits at, and the profit it locks in.
+  final double? trailStop;
+  final double trailLevelUsd;
   final String status;
   final int opened, heldDays;
   final double downPct;
@@ -98,11 +111,14 @@ class AutoPosition {
     required this.entry,
     required this.exit,
     required this.ref,
-    required this.target,
+    this.target,
     required this.last,
     required this.pnl,
     required this.notional,
-    required this.targetUsd,
+    this.peakPnl = 0,
+    this.trailArmed = false,
+    this.trailStop,
+    this.trailLevelUsd = 0,
     required this.status,
     required this.opened,
     required this.heldDays,
@@ -120,11 +136,14 @@ class AutoPosition {
         entry: j['entry'] == null ? null : _num(j['entry']),
         exit: j['exit'] == null ? null : _num(j['exit']),
         ref: _num(j['ref']),
-        target: _num(j['target']),
+        target: j['target'] == null ? null : _num(j['target']),
         last: _num(j['last']),
         pnl: _num(j['pnl']),
         notional: _num(j['notional']),
-        targetUsd: _num(j['targetUsd']),
+        peakPnl: _num(j['peakPnl']),
+        trailArmed: j['trailArmed'] == true,
+        trailStop: j['trailStop'] == null ? null : _num(j['trailStop']),
+        trailLevelUsd: _num(j['trailLevelUsd']),
         status: (j['status'] ?? '').toString(),
         opened: _int(j['opened']),
         heldDays: _int(j['heldDays']),
@@ -134,11 +153,13 @@ class AutoPosition {
   bool get isLong => dir > 0;
   bool get isOpen => status == 'open' || status == 'pending';
 
-  /// How far the price still has to travel to reach the target, in percent.
+  /// How far the price still has to travel to reach the resting profit stop,
+  /// in percent. Zero while nothing rests — the trade is running free.
   double get toTargetPct {
     final from = entry ?? ref;
-    if (from <= 0) return 0;
-    return (target / from - 1) * 100 * dir;
+    final to = trailStop ?? target;
+    if (from <= 0 || to == null) return 0;
+    return (to / from - 1) * 100 * dir;
   }
 }
 
@@ -149,7 +170,16 @@ class AutoStatus {
   /// A close order is sent but IBKR has not confirmed the fill. The shares may
   /// still be held, and the take-profit order has already been cancelled.
   final bool closing;
-  final double notionalUsd, targetUsd, realized;
+  final double realized;
+
+  /// % of a broker's AVAILABLE CASH committed to one trade. Never buying
+  /// power: nothing is borrowed, so a margin call cannot happen.
+  final double fundsPct;
+  final double maxNotionalUsd;
+
+  /// The trail arms here, and the trade can never exit below it.
+  final double minProfitUsd;
+  final double giveBackUsd, bigProfitUsd, bigTrailPct;
   final int reentryMinutes, trades, wins, losses;
   final AutoPosition? position;
   final List<AutoPosition> closed;
@@ -160,8 +190,12 @@ class AutoStatus {
     this.closing = false,
     required this.longOnly,
     required this.disarmedOnBoot,
-    required this.notionalUsd,
-    required this.targetUsd,
+    required this.fundsPct,
+    required this.maxNotionalUsd,
+    required this.minProfitUsd,
+    required this.giveBackUsd,
+    required this.bigProfitUsd,
+    required this.bigTrailPct,
     required this.realized,
     required this.reentryMinutes,
     required this.trades,
@@ -177,8 +211,12 @@ class AutoStatus {
     closing: false,
     longOnly: true,
     disarmedOnBoot: false,
-    notionalUsd: 12000,
-    targetUsd: 75,
+    fundsPct: 90,
+    maxNotionalUsd: 50000,
+    minProfitUsd: 75,
+    giveBackUsd: 40,
+    bigProfitUsd: 200,
+    bigTrailPct: 25,
     realized: 0,
     reentryMinutes: 0,
     trades: 0,
@@ -194,8 +232,12 @@ class AutoStatus {
         closing: j['closing'] == true,
         longOnly: j['longOnly'] != false,
         disarmedOnBoot: j['disarmedOnBoot'] == true,
-        notionalUsd: _num(j['notionalUsd']),
-        targetUsd: _num(j['targetUsd']),
+        fundsPct: _num(j['fundsPct']),
+        maxNotionalUsd: _num(j['maxNotionalUsd']),
+        minProfitUsd: _num(j['minProfitUsd']),
+        giveBackUsd: _num(j['giveBackUsd']),
+        bigProfitUsd: _num(j['bigProfitUsd']),
+        bigTrailPct: _num(j['bigTrailPct']),
         realized: _num(j['realized']),
         reentryMinutes: _int(j['reentryMinutes']),
         trades: _int(j['trades']),

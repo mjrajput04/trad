@@ -70,8 +70,12 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _Bullet('${money(auto.notionalUsd)} per trade, one at a time.', c.foreground),
-            _Bullet('Sells at +${money(auto.targetUsd)} profit.', c.bull),
+            _Bullet('${auto.fundsPct.toStringAsFixed(0)}% of free CASH per trade '
+                '(never buying power, so nothing is borrowed and a margin call '
+                'cannot happen). One at a time.', c.foreground),
+            _Bullet('No fixed target — a winner keeps running. At '
+                '+${money(auto.minProfitUsd)} a profit stop goes in and climbs '
+                'with the high. It never moves down.', c.bull),
             _Bullet('NO STOP LOSS. A losing trade is held until it comes back '
                 '— days, weeks or months — and blocks every new trade while it does.', c.bear),
             if (live)
@@ -168,8 +172,9 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
           PageHeader(
             icon: Icons.smart_toy_outlined,
             title: 'Auto-Trader',
-            subtitle: 'One position at a time, ${money(auto.notionalUsd)} each, '
-                'sold at +${money(auto.targetUsd)}. No stop loss.',
+            subtitle: 'One position at a time, '
+                '${auto.fundsPct.toStringAsFixed(0)}% of free cash each. '
+                'Profit trails from +${money(auto.minProfitUsd)}. No stop loss.',
           ),
           const SizedBox(height: 12),
 
@@ -327,8 +332,13 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
                 const SizedBox(height: 8),
                 _Kv('Universe', 'Whole US market — 6 IBKR scanners'),
                 _Kv('Entry', '09:45 ET, gap + first 15m + SPY all agreeing'),
-                _Kv('Size', '${money(auto.notionalUsd)} notional per trade'),
-                _Kv('Target', '+${money(auto.targetUsd)}, GTC limit'),
+                _Kv('Size', '${auto.fundsPct.toStringAsFixed(0)}% of free cash, '
+                    'cap ${money(auto.maxNotionalUsd)} — no leverage'),
+                _Kv('Profit', 'Runs free, then trails from '
+                    '+${money(auto.minProfitUsd)}'),
+                _Kv('Give back', '${money(auto.giveBackUsd)}, or '
+                    '${auto.bigTrailPct.toStringAsFixed(0)}% past '
+                    '+${money(auto.bigProfitUsd)}'),
                 _Kv('Stop loss', 'NONE', tone: c.bear),
                 _Kv('End-of-day', 'Not flattened — held across days'),
                 _Kv('Direction', auto.longOnly ? 'Long only' : 'Long and short'),
@@ -350,9 +360,9 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
     final losses = auto.closed.where((p) => p.pnl < 0).toList();
     final wins = auto.closed.where((p) => p.pnl > 0).toList();
     if (losses.isEmpty || wins.isEmpty) {
-      return 'Wins are capped at ${money(auto.targetUsd)}; losses are not '
-          'capped at all. Once there are wins and losses on the board, the '
-          'break-even hit rate appears here.';
+      return 'Wins run and are protected from +${money(auto.minProfitUsd)} '
+          'upward; losses are not capped at all. Once there are wins and '
+          'losses on the board, the break-even hit rate appears here.';
     }
     final avgWin = wins.map((p) => p.pnl).reduce((a, b) => a + b) / wins.length;
     final avgLoss =
@@ -565,7 +575,7 @@ class _ToTarget extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.nova;
     final entry = p.entry ?? p.ref;
-    final span = (p.target - entry).abs();
+    final span = ((p.trailStop ?? p.target ?? entry) - entry).abs();
     final moved = p.dir * (p.last - entry);
     final frac = span <= 0 ? 0.0 : (moved / span).clamp(-0.35, 1.0).toDouble();
     final ahead = frac >= 0;

@@ -58,9 +58,42 @@ const DEFAULT_CONFIG = {
   minAtr: 0.5,
 
   // ---- AUTO mode (see the AUTO block further down) ----
+  //
+  // SIZING IS CASH-ONLY, AND THAT IS THE MARGIN-CALL GUARANTEE.
+  // A long position bought with settled cash cannot be margin-called: there is
+  // no loan to call. The moment sizing is allowed to borrow, a drawdown can
+  // force a liquidation at the worst possible price — and this strategy holds
+  // losers indefinitely, which is exactly the shape that gets liquidated. So
+  // the trade is sized from each broker's AVAILABLE FUNDS, never from buying
+  // power (which is the leveraged number: IBKR showed $4,685 of buying power
+  // against $1,171 actually free).
   autoEnabled: false,       // the on/off switch the control account owns
-  autoNotionalUsd: 12000,   // fixed $ per trade — there is no stop to size from
-  autoTargetUsd: 75,        // $ profit taken, then flat again
+  autoPaper: false,         // true = simulate instead of sending real orders.
+                            // Not on the Engine page: AUTO is meant to be one
+                            // switch. Flip it over the API to rehearse.
+  autoFundsPct: 90,         // % of a broker's available CASH to commit to one trade
+  autoMaxNotionalUsd: 50000,// hard ceiling per position, whatever the account holds
+  autoMinNotionalUsd: 500,  // below this the trade is not worth the commission
+
+  // ---- the profit rule ----
+  //
+  // There is no fixed take-profit any more. A winner is allowed to keep
+  // winning; what is protected is the profit already made:
+  //
+  //   below autoMinProfitUsd   nothing rests at the broker, the trade is free
+  //                            to develop (and there is still NO stop loss)
+  //   at autoMinProfitUsd      a protective stop goes in at exactly this much
+  //                            profit — from here the trade cannot end red
+  //   above it                 the stop follows the high, giving back at most
+  //                            autoGiveBackUsd
+  //   past autoBigProfitUsd    the trail widens to a PERCENTAGE of the peak so
+  //                            a big move has room to breathe instead of being
+  //                            clipped by a fixed dollar amount
+  autoMinProfitUsd: 75,     // arm the trail here; the trade can never exit below it
+  autoGiveBackUsd: 40,      // $ handed back from the peak while profit is small
+  autoBigProfitUsd: 200,    // past this peak, switch to the percentage trail
+  autoBigTrailPct: 25,      // % of peak profit given back once past autoBigProfitUsd
+
   autoLongOnly: true,       // see autoDecide(): a naked short held forever is unbounded
   autoReentryMinutes: 0,    // 0 = one entry per day at 09:45. >0 = rescan that often while flat
   autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
@@ -68,8 +101,10 @@ const DEFAULT_CONFIG = {
 const LIMITS = {
   riskUsd: [10, 500], targetUsd: [5, 500], topN: [1, 10], maxNotional: [500, 50000],
   dailyLossLimit: [20, 3000], minRv: [1, 10], minGapPct: [0, 20], minPrice: [1, 1000], minAtr: [0, 20],
-  autoNotionalUsd: [500, 50000], autoTargetUsd: [10, 500], autoReentryMinutes: [0, 240],
-  autoWarnPct: [1, 50],
+  autoFundsPct: [5, 100], autoMaxNotionalUsd: [500, 200000], autoMinNotionalUsd: [100, 10000],
+  autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
+  autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
+  autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
 };
 const ENTRY_MIN = 9 * 60 + 45;   // 09:45 ET decision
 const ENTRY_LAST_MIN = ENTRY_MIN + 3; // give up on today's entries after 09:48
@@ -461,30 +496,59 @@ async function decide() {
 }
 
 /**
- * Is there actually room for this trade? Equity passing the PDT line says
- * nothing about free funds: money already tied up in open positions is not
- * available, and IBKR would simply reject the order. Checking first turns a
- * broker rejection into a clear log line.
+ * How big a trade this account can actually pay for, in cash.
+ *
+ * Returns the dollar notional to commit, or 0 with a reason logged. The number
+ * is deliberately NOT derived from buying power: buying power is the leveraged
+ * figure, and spending it means borrowing. This design holds a loser for as
+ * long as it takes, so a borrowed position is the one shape that can end in a
+ * forced liquidation. Cash only, and a margin call becomes arithmetically
+ * impossible on the resulting position.
  */
-async function autoFundsOk(notional, symbol) {
+async function autoCashSize(symbol) {
+  const cfg = state.config;
+  let sum;
   try {
-    const s = await gw(`/portfolio/${gwStatus.account}/summary`);
-    const avail = num(s?.availablefunds?.amount);
-    const bp = num(s?.buyingpower?.amount);
-    const room = Math.max(avail, 0);
-    // Reg T holds 50% of a position's value overnight, and this design holds
-    // until the target fills, so size against the overnight requirement.
-    const need = notional * 0.5;
-    if (room < need) {
-      log("warn", `auto ${symbol}: needs $${need.toFixed(0)} of available funds for a $${notional} position, ` +
-        `account has $${room.toFixed(0)} (buying power $${bp.toFixed(0)}) — skipping`);
-      return false;
-    }
-    return true;
+    sum = await gw(`/portfolio/${gwStatus.account}/summary`);
   } catch (e) {
-    log("warn", `auto ${symbol}: cannot read available funds (${e.message}) — skipping`);
-    return false;
+    log("warn", `auto ${symbol}: cannot read the account summary (${e.message}) — skipping`);
+    return 0;
   }
+
+  const avail = num(sum?.availablefunds?.amount);
+  const excess = num(sum?.excessliquidity?.amount);
+  const cash = num(sum?.totalcashvalue?.amount);
+  const bp = num(sum?.buyingpower?.amount);
+
+  // The binding constraint is whichever of these is smallest and positive.
+  // availablefunds is what may be committed; excessliquidity is the distance
+  // to a margin call; cash above zero means nothing is currently borrowed.
+  // Negative cash (an existing loan) is not a reason to borrow more, so it
+  // clamps to zero rather than being ignored.
+  const room = Math.min(
+    Math.max(avail, 0),
+    Math.max(excess, 0),
+    Math.max(cash, 0),
+  );
+
+  const notional = Math.min(
+    room * (cfg.autoFundsPct / 100),
+    cfg.autoMaxNotionalUsd,
+  );
+
+  if (notional < cfg.autoMinNotionalUsd) {
+    log("warn",
+      `auto ${symbol}: only $${room.toFixed(0)} of cash free ` +
+      `(available $${avail.toFixed(0)}, excess liq $${excess.toFixed(0)}, cash $${cash.toFixed(0)}, ` +
+      `buying power $${bp.toFixed(0)} — not used, it is borrowed money) — ` +
+      `below the $${cfg.autoMinNotionalUsd} minimum, skipping`);
+    return 0;
+  }
+
+  log("info",
+    `auto ${symbol}: sizing $${notional.toFixed(0)} from $${room.toFixed(0)} free cash ` +
+    `(${cfg.autoFundsPct}%), no leverage`);
+  return notional;
 }
 
 async function liveEquityOk() {
@@ -816,23 +880,32 @@ async function flattenAll(why) {
 }
 
 // ===========================================================================
-// AUTO — one position at a time, held until +$autoTargetUsd, NO stop loss
+// AUTO — one position at a time, sized in CASH, profit trailed, NO stop loss
 // ===========================================================================
 //
 // This is a different trade from the intraday one above, and deliberately so.
 // What it does, and what that means:
 //
-//   size      autoNotionalUsd / price. There is no stop, so there is no stop
+//   size      autoFundsPct% of the broker's AVAILABLE CASH, capped at
+//             autoMaxNotionalUsd. Never buying power: that is borrowed money,
+//             and a borrowed position held through a drawdown is what gets
+//             margin-called. Cash-only means a margin call cannot happen.
+//             There is no stop, so there is no stop
 //             distance to size from. Risk per trade is the WHOLE notional.
 //   entry     the same 09:45 setup the intraday engine uses (gap, own first
 //             15 minutes and SPY's first 15 minutes all agreeing) because that
 //             is the only entry in this codebase with lab evidence behind it.
 //             autoReentryMinutes > 0 also rescans while flat.
-//   exit      a GTC limit at entry + autoTargetUsd/qty. That is the ONLY exit
+//   exit      nothing rests until the trade has earned autoMinProfitUsd. Then
+//             a GTC stop goes in at exactly that profit and RATCHETS upward as
+//             the high advances — giving back autoGiveBackUsd, or
+//             autoBigTrailPct% once the peak clears autoBigProfitUsd. A winner
+//             is never capped; the profit already made is never given back
+//             below the floor. That is the ONLY exit
 //             the engine places. No stop, no end-of-day flatten, no time stop.
 //   held      until that limit fills — the same session, or months later.
 //
-// The arithmetic to keep in mind: the win is capped at autoTargetUsd and the
+// The arithmetic to keep in mind: the win is open-ended but the
 // loss is not capped at all, so the break-even hit rate is high. At $12k
 // notional and a $75 target, a 3% adverse move costs ~$360, which five winners
 // pay for. Someone asked for this knowingly; it is written down here so the
@@ -859,10 +932,19 @@ function autoFlat() {
 }
 
 /** Is the auto-trader allowed to open something right now? */
+/** Is AUTO trading for real right now? Armed means live unless autoPaper. */
+function autoLive() {
+  return !state.config.autoPaper;
+}
+
 function autoArmed(t) {
   const cfg = state.config;
   if (!cfg.autoEnabled) return false;
-  if (state.mode === "off") return false;
+  // AUTO is deliberately INDEPENDENT of the day engine's off/paper/live mode.
+  // They are two different strategies sharing one process, and requiring the
+  // day engine to be switched on before AUTO could trade meant two switches
+  // for one decision — and a silent dead end when only one of them was set.
+  // Arming AUTO is the whole decision, and the typed confirmation guards it.
   if (!autoFlat()) return false;                 // one at a time, always
   if (!isTradingDay(t)) return false;
   if (t.min < ENTRY_MIN || t.min >= flatMinFor(t.key)) return false;
@@ -902,7 +984,7 @@ async function autoDecide(t) {
   // position in this conid; sharing that conid with the day engine or a
   // hand-placed trade would tangle the two books together.
   let qtyBefore = 0;
-  if (state.mode === "live") {
+  if (autoLive()) {
     try {
       qtyBefore = await positionQtyOrThrow(p.conid);
     } catch (e) {
@@ -913,20 +995,30 @@ async function autoDecide(t) {
       log("warn", `auto ${p.symbol}: account already holds ${qtyBefore} shares — skipping`);
       return;
     }
-    if (!(await autoFundsOk(cfg.autoNotionalUsd, p.symbol))) return;
   }
 
-  const qty = Math.floor(cfg.autoNotionalUsd / ref);
-  if (qty < 1) { log("warn", `auto ${p.symbol}: $${cfg.autoNotionalUsd} buys < 1 share at ${ref}`); return; }
-  const target = round2(ref + p.dir * Math.max(0.01, cfg.autoTargetUsd / qty));
+  // Cash-only sizing. In paper mode there is no account to read, so fall back
+  // to the ceiling — paper is for watching the logic, not the balance.
+  const notional = autoLive()
+    ? await autoCashSize(p.symbol)
+    : Math.min(cfg.autoMaxNotionalUsd, 12000);
+  if (!(notional > 0)) return;
+
+  const qty = Math.floor(notional / ref);
+  if (qty < 1) { log("warn", `auto ${p.symbol}: $${notional.toFixed(0)} buys < 1 share at ${ref}`); return; }
 
   const pos = {
     id: `auto-${day.key.replace(/-/g, "")}-${p.symbol}-${Date.now() % 100000}`,
-    kind: state.mode === "live" ? "live" : "paper",
+    kind: autoLive() ? "live" : "paper",
     symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
     qtyBefore,                        // shares of this symbol held before auto entered
-    entry: null, ref: round2(ref), target, targetUsd: cfg.autoTargetUsd,
-    stop: null,                       // there is no stop. Deliberately null, not 0.
+    entry: null, ref: round2(ref),
+    // No fixed take-profit any more: the winner runs and the trail protects it.
+    target: null,
+    peakPnl: 0,                       // best unrealized profit seen, $
+    trailArmed: false,                // true once the protective stop is resting
+    trailStop: null,                  // the price that stop currently sits at
+    stop: null,                       // no LOSS stop. Deliberately null, not 0.
     notional: round2(qty * ref),
     status: "pending", opened: Date.now(), openedKey: day.key,
     closed: null, exit: null, why: "", pnl: 0, last: ref, orders: {},
@@ -950,7 +1042,8 @@ async function autoDecide(t) {
       return;
     }
   }
-  log("trade", `AUTO ${pos.kind.toUpperCase()} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} target ${target} (+$${cfg.autoTargetUsd}) NO STOP`);
+  log("trade", `AUTO ${pos.kind.toUpperCase()} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
+    `($${round2(qty * ref)} cash) — runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
   notify.entered(pos);
   save();
 }
@@ -967,11 +1060,94 @@ async function autoPlace(pos) {
   const side = pos.dir > 0 ? "BUY" : "SELL";
   const close = pos.dir > 0 ? "SELL" : "BUY";
   const cOID = `${pos.id}`.slice(0, 40);
-  pos.orders = { parent: cOID, tp: `${cOID}-tp` };
+  // Entry only. There is no take-profit limit to attach any more — the exit is
+  // a protective stop that does not exist until the trade is actually in
+  // profit, placed by autoTrail() once it crosses autoMinProfitUsd.
+  pos.orders = { parent: cOID, tp: null, trail: `${cOID}-tr` };
   await submit([
     { acctId, conid: pos.conid, cOID, orderType: "MKT", side, quantity: pos.qty, tif: "DAY" },
-    { acctId, conid: pos.conid, cOID: pos.orders.tp, parentId: cOID, orderType: "LMT", side: close, quantity: pos.qty, price: pos.target, tif: "GTC" },
   ]);
+  void close;
+}
+
+/**
+ * Where the protective stop belongs right now, in dollars of profit.
+ *
+ * Returns null while the trade has not yet earned autoMinProfitUsd — there is
+ * deliberately nothing resting before then, so an ordinary wobble after entry
+ * cannot end the trade.
+ */
+function autoTrailLevelUsd(pos) {
+  const cfg = state.config;
+  const peak = pos.peakPnl || 0;
+  if (peak < cfg.autoMinProfitUsd) return null;
+  // Small win: give back a fixed amount. Big win: give back a share of it, so
+  // a move that keeps going is not clipped by a dollar figure chosen for a
+  // much smaller trade.
+  const level = peak >= cfg.autoBigProfitUsd
+    ? peak * (1 - cfg.autoBigTrailPct / 100)
+    : peak - cfg.autoGiveBackUsd;
+  // A trail RATCHETS: it may rise, never fall. Without this the switch from
+  // the fixed give-back to the percentage one actually loosens protection at
+  // the crossover — at a $199 peak the fixed rule protects $159, while the
+  // percentage rule at $200 protects only $150. Clamping to the level already
+  // reached means a better trade can never end up with a worse stop.
+  return Math.max(cfg.autoMinProfitUsd, level, pos.trailLevelUsd || 0);
+}
+
+/** The share price that locks in a given dollar profit. */
+function autoPriceForProfit(pos, profitUsd) {
+  const base = pos.entry ?? pos.ref;
+  return round2(base + pos.dir * (profitUsd / pos.qty));
+}
+
+/**
+ * Keep the protective stop where autoTrailLevelUsd() says it belongs.
+ *
+ * Called on every manage tick once the position is open. It does nothing at
+ * all until the trade has earned autoMinProfitUsd, then places a real
+ * broker-held stop and raises it as the high advances. Cancel-and-replace
+ * rather than modify: it is the one sequence both brokers support identically,
+ * and the window it opens is one tick on a position that is already in profit.
+ *
+ * The stop is never lowered, so this cannot be used to widen a loss. If the
+ * replacement fails after the cancel, trailArmed goes false and the next tick
+ * puts a fresh one in.
+ */
+async function autoTrail(pos) {
+  if (pos.kind !== "live" || pos.status !== "open" || pos.closing) return;
+  const want = autoTrailLevelUsd(pos);
+  if (want == null) return;                       // not in profit enough yet
+
+  const price = autoPriceForProfit(pos, want);
+  // Only act when the level actually moves, or nothing is resting yet.
+  if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.01) return;
+
+  const side = pos.dir > 0 ? "SELL" : "BUY";
+  const cOID = `${pos.orders.trail || pos.id + "-tr"}`.slice(0, 36) + String(Date.now() % 1000);
+
+  try {
+    if (pos.trailArmed && pos.orders.trailId) {
+      await cancelOrder(pos.orders.trailId);
+      pos.trailArmed = false;
+    }
+    const resp = await submit([{
+      acctId: gwStatus.account, conid: pos.conid, cOID,
+      orderType: "STP", side, quantity: pos.qty, price, tif: "GTC",
+      outsideRTH: true,
+    }]);
+    pos.orders.trail = cOID;
+    pos.orders.trailId = Array.isArray(resp) ? resp[0]?.order_id : resp?.order_id;
+    pos.trailArmed = true;
+    pos.trailStop = price;
+    pos.trailLevelUsd = want;
+    log("trade",
+      `AUTO ${pos.symbol} profit stop → $${price} (locks +$${want.toFixed(0)}, peak +$${(pos.peakPnl || 0).toFixed(0)})`);
+    save();
+  } catch (e) {
+    pos.trailArmed = false;
+    log("warn", `AUTO ${pos.symbol} could not set the profit stop at $${price}: ${e.message}`);
+  }
 }
 
 /** Watch the open auto position: fills, P&L, and the underwater warning. */
@@ -985,9 +1161,15 @@ async function autoManage() {
 
   if (pos.kind === "paper") {
     if (pos.status === "open" && q && q.last > 0) {
-      const bid = q.bid || q.last, ask = q.ask || q.last;
-      const hit = pos.dir > 0 ? bid >= pos.target : ask <= pos.target;
-      if (hit) return autoClosePos(pos, pos.target, "target");
+      const live = round2(pos.dir * (q.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, q.last, pos.dir));
+      pos.peakPnl = Math.max(pos.peakPnl || 0, live);
+      const want = autoTrailLevelUsd(pos);
+      if (want != null) {
+        pos.trailLevelUsd = want;
+        pos.trailStop = autoPriceForProfit(pos, want);
+        pos.trailArmed = true;
+        if (live <= want) return autoClosePos(pos, pos.trailStop, `trail +$${want.toFixed(0)}`);
+      }
     }
   } else if (pos.closing) {
     // A hand close / kill is in flight. Book it only when IBKR says we are
@@ -1040,10 +1222,17 @@ async function autoManage() {
           return;
         }
       }
-      const tp = findChild(book, pos, "tp");
-      if (tp) pos.orders.tpId = tp.orderId;
-      if (pos.status === "open" && tp && tp.status === "Filled") {
-        return autoClosePos(pos, num(tp.avgPrice) || pos.target, "target");
+      // The only resting exit is the profit stop, and it exists only once the
+      // trade has earned autoMinProfitUsd. Look it up by our own cOID.
+      const tr = pos.orders.trail ? book.get(pos.orders.trail) : null;
+      if (tr) pos.orders.trailId = tr.orderId;
+      if (pos.status === "open" && tr && tr.status === "Filled") {
+        const px = num(tr.avgPrice) || pos.trailStop || pos.last;
+        return autoClosePos(pos, px, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+      }
+      // A cancelled/rejected stop leaves the profit unprotected — rearm next tick.
+      if (tr && ["Cancelled", "Inactive", "Rejected"].includes(tr.status)) {
+        pos.trailArmed = false;
       }
       // The broker flattened it — a margin call, a hard-to-borrow recall, or
       // someone closing it in TWS. Treat the position as gone rather than
@@ -1059,6 +1248,10 @@ async function autoManage() {
 
   if (pos.status === "open" && pos.entry) {
     pos.pnl = round2(pos.dir * (pos.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, pos.last, pos.dir));
+    // The peak is what the trail hangs from, so it is recorded before anything
+    // else can act on it, and it only ever rises.
+    pos.peakPnl = Math.max(pos.peakPnl || 0, pos.pnl);
+    if (pos.kind === "live") await autoTrail(pos);
     const downPct = pos.dir * (pos.last / pos.entry - 1) * -100;
     // Once a day at most, or a losing trade would push every single tick.
     if (downPct >= cfg.autoWarnPct && Date.now() - (state.auto.warnedAt || 0) > 86400000) {
@@ -1120,6 +1313,7 @@ async function autoCloseManual(why = "manual") {
   const mine = Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0);
   const sellQty = Math.min(pos.qty, Math.max(0, Math.round(mine)));
 
+  if (pos.orders.trailId || pos.orders.trail) await cancelOrder(pos.orders.trailId || pos.orders.trail);
   if (pos.orders.tpId || pos.orders.tp) await cancelOrder(pos.orders.tpId || pos.orders.tp);
   if (pos.status === "pending" && (pos.orders.parentId || pos.orders.parent)) {
     await cancelOrder(pos.orders.parentId || pos.orders.parent);
@@ -1152,8 +1346,15 @@ function autoStatus() {
   return {
     enabled: !!cfg.autoEnabled,
     disarmedOnBoot: !!state.autoDisarmedOnBoot,
-    notionalUsd: cfg.autoNotionalUsd,
-    targetUsd: cfg.autoTargetUsd,
+    fundsPct: cfg.autoFundsPct,
+    maxNotionalUsd: cfg.autoMaxNotionalUsd,
+    minProfitUsd: cfg.autoMinProfitUsd,
+    giveBackUsd: cfg.autoGiveBackUsd,
+    bigProfitUsd: cfg.autoBigProfitUsd,
+    bigTrailPct: cfg.autoBigTrailPct,
+    sizing: "cash-only",     // stated so no UI can imply leverage is used
+    paper: !!cfg.autoPaper,  // AUTO runs for real unless this is set
+    live: autoLive(),
     longOnly: !!cfg.autoLongOnly,
     reentryMinutes: cfg.autoReentryMinutes,
     stopLoss: null,          // stated explicitly so no UI can imply one exists
@@ -1375,14 +1576,18 @@ const server = http.createServer(async (req, res) => {
         if (b.confirm !== "AUTO") {
           return send(400, { error: 'Type AUTO to arm the no-stop auto-trader' });
         }
-        if (state.mode === "live") {
+        // These guards used to hang off the day engine's mode. With AUTO
+        // decoupled, that left arming with NO checks at all — state.mode is
+        // "off" on this box, so the branch never ran. They key off AUTO's own
+        // live/paper flag now.
+        if (autoLive()) {
           if (!(await checkGateway())) return send(409, { error: "IBKR session is not authenticated" });
-          if (!(await liveEquityOk())) return send(409, { error: `Net liquidation must be ≥ $${LIVE_MIN_EQUITY}` });
+          if (!(await liveEquityOk())) return send(409, { error: `Net liquidation must be ≥ $${LIVE_MIN_EQUITY} (PDT)` });
         }
       }
       state.config.autoEnabled = on;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · $${state.config.autoNotionalUsd}/trade · +$${state.config.autoTargetUsd} target · NO STOP LOSS` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · ${state.config.autoFundsPct}% of free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
       save();
       return send(200, status());
     }

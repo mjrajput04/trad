@@ -104,32 +104,16 @@ function EnginePage() {
 
 function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<ReturnType<typeof getEngineHistory>> }) {
   const qc = useQueryClient();
-  const [armOpen, setArmOpen] = useState(false);
   const day = st.day;
   const total = day.realized + day.unrealized;
   const lossUsed = Math.max(0, -total) / st.config.dailyLossLimit;
 
   const refresh = (s: EngineStatus) => qc.setQueryData(["engine-status"], s);
-  const mode = useMutation({
-    mutationFn: ({ m, confirm }: { m: EngineMode; confirm?: string }) => setEngineMode(m, confirm),
-    onSuccess: (s) => {
-      refresh(s);
-      toast.success(`Engine mode: ${s.mode.toUpperCase()}`);
-      setArmOpen(false);
-    },
-    onError: (e: Error) => toast.error(e.message),
-  });
   const kill = useMutation({
     mutationFn: killEngine,
     onSuccess: (s) => { refresh(s); toast.warning("Kill switch: everything flattened, engine OFF"); },
     onError: (e: Error) => toast.error(e.message),
   });
-
-  const onMode = (m: EngineMode) => {
-    if (m === st.mode) return;
-    if (m === "live") setArmOpen(true);
-    else mode.mutate({ m });
-  };
 
   const open = day.positions.filter((p) => p.status === "open" || p.status === "pending");
 
@@ -150,7 +134,6 @@ function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<R
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <ModeSwitch mode={st.mode} busy={mode.isPending} onChange={onMode} />
           <button
             onClick={() => {
               if (window.confirm("Kill switch: close every engine position now and turn the engine OFF?")) kill.mutate();
@@ -166,10 +149,10 @@ function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<R
 
       <AutoTrader auto={st.auto} mode={st.mode} />
 
-      {st.mode === "live" && (
+      {st.auto.enabled && !st.auto.paper && (
         <div className="rounded-xl border border-bear/40 bg-bear/10 px-4 py-2.5 text-xs text-bear font-medium flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          LIVE — the engine sends real {brokerInfo().short} orders with your money. Each entry is a bracket (stop + target) held at {brokerInfo().short}.
+          ARMED AND LIVE — the auto-trader places real orders with real money, and sets no stop loss.
         </div>
       )}
       {day.halted && (
@@ -288,39 +271,6 @@ function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<R
         </section>
       </div>
 
-      <ArmLiveDialog
-        open={armOpen}
-        onOpenChange={setArmOpen}
-        busy={mode.isPending}
-        config={st.config}
-        onArm={(confirm) => mode.mutate({ m: "live", confirm })}
-      />
-    </div>
-  );
-}
-
-function ModeSwitch({ mode, busy, onChange }: { mode: EngineMode; busy: boolean; onChange: (m: EngineMode) => void }) {
-  const opts: { m: EngineMode; label: string; on: string }[] = [
-    { m: "off", label: "Off", on: "bg-surface-2 text-foreground" },
-    { m: "paper", label: "Paper", on: "bg-primary/15 text-primary" },
-    { m: "live", label: "Live", on: "bg-bear/20 text-bear" },
-  ];
-  return (
-    <div className="inline-flex h-9 items-center rounded-lg hairline bg-surface-1 p-0.5">
-      {opts.map((o) => (
-        <button
-          key={o.m}
-          disabled={busy}
-          onClick={() => onChange(o.m)}
-          className={cn(
-            "h-8 px-3 rounded-md text-xs font-semibold transition inline-flex items-center gap-1.5 disabled:opacity-60",
-            mode === o.m ? o.on : "text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {o.m === "live" && <Power className="h-3 w-3" />}
-          {o.label}
-        </button>
-      ))}
     </div>
   );
 }
@@ -639,61 +589,6 @@ function TrackRecord({ history }: { history: Awaited<ReturnType<typeof getEngine
   );
 }
 
-function ArmLiveDialog({
-  open, onOpenChange, busy, config, onArm,
-}: {
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-  busy: boolean;
-  config: EngineConfig;
-  onArm: (confirm: string) => void;
-}) {
-  const [text, setText] = useState("");
-  useEffect(() => { if (!open) setText(""); }, [open]);
-  const worst = Math.min(config.dailyLossLimit, config.riskUsd * config.topN);
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-bear">
-            <Power className="h-4 w-4" /> Arm live trading
-          </DialogTitle>
-          <DialogDescription>
-            From the next 09:45 ET entry the engine sends real orders to {brokerInfo().short} with your money.
-          </DialogDescription>
-        </DialogHeader>
-        <ul className="text-xs text-muted-foreground space-y-1.5 list-disc pl-4">
-          <li>Up to {config.topN} trades a day, each risking about ${config.riskUsd}; target ${config.targetUsd}.</li>
-          <li>Worst normal day ≈ −${worst} (daily loss limit ${config.dailyLossLimit}). Gaps through a stop can lose more.</li>
-          <li>Each entry is a bracket at {brokerInfo().short}, so the stop and target stay in place even if the engine stops.</li>
-          <li>The engine falls back to Paper after a server restart; you re-arm Live by hand.</li>
-        </ul>
-        <label className="block">
-          <span className="text-[11px] text-muted-foreground">Type LIVE to confirm</span>
-          <input
-            autoFocus
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            className="mt-1 w-full h-9 rounded-lg hairline bg-surface-1 px-2.5 text-sm font-mono tracking-widest focus:outline-none focus:ring-1 focus:ring-bear"
-          />
-        </label>
-        <DialogFooter>
-          <button onClick={() => onOpenChange(false)} className="h-9 px-4 rounded-lg hairline bg-surface-1 text-xs font-medium">
-            Cancel
-          </button>
-          <button
-            onClick={() => onArm(text.trim())}
-            disabled={text.trim() !== "LIVE" || busy}
-            className="h-9 px-4 rounded-lg bg-bear text-background text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-          >
-            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Arm live
-          </button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Auto-trader — one position at a time, held until +$target, NO stop loss
 // ---------------------------------------------------------------------------
@@ -731,7 +626,7 @@ function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
             Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
           </div>
           <div className="text-[11px] text-muted-foreground">
-            ${fmtMoney(auto.notionalUsd)} per trade · sells at +${fmtMoney(auto.targetUsd)} · one at a time · no stop loss
+            {auto.fundsPct}% of free cash per trade (no leverage) · profit stop arms at +${fmtMoney(auto.minProfitUsd)} then trails · one at a time · no stop loss
           </div>
         </div>
         <button
@@ -771,13 +666,34 @@ function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
           <div className="grid grid-cols-4 gap-2 text-[11px]">
             <div><div className="text-muted-foreground">Entry</div><div className="num">${fmtMoney(p.entry ?? p.ref)}</div></div>
             <div><div className="text-muted-foreground">Last</div><div className="num">${fmtMoney(p.last)}</div></div>
-            <div><div className="text-muted-foreground">Target</div><div className="num text-bull">${fmtMoney(p.target)}</div></div>
-            <div><div className="text-muted-foreground">Stop</div><div className="num text-bear">NONE</div></div>
+            <div>
+              <div className="text-muted-foreground">Peak</div>
+              <div className="num text-bull">+${fmtMoney(p.peakPnl ?? 0)}</div>
+            </div>
+            <div>
+              <div className="text-muted-foreground">Profit stop</div>
+              {p.trailArmed && p.trailStop != null ? (
+                <div className="num text-bull">${fmtMoney(p.trailStop)}</div>
+              ) : (
+                <div className="num text-muted-foreground">not armed</div>
+              )}
+            </div>
           </div>
+          {p.trailArmed && p.trailLevelUsd != null ? (
+            <div className="text-[11px] text-bull">
+              Locked in: this trade can no longer end below +${fmtMoney(p.trailLevelUsd)}. The stop
+              climbs with the high and never moves down.
+            </div>
+          ) : (
+            <div className="text-[11px] text-muted-foreground">
+              Running free — nothing rests at the broker until it earns +${fmtMoney(auto.minProfitUsd)}.
+              There is no stop loss.
+            </div>
+          )}
           {p.pnl < 0 && (
             <div className="text-[11px] text-bear">
-              Down {Math.abs(p.downPct ?? 0).toFixed(1)}%. There is no stop — this is held until ${fmtMoney(p.target)},
-              and no new trade can open until it closes.
+              Down {Math.abs(p.downPct ?? 0).toFixed(1)}%. There is no stop loss — this is held until it
+              recovers, and no new trade can open until it closes.
             </div>
           )}
           {auto.closing ? (
@@ -817,8 +733,17 @@ function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
             <DialogTitle>Arm the auto-trader?</DialogTitle>
             <DialogDescription asChild>
               <ul className="list-disc pl-4 space-y-1 text-xs">
-                <li>${fmtMoney(auto.notionalUsd)} per trade, one position at a time.</li>
-                <li className="text-bull">Sells automatically at +${fmtMoney(auto.targetUsd)}.</li>
+                <li>
+                  Sized at {auto.fundsPct}% of whichever broker's <strong>free cash</strong> is used —
+                  never buying power, so nothing is borrowed and a margin call cannot happen.
+                  Capped at ${fmtMoney(auto.maxNotionalUsd)}. One position at a time.
+                </li>
+                <li className="text-bull">
+                  No fixed target: a winner keeps running. Once it earns +${fmtMoney(auto.minProfitUsd)}
+                  a protective stop goes in at exactly that, and climbs with the high —
+                  giving back ${fmtMoney(auto.giveBackUsd)}, or {auto.bigTrailPct}% once the peak
+                  passes ${fmtMoney(auto.bigProfitUsd)}. It never moves down.
+                </li>
                 <li className="text-bear">
                   NO STOP LOSS. A losing trade is held until it recovers — days, weeks or months —
                   and blocks every new trade while it does.
