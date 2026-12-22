@@ -258,8 +258,20 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
             <div className="text-[11px] text-muted-foreground num">
               {auto.lastScan
                 ? `${auto.lastScan.scanned} scanned at ${time(auto.lastScan.at)} ET`
-                : `moves ≥ ${auto.minMovePct ?? 2}%, spread ≤ ${auto.maxSpreadPct ?? 1}%`}
+                : `up ≥ ${auto.minMovePct ?? 2}%, spread ≤ ${auto.maxSpreadPct ?? 1}%`}
             </div>
+          </div>
+          <div className="px-5 py-2 hairline-b text-[11px] text-muted-foreground">
+            Long only · stocks only, no ETFs or funds · the whole US market (NYSE, Nasdaq, AMEX):
+            gainers, most traded, unusual volume. Best = biggest rise × how much heavier than normal
+            it trades, and in regular hours it must be holding near its high.
+            {auto.lastScan?.skipped && (
+              <span className="num">
+                {" "}Last scan left out {auto.lastScan.skipped.funds} ETF/fund
+                {auto.lastScan.skipped.fading ? `, ${auto.lastScan.skipped.fading} fading` : ""}
+                {auto.lastScan.skipped.quiet ? `, ${auto.lastScan.skipped.quiet} on thin volume` : ""}.
+              </span>
+            )}
           </div>
           <ScanTable auto={auto} />
         </section>
@@ -370,17 +382,25 @@ function ScanTable({ auto }: { auto: AutoStatus }) {
             <th className="text-left font-medium px-5 py-2">Symbol</th>
             <th className="text-right font-medium px-3 py-2">Last</th>
             <th className="text-right font-medium px-3 py-2">Today</th>
+            <th className="text-right font-medium px-3 py-2">Rel. vol</th>
             <th className="text-right font-medium px-5 py-2">Spread</th>
           </tr>
         </thead>
         <tbody>
-          {rows.map((r) => (
+          {rows.map((r, i) => (
             <tr key={r.symbol} className="hairline-b last:border-0">
-              <td className="px-5 py-2 font-semibold">{r.symbol}</td>
+              <td className="px-5 py-2">
+                <div className="font-semibold">
+                  {r.symbol}
+                  {i === 0 && <span className="ml-1.5 text-[9px] font-semibold uppercase text-bull">best</span>}
+                </div>
+                {r.industry && <div className="text-[10px] text-muted-foreground truncate max-w-[140px]">{r.industry}</div>}
+              </td>
               <td className="px-3 py-2 text-right num">${fmtMoney(r.last)}</td>
               <td className={cn("px-3 py-2 text-right num", r.chgPct >= 0 ? "text-bull" : "text-bear")}>
                 {r.chgPct >= 0 ? "+" : ""}{r.chgPct}%
               </td>
+              <td className="px-3 py-2 text-right num text-muted-foreground">{r.rvol != null ? `${r.rvol}×` : "—"}</td>
               <td className="px-5 py-2 text-right num text-muted-foreground">{r.spreadPct}%</td>
             </tr>
           ))}

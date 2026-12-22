@@ -140,7 +140,13 @@ export interface AutoStatus {
     at: number;
     session: "pre" | "rth" | "post";
     scanned: number;
-    rows: { symbol: string; chgPct: number; spreadPct: number; last: number; dir: 1 | -1 }[];
+    /** What the last pass left out, and why. */
+    skipped?: { funds: number; fading: number; quiet: number };
+    /** Best first. rvol: today's volume vs normal for the time of day (regular hours only). */
+    rows: {
+      symbol: string; chgPct: number; spreadPct: number; last: number; dir: 1 | -1;
+      rvol?: number | null; score?: number; industry?: string;
+    }[];
   } | null;
   stopLoss: null;
   flat: boolean;

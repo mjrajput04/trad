@@ -31,9 +31,16 @@ Object.assign(process.env, {
 });
 
 // ------------------------------------------------------------------ fake IBKR
-const ibkr = { quotes: new Map(), movers: [], orders: [] };
-function quote(conid, last, prevClose) {
-  ibkr.quotes.set(conid, { conid, 31: last, 84: +(last - 0.02).toFixed(2), 86: last, 7741: prevClose });
+const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map() };
+// A quote as IBKR's snapshot sends it. By default an operating company
+// ("Technology"), holding its high, on ten times its normal volume.
+function quote(conid, last, prevClose, o = {}) {
+  ibkr.quotes.set(conid, {
+    conid, 31: last, 84: +(last - 0.02).toFixed(2), 86: last, 7741: prevClose,
+    70: o.high ?? last, 71: o.low ?? +(Math.min(last, prevClose) * 0.99).toFixed(2),
+    7762: o.volume ?? 10000000, 7282: o.avg ?? "1.0M",
+    ...(o.industry === null ? {} : { 7280: o.industry ?? "Technology" }),
+  });
 }
 // ---------------------------------------------------------------- fake E*TRADE
 const et = {
@@ -61,8 +68,11 @@ global.fetch = async (url, opts = {}) => {
     if (p === "/iserver/auth/status") return json({ authenticated: true, connected: true });
     if (p === "/iserver/accounts") return json({ selectedAccount: "U1", accounts: ["U1"] });
     if (p === "/iserver/scanner/run") {
-      return json({ contracts: ibkr.movers.map((m) => ({ con_id: m.conid, symbol: m.symbol, company_name: m.symbol + " Corp", sec_type: "STK" })) });
+      ibkr.scanTypes.push(body.type);
+      return json({ contracts: ibkr.movers.map((m) => ({ con_id: m.conid, symbol: m.symbol, company_name: m.name || m.symbol + " Corp", sec_type: "STK" })) });
     }
+    const info = p.match(/^\/iserver\/contract\/(\d+)\/info$/);
+    if (info) return json(ibkr.info.get(Number(info[1])) || { instrument_type: "STK" });
     if (p === "/iserver/marketdata/snapshot") {
       const ids = (u.searchParams.get("conids") || "").split(",").map(Number);
       return json(ids.map((c) => ibkr.quotes.get(c)).filter(Boolean));
@@ -137,12 +147,15 @@ async function manage() {
 }
 // AUTO caches the scanner's universe for five minutes, so every symbol the
 // tests use is in it from the start; fresh() makes only one of them move.
-ibkr.movers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"].map((symbol, i) => ({ conid: 1001 + i, symbol }));
-function fresh(symbol, conid, last, prev) {
+ibkr.movers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ", "KKK", "LLL"]
+  .map((symbol, i) => ({ conid: 1001 + i, symbol }))
+  // two funds: one the name gives away, one it does not (IBKR's VXUS: no "ETF" in the name)
+  .concat([{ conid: 2001, symbol: "SOXL", name: "DIREXION DLY SEMI BULL 3X" }, { conid: 2002, symbol: "VXUS", name: "VG TOTAL INTL STOCK" }]);
+function fresh(symbol, conid, last, prev, o) {
   E.state.auto.position = null;
   E.state.auto.lastScanAt = 0;
   for (const m of ibkr.movers) quote(m.conid, 10, 10); // flat: under autoMinMovePct
-  quote(conid, last, prev);
+  quote(conid, last, prev, o);
 }
 
 let passed = 0;
@@ -394,6 +407,61 @@ async function test(name, fn) {
     order(id).status = "CANCELLED";
     await manage();
     assert.strictEqual(pos(), null);
+  });
+
+  await test("never short: a stock falling hard is no candidate, and shorts cannot be switched on", async () => {
+    fresh("III", 1009, 90, 100); // -10%
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos(), null);
+    assert.throws(() => E.setConfig({ autoLongOnly: false }), /long-only/);
+    assert.strictEqual(E.autoStatus().longOnly, true);
+  });
+
+  await test("no ETFs: a 3x fund and a fund with no tell-tale name both lose to a smaller stock", async () => {
+    fresh("JJJ", 1010, 103, 100); // +3%, a company
+    quote(2001, 115, 100, { industry: null }); // SOXL +15%: the name says fund
+    quote(2002, 110, 100, { industry: null }); // VXUS +10%: no industry, and contract info has none either
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos() && pos().symbol, "JJJ");
+    const sc = E.autoStatus().lastScan;
+    assert.ok(!sc.rows.some((r) => r.symbol === "SOXL" || r.symbol === "VXUS"), JSON.stringify(sc.rows.map((r) => r.symbol)));
+    assert.ok(sc.skipped.funds >= 2, JSON.stringify(sc.skipped));
+  });
+
+  await test("a company the snapshot gives no industry for is looked up, and qualifies", async () => {
+    fresh("KKK", 1011, 104, 100, { industry: null });
+    ibkr.info.set(1011, { instrument_type: "STK", industry: "Biotechnology" });
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos() && pos().symbol, "KKK");
+    assert.strictEqual(E.autoStatus().lastScan.rows[0].industry, "Biotechnology");
+  });
+
+  await test("regular hours: a riser handing its gain back, and one on thin volume, are passed over", async () => {
+    fresh("LLL", 1012, 108, 100, { high: 115, low: 100 }); // +8% but in the lower half of today's range
+    quote(1011, 103, 100, { volume: 10000, avg: "5.0M" }); // KKK +3% on a trickle of volume
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos(), null);
+    const sk = E.autoStatus().lastScan.skipped;
+    assert.ok(sk.fading >= 1 && sk.quiet >= 1, JSON.stringify(sk));
+  });
+
+  await test("best = biggest rise x relative volume, not just the biggest rise", async () => {
+    fresh("III", 1009, 105, 100, { volume: 4000000, avg: "1.0M" }); // +5%, very heavy volume
+    quote(1010, 109, 100, { volume: 400000, avg: "1.0M" }); // JJJ +9%, only a little busier than usual
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos() && pos().symbol, "III");
+    const rows = E.autoStatus().lastScan.rows;
+    assert.deepStrictEqual(rows.map((r) => r.symbol), ["III", "JJJ"]);
+    assert.ok(rows[0].score > rows[1].score);
+  });
+
+  await test("after hours: IBKR's after-hours gainers are scanned too; no losers scan at all", async () => {
+    ibkr.scanTypes.length = 0;
+    fresh("LLL", 1012, 108, 100, { high: 115, low: 100 }); // the range test is a regular-hours test
+    await E.autoDecide(T(17 * 60));
+    assert.ok(ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"), ibkr.scanTypes.join(","));
+    assert.ok(!ibkr.scanTypes.some((s) => /LOSE/.test(s)), ibkr.scanTypes.join(","));
+    assert.strictEqual(pos() && pos().symbol, "LLL");
   });
 
   await test("autoBroker ibkr: the old IBKR path, untouched", async () => {

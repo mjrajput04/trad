@@ -109,7 +109,10 @@ const DEFAULT_CONFIG = {
   autoBigProfitUsd: 200,    // past this peak, switch to the percentage trail
   autoBigTrailPct: 25,      // % of peak profit given back once past autoBigProfitUsd
 
-  autoLongOnly: true,       // see autoDecide(): a naked short held forever is unbounded
+  autoLongOnly: true,       // fixed: AUTO never shorts (see autoDecide). Kept for status readers.
+  // What "the best name" has to show in regular hours (see autoScan):
+  autoMinRangePos: 0.6,     // price in the top 40% of today's range — holding the move, not fading
+  autoMinRvol: 1.5,         // trading at least 1.5x its normal volume for this time of day
   autoReentryMinutes: 5,    // how often to look for the next trade while flat. 0 = once a day
   autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
 
@@ -143,6 +146,7 @@ const LIMITS = {
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
   autoMinMovePct: [0.2, 30], autoMaxSpreadPct: [0.05, 5], autoLimitSlipPct: [0.05, 3],
+  autoMinRangePos: [0, 1], autoMinRvol: [0, 20],
 };
 const ENTRY_MIN = 9 * 60 + 45;   // 09:45 ET decision
 const ENTRY_LAST_MIN = ENTRY_MIN + 3; // give up on today's entries after 09:48
@@ -178,6 +182,9 @@ if (!state.config.autoSchemaV2) {
     state.config.autoReentryMinutes = DEFAULT_CONFIG.autoReentryMinutes;
   }
 }
+
+// AUTO is long-only whatever an older saved state says.
+state.config.autoLongOnly = true;
 
 // Never come back up in LIVE after a crash/restart — a human re-arms it.
 if (state.mode === "live") state.mode = "paper";
@@ -299,6 +306,11 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 const round2 = (n) => Math.round(n * 100) / 100;
+// IBKR formats volumes for people: "52.1M", "980K". num() would read 52.1.
+const vol = (v) => {
+  const m = String(v ?? "").trim().match(/^([0-9]*\.?[0-9]+)\s*([KMB])?$/i);
+  return m ? parseFloat(m[1]) * ({ K: 1e3, M: 1e6, B: 1e9 }[(m[2] || "").toUpperCase()] || 1) : 0;
+};
 
 // Small concurrency pool so the engine never hogs the shared gateway.
 async function pool(items, n, fn) {
@@ -333,7 +345,10 @@ async function checkGateway() {
 
 // Snapshots: the first request for a conid only opens the subscription.
 const subscribed = new Set();
-const SNAP_FIELDS = "31,84,86,7295,7741,55";
+// 70/71 day high/low, 7762 today's volume (a plain count), 7282 average daily
+// volume ("52.1M" — see vol()), 7280 industry: every operating company has
+// one and an ETF does not, which is how AUTO tells them apart.
+const SNAP_FIELDS = "31,84,86,7295,7741,55,70,71,7762,7282,7280";
 async function snapshot(conids) {
   const ids = [...new Set(conids)].filter(Boolean);
   if (!ids.length) return new Map();
@@ -352,6 +367,9 @@ async function snapshot(conids) {
         out.set(Number(d.conid), {
           last: num(d["31"]), bid: num(d["84"]), ask: num(d["86"]),
           open: num(d["7295"]), prevClose: num(d["7741"]), t: Date.now(),
+          high: num(d["70"]), low: num(d["71"]),
+          volume: num(d["7762"]), avgVolume: vol(d["7282"]),
+          industry: typeof d["7280"] === "string" && d["7280"].trim() ? d["7280"].trim() : null,
         });
       }
     }
@@ -412,11 +430,34 @@ function writeJournal(day) {
 // ---------------------------------------------------------------------------
 const ETF_RE = /\b(ETF|ETN|FUND|TRUST|PROSHARES|DIREXION|ISHARES|SPDR|INVESCO QQQ|LEVERAGED|INVERSE|ULTRA|BULL|BEAR|[0-9]X)\b/i;
 const SCANS = ["HIGH_OPEN_GAP", "LOW_OPEN_GAP", "TOP_PERC_GAIN", "TOP_PERC_LOSE", "HOT_BY_VOLUME", "MOST_ACTIVE"];
-// AUTO's net. The two GAP scanners are left out on purpose: a gap is a fact
-// about the opening auction, so they say nothing at 05:00 or at 18:00, which
-// are hours AUTO now trades. These four are about what is moving and being
-// traded, which means the same thing in every session.
-const AUTO_SCANS = ["TOP_PERC_GAIN", "TOP_PERC_LOSE", "HOT_BY_VOLUME", "MOST_ACTIVE"];
+// AUTO's net, across every major US exchange (STK.US.MAJOR). The two GAP
+// scanners are left out on purpose: a gap is a fact about the opening auction,
+// so they say nothing at 05:00 or at 18:00, which are hours AUTO trades.
+// AUTO is LONG ONLY, so today's losers are not scanned at all; what is here is
+// what is rising and what the money is going into: % gainers, the most traded
+// by shares and by dollars, unusual volume and the fastest volume. After the
+// close IBKR keeps a separate after-hours gainers list, added in that session.
+const AUTO_SCANS = ["TOP_PERC_GAIN", "MOST_ACTIVE", "MOST_ACTIVE_USD", "HOT_BY_VOLUME", "TOP_VOLUME_RATE"];
+const AUTO_SCANS_POST = ["TOP_AFTER_HOURS_PERC_GAIN"];
+// 120, not more: IBKR serves about 100 market-data lines at once, and the
+// gainers scan runs first, so the strongest names are always inside the cap.
+const AUTO_UNIVERSE_MAX = 120;
+
+// Share of a normal day's volume traded by each minute of the regular session
+// (09:30 = 0). Volume is U-shaped — heavy at the open and the close — so a
+// straight line would call every stock "unusually busy" at 10:00. Rough, but
+// it is only used to put today's running volume on the same footing as the
+// 90-day average.
+const VOL_CURVE = [[0, 0], [30, 0.17], [60, 0.27], [120, 0.42], [180, 0.53], [240, 0.64], [300, 0.75], [360, 0.88], [390, 1]];
+function volFractionAt(min) {
+  const x = Math.min(390, Math.max(0, min - (9 * 60 + 30)));
+  for (let i = 1; i < VOL_CURVE.length; i++) {
+    const [x1, y1] = VOL_CURVE[i];
+    const [x0, y0] = VOL_CURVE[i - 1];
+    if (x <= x1) return Math.max(0.05, y0 + ((x - x0) / (x1 - x0)) * (y1 - y0));
+  }
+  return 1;
+}
 
 let scanBusy = false;
 async function scan() {
@@ -1126,11 +1167,14 @@ let autoScanBusy = false;
 let autoUniverse = { at: 0, rows: [] };
 
 /** The tradable universe, refreshed at most every few minutes (scanner pacing). */
-async function autoMovers() {
-  if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length) return autoUniverse.rows;
+async function autoMovers(session) {
+  if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length && autoUniverse.session === session) {
+    return autoUniverse.rows;
+  }
   const cfg = state.config;
   const uni = new Map();
-  for (const type of AUTO_SCANS) {
+  const funds = new Set(); // ETFs the scanners returned, dropped by name before anything else
+  for (const type of session === "post" ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : AUTO_SCANS) {
     const r = await gw("/iserver/scanner/run", {
       method: "POST",
       retry: true,
@@ -1145,33 +1189,65 @@ async function autoMovers() {
     }).catch((e) => { log("warn", `auto scanner ${type}: ${e.message}`); return null; });
     for (const c of r?.contracts || []) {
       const conid = Number(c.con_id || c.conidex);
-      if (!conid || c.sec_type !== "STK" || ETF_RE.test(c.company_name || "")) continue;
+      if (!conid || c.sec_type !== "STK") continue;
+      if (ETF_RE.test(c.company_name || "")) { funds.add(conid); continue; }
       if (!uni.has(conid)) uni.set(conid, { conid, symbol: c.symbol, name: c.company_name || "" });
     }
     await sleep(1100); // scanner pacing: 1 req/s
   }
-  if (uni.size) autoUniverse = { at: Date.now(), rows: [...uni.values()].slice(0, 120) };
+  if (uni.size) autoUniverse = { at: Date.now(), session, funds: funds.size, rows: [...uni.values()].slice(0, AUTO_UNIVERSE_MAX) };
   return autoUniverse.rows;
+}
+
+// An operating company has an industry; an ETF, ETN or fund has none (IBKR
+// answers AAPL "Computers", SPY nothing at all). IBKR files closed-end funds
+// under a fund industry, so those count as funds too.
+const FUND_INDUSTRY_RE = /\b(funds?|etf|etn|closed-end|investment compan)/i;
+const industryCache = new Map(); // conid -> industry, or "" for a fund
+
+/**
+ * The stock's industry, or "" for a fund, or null when it cannot be told.
+ * Null is never bought: AUTO trades companies, and "could not check" is not
+ * "is a company". A fund's "" is cached — it will not turn into a company.
+ */
+async function industryOf(row) {
+  if (row.industry) {
+    industryCache.set(row.conid, row.industry);
+  } else if (!industryCache.has(row.conid)) {
+    try {
+      const info = await gw(`/iserver/contract/${row.conid}/info`);
+      industryCache.set(row.conid, String(info?.industry || info?.category || "").trim());
+    } catch (_) {
+      return null;
+    }
+  }
+  const ind = industryCache.get(row.conid);
+  return ind && FUND_INDUSTRY_RE.test(ind) ? "" : ind;
 }
 
 /**
  * Rank what is worth buying right now. Returns [] rather than throwing: a scan
  * that cannot see the market must leave AUTO flat, not guess.
  */
-async function autoScan(session) {
+async function autoScan(session, t = et()) {
   if (autoScanBusy) return [];
   autoScanBusy = true;
   const cfg = state.config;
   try {
-    const movers = await autoMovers();
+    const movers = await autoMovers(session);
     if (!movers.length) return [];
     const snaps = await snapshot(movers.map((m) => m.conid));
 
     const rows = [];
+    const skipped = { funds: autoUniverse.funds || 0, fading: 0, quiet: 0 };
     for (const m of movers) {
       const q = snaps.get(m.conid);
       if (!q || !(q.last > 0) || !(q.prevClose > 0)) continue;
       if (q.last < cfg.minPrice) continue;
+      // LONG ONLY: up on the day by at least autoMinMovePct. Something falling
+      // is never a candidate, however hard it is moving.
+      const chgPct = (q.last / q.prevClose - 1) * 100;
+      if (chgPct < cfg.autoMinMovePct) continue;
       // A two-sided quote is required OUTSIDE regular hours and merely sane
       // inside it: with no bid there is nothing to sell into later.
       const twoSided = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
@@ -1179,21 +1255,61 @@ async function autoScan(session) {
       const mid = twoSided ? (q.bid + q.ask) / 2 : q.last;
       const spreadPct = twoSided ? ((q.ask - q.bid) / mid) * 100 : 0;
       if (twoSided && spreadPct > cfg.autoMaxSpreadPct) continue;
-      const chgPct = (q.last / q.prevClose - 1) * 100;
-      if (Math.abs(chgPct) < cfg.autoMinMovePct) continue;
+      // No ETFs, ETNs or funds — by name here, by industry below.
+      if (ETF_RE.test(m.name || "")) { skipped.funds++; continue; }
+
+      // In regular hours, where today's range and volume are real:
+      //  - holding the move: the price sits in the top part of today's range.
+      //    A stock that spiked and is handing it back is turning, not strong.
+      //  - real participation: today's volume against what this stock
+      //    normally trades by this time of day (relative volume).
+      let rangePos = null;
+      let rvol = null;
+      if (session === "rth") {
+        if (q.high > q.low && q.low > 0) {
+          rangePos = (q.last - q.low) / (q.high - q.low);
+          if (rangePos < cfg.autoMinRangePos) { skipped.fading++; continue; }
+        }
+        // No volume figures (a fresh subscription often answers without them)
+        // is not a pass: the name waits for the next scan rather than skip
+        // the one test that says money is actually going into it.
+        if (!(q.volume > 0 && q.avgVolume > 0)) { skipped.quiet++; continue; }
+        rvol = q.volume / (q.avgVolume * volFractionAt(t.min));
+        if (rvol < cfg.autoMinRvol) { skipped.quiet++; continue; }
+      }
       rows.push({
-        conid: m.conid, symbol: m.symbol, name: m.name,
-        dir: chgPct > 0 ? 1 : -1,
+        conid: m.conid, symbol: m.symbol, name: m.name, industry: q.industry,
+        dir: 1,
         chgPct: round2(chgPct), spreadPct: round2(spreadPct),
+        rvol: rvol == null ? null : round2(rvol),
+        rangePos: rangePos == null ? null : round2(rangePos),
+        // The best name: the biggest rise, weighted by how much heavier than
+        // normal it is trading (capped, so one freak print cannot win alone).
+        score: round2(chgPct * Math.min(rvol ?? 1, 5)),
         last: q.last, bid: q.bid, ask: q.ask,
       });
     }
-    rows.sort((a, b) => Math.abs(b.chgPct) - Math.abs(a.chgPct));
+    rows.sort((a, b) => b.score - a.score);
+
+    // The industry test, best first, until a dozen real companies are in
+    // hand. Usually answered by the snapshot itself; otherwise one contract
+    // lookup per name, cached.
+    const ranked = [];
+    for (const r of rows) {
+      if (ranked.length >= 12) break;
+      const ind = await industryOf(r);
+      if (!ind) { skipped.funds++; continue; }
+      ranked.push({ ...r, industry: ind });
+    }
+
     state.auto.lastScan = {
-      at: Date.now(), session, scanned: movers.length,
-      rows: rows.slice(0, 12).map((r) => ({ symbol: r.symbol, chgPct: r.chgPct, spreadPct: r.spreadPct, last: r.last, dir: r.dir })),
+      at: Date.now(), session, scanned: movers.length, skipped,
+      rows: ranked.map((r) => ({
+        symbol: r.symbol, chgPct: r.chgPct, spreadPct: r.spreadPct, last: r.last, dir: r.dir,
+        rvol: r.rvol, score: r.score, industry: r.industry,
+      })),
     };
-    return rows;
+    return ranked;
   } catch (e) {
     log("error", `auto scan failed: ${e.message}`);
     return [];
@@ -1205,10 +1321,11 @@ async function autoScan(session) {
 /**
  * Open the auto position from today's qualified candidates.
  *
- * Shorts are refused unless autoLongOnly is turned off. A long held forever
- * can at worst go to zero; a naked short held forever has no upper bound, and
- * a squeeze plus a margin call force-liquidates at the worst possible price —
- * which is a stop loss, just one chosen by the broker instead of by you.
+ * LONG ONLY, always — not a setting. A long held forever can at worst go to
+ * zero; a naked short held forever has no upper bound, and a squeeze plus a
+ * margin call force-liquidates at the worst possible price — which is a stop
+ * loss, just one chosen by the broker instead of by you. autoScan() only ever
+ * returns risers, and this filters again so nothing upstream can change that.
  */
 async function autoDecide(t) {
   const cfg = state.config;
@@ -1234,8 +1351,8 @@ async function autoDecide(t) {
   }
   state.auto.lastScanAt = Date.now();
 
-  let picks = await autoScan(session);
-  if (cfg.autoLongOnly) picks = picks.filter((c) => c.dir > 0);
+  let picks = await autoScan(session, t);
+  picks = picks.filter((c) => c.dir > 0);
   const p = picks[0];
   if (!p) return;
 
@@ -1985,7 +2102,7 @@ function autoStatus() {
     live: autoLive(),
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
     pdtLine: LIVE_MIN_EQUITY,
-    longOnly: !!cfg.autoLongOnly,
+    longOnly: true,          // not a setting: AUTO never shorts
     reentryMinutes: cfg.autoReentryMinutes,
     // When it may trade, and what it hunts for. The page shows these rather
     // than the old 09:36 / 09:45 / 15:55 schedule, which AUTO no longer uses.
@@ -2194,9 +2311,11 @@ function setConfig(body) {
   }
   // The session switches are booleans, so LIMITS (a numeric range check) has
   // nothing to say about them.
-  for (const k of ["autoPremarket", "autoAfterHours", "autoLongOnly"]) {
+  for (const k of ["autoPremarket", "autoAfterHours"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
+  // Long only is not a switch. Asking for shorts is refused, not ignored.
+  if (body.autoLongOnly === false) throw new Error("AUTO is long-only; shorts cannot be turned on");
   if (body.autoBroker !== undefined) {
     if (!["ibkr", "etrade"].includes(body.autoBroker)) throw new Error("autoBroker must be ibkr or etrade");
     next.autoBroker = body.autoBroker;
@@ -2353,6 +2472,6 @@ if (require.main === module) {
 module.exports = {
   state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot,
   // AUTO, for test-etrade.cjs: the E*TRADE desk is swapped for a fake there.
-  autoDecide, autoManage, autoCloseManual, autoStatus, setConfig,
+  autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan,
   _setEtradeDesk: (d) => { etrade = d; },
 };
