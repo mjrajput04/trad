@@ -263,7 +263,8 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
           else
             _PositionCard(
               p: pos,
-              onClose: _busy ? null : () => _closeNow(pos),
+              closing: auto.closing,
+              onClose: _busy || auto.closing ? null : () => _closeNow(pos),
             ),
           const SizedBox(height: 14),
 
@@ -366,7 +367,8 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
 class _PositionCard extends StatelessWidget {
   final AutoPosition p;
   final VoidCallback? onClose;
-  const _PositionCard({required this.p, required this.onClose});
+  final bool closing;
+  const _PositionCard({required this.p, required this.onClose, this.closing = false});
 
   @override
   Widget build(BuildContext context) {
@@ -422,19 +424,39 @@ class _PositionCard extends StatelessWidget {
             style: NovaText.display(
                 size: 11, color: p.pnl >= 0 ? c.mutedFg : c.bear, height: 1.45),
           ),
-          const SizedBox(height: 12),
-          SizedBox(
-            height: 38,
-            child: OutlinedButton.icon(
-              onPressed: onClose,
-              icon: Icon(Icons.close_rounded, size: 15, color: c.bear),
-              label: Text('Close now at market',
-                  style: NovaText.display(size: 12.5, color: c.bear)),
-              style: OutlinedButton.styleFrom(
-                side: BorderSide(color: c.bear.withValues(alpha: 0.45)),
+          if (closing) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: c.bear.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.bear.withValues(alpha: 0.45)),
+              ),
+              child: Text(
+                'Close order sent — waiting for IBKR to confirm the fill. The '
+                'shares are still held and the target order has been cancelled. '
+                'Outside regular hours IBKR rejects market orders, so if this '
+                'does not clear, close it with a limit order in TWS.',
+                style: NovaText.display(size: 11, color: c.bear, height: 1.45),
               ),
             ),
-          ),
+          ] else ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 38,
+              child: OutlinedButton.icon(
+                onPressed: onClose,
+                icon: Icon(Icons.close_rounded, size: 15, color: c.bear),
+                label: Text('Close now at market',
+                    style: NovaText.display(size: 12.5, color: c.bear)),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: c.bear.withValues(alpha: 0.45)),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

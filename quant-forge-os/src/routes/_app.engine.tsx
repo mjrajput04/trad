@@ -780,13 +780,21 @@ function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
               and no new trade can open until it closes.
             </div>
           )}
-          <button
-            onClick={() => { if (window.confirm(`Close ${p.symbol} at market now?`)) closeNow.mutate(); }}
-            disabled={busy}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-bear/15 text-bear hover:bg-bear/25 text-[11px] font-semibold transition disabled:opacity-60"
-          >
-            <X className="h-3 w-3" /> Close now at market
-          </button>
+          {auto.closing ? (
+            <div className="rounded-lg border border-bear/45 bg-bear/10 p-2.5 text-[11px] text-bear">
+              Close order sent — waiting for IBKR to confirm the fill. The shares are still held and the
+              target order has been cancelled. Outside regular hours IBKR rejects market orders, so if this
+              does not clear, close it with a limit order in TWS.
+            </div>
+          ) : (
+            <button
+              onClick={() => { if (window.confirm(`Close ${p.symbol} at market now?`)) closeNow.mutate(); }}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-bear/15 text-bear hover:bg-bear/25 text-[11px] font-semibold transition disabled:opacity-60"
+            >
+              <X className="h-3 w-3" /> Close now at market
+            </button>
+          )}
         </div>
       ) : (
         <div className="text-[11px] text-muted-foreground">

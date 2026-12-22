@@ -21,8 +21,27 @@ let nodemailer = null;
 let Pool = null;
 let push = null;
 
-try { nodemailer = require("nodemailer"); } catch (e) { console.error("[notify] nodemailer missing:", e.message); }
-try { ({ Pool } = require("pg")); } catch (e) { console.error("[notify] pg missing:", e.message); }
+// pm2 does not always carry NODE_PATH into the engine's env, and a missing
+// NODE_PATH would mean every notification silently goes nowhere. So try the
+// bare name first, then the two trees these modules actually live in.
+const MODULE_DIRS = [
+  process.env.NOVA_NODE_MODULES,
+  "/var/www/admin-api/node_modules",
+  "/var/www/nova-mailer/node_modules",
+].filter(Boolean);
+
+function requireAnywhere(name) {
+  try { return require(name); } catch (_) {}
+  for (const dir of MODULE_DIRS) {
+    try { return require(path.join(dir, name)); } catch (_) {}
+  }
+  return null;
+}
+
+nodemailer = requireAnywhere("nodemailer");
+if (!nodemailer) console.error(`[notify] nodemailer not found (tried NODE_PATH + ${MODULE_DIRS.join(", ")}) — no email`);
+const pg = requireAnywhere("pg");
+if (pg) ({ Pool } = pg); else console.error("[notify] pg not found — no push lookup");
 try { push = require(PUSH_PATH); } catch (e) { console.error(`[notify] no push module at ${PUSH_PATH} — email only (${e.code || e.message})`); }
 
 const { GMAIL_USER, GMAIL_APP_PASS, PGHOST, PGUSER = "postgres", PGDATABASE = "postgres", PGPASSWORD } = process.env;
@@ -170,10 +189,31 @@ function underwater(p, pct) {
   fire(title, body, html, { type: "alert", route: `/stock/${p.symbol}`, symbol: p.symbol });
 }
 
+// The close order was rejected or cancelled and the shares are STILL THERE
+// with no exit order resting against them. This is the one notice that asks
+// for action at the broker, so it says exactly what to do.
+function closeFailed(p, status) {
+  const title = `🚨 ${p.symbol} close ${status} — position STILL OPEN`;
+  const body = `${p.qty} shares still held with no exit order. Close it in TWS.`;
+  const html = shell(
+    `🚨 Close failed — ${p.symbol} is still open`,
+    [
+      ["Shares still held", p.qty, "#b3232c"],
+      ["Entry", money(p.entry)],
+      ["Last", money(p.last)],
+      ["Open P&L", signed(p.pnl)],
+      ["Close order", String(status), "#b3232c"],
+      ["Exit order resting", "NONE — cancelled", "#b3232c"],
+    ],
+    "The market order sent to close this position came back " + status + ". Outside regular trading hours IBKR rejects market orders — the 23x5 night session accepts limit orders only. The take-profit order was already cancelled, so these shares currently have no exit order of any kind. Close the position with a LIMIT order in TWS or IBKR mobile. The engine is holding the trade slot and will not open anything new. NOVA Auto-Trader · https://nassphx.com/engine"
+  );
+  fire(title, body, html, { type: "fill", route: "/engine", symbol: p.symbol });
+}
+
 // Fire and forget, always. The caller is on the trading path.
 function fire(title, body, html, data) {
   sendMail(title, html).catch(() => {});
   sendPush(title, body, data).catch(() => {});
 }
 
-module.exports = { entered, exited, underwater, CONTROL_EMAIL };
+module.exports = { entered, exited, underwater, closeFailed, CONTROL_EMAIL };

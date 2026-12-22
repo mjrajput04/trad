@@ -460,6 +460,33 @@ async function decide() {
   }
 }
 
+/**
+ * Is there actually room for this trade? Equity passing the PDT line says
+ * nothing about free funds: money already tied up in open positions is not
+ * available, and IBKR would simply reject the order. Checking first turns a
+ * broker rejection into a clear log line.
+ */
+async function autoFundsOk(notional, symbol) {
+  try {
+    const s = await gw(`/portfolio/${gwStatus.account}/summary`);
+    const avail = num(s?.availablefunds?.amount);
+    const bp = num(s?.buyingpower?.amount);
+    const room = Math.max(avail, 0);
+    // Reg T holds 50% of a position's value overnight, and this design holds
+    // until the target fills, so size against the overnight requirement.
+    const need = notional * 0.5;
+    if (room < need) {
+      log("warn", `auto ${symbol}: needs $${need.toFixed(0)} of available funds for a $${notional} position, ` +
+        `account has $${room.toFixed(0)} (buying power $${bp.toFixed(0)}) — skipping`);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    log("warn", `auto ${symbol}: cannot read available funds (${e.message}) — skipping`);
+    return false;
+  }
+}
+
 async function liveEquityOk() {
   try {
     const acct = gwStatus.account;
@@ -583,6 +610,22 @@ async function livePositionQty(conid) {
   const rows = await gw(`/portfolio/${gwStatus.account}/position/${conid}`).catch(() => null);
   const r = Array.isArray(rows) ? rows.find((x) => Number(x.conid) === conid) : null;
   return r ? num(r.position) : null;
+}
+
+// livePositionQty() returns null both when the request failed and when IBKR
+// returned no row, so a caller cannot tell "cannot read" from "flat". Before
+// cancelling an exit order or declaring a position closed we need that apart:
+// this one throws when the read fails and returns 0 only for a real flat.
+// How many of ITS OWN shares auto still has at the broker, ignoring anything
+// held in the same symbol before it entered.
+function autoHeldQty(pos, acctQty) {
+  return Math.max(0, Math.round(Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0)));
+}
+
+async function positionQtyOrThrow(conid) {
+  const rows = await gw(`/portfolio/${gwStatus.account}/position/${conid}`);
+  const r = Array.isArray(rows) ? rows.find((x) => Number(x.conid) === conid) : null;
+  return r ? num(r.position) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -798,10 +841,21 @@ async function flattenAll(why) {
 // One position at a time also means an underwater trade blocks every future
 // trade. underwater() pushes and mails a warning so that is never a surprise.
 
-const notify = require("./engine-notify.cjs");
+// Notifications must never be able to stop the engine from trading, so even
+// the require is guarded: a broken notifier degrades to silence, not a crash.
+let notify;
+try {
+  notify = require("./engine-notify.cjs");
+} catch (e) {
+  console.error("[engine] engine-notify failed to load — trading WITHOUT notifications:", e.message);
+  notify = { entered() {}, exited() {}, underwater() {}, closeFailed() {} };
+}
 
+// A position with a close order in flight is deliberately NOT flat: the shares
+// may still be at the broker, so the slot stays taken until IBKR confirms.
 function autoFlat() {
-  return !state.auto.position || state.auto.position.status === "closed";
+  const pos = state.auto.position;
+  return !pos || (pos.status === "closed" && !pos.closing);
 }
 
 /** Is the auto-trader allowed to open something right now? */
@@ -843,6 +897,25 @@ async function autoDecide(t) {
   const ref = q ? (p.dir > 0 ? q.ask || q.last : q.bid || q.last) : 0;
   if (!(ref > 0)) { log("warn", `auto ${p.symbol}: no live quote`); return; }
 
+  // Never trade a symbol the account is already in. Auto's exit sizing, its
+  // target order and its broker-flatten detection all read the account's
+  // position in this conid; sharing that conid with the day engine or a
+  // hand-placed trade would tangle the two books together.
+  let qtyBefore = 0;
+  if (state.mode === "live") {
+    try {
+      qtyBefore = await positionQtyOrThrow(p.conid);
+    } catch (e) {
+      log("warn", `auto ${p.symbol}: cannot read the account position (${e.message}) — skipping`);
+      return;
+    }
+    if (Math.abs(qtyBefore) >= 1) {
+      log("warn", `auto ${p.symbol}: account already holds ${qtyBefore} shares — skipping`);
+      return;
+    }
+    if (!(await autoFundsOk(cfg.autoNotionalUsd, p.symbol))) return;
+  }
+
   const qty = Math.floor(cfg.autoNotionalUsd / ref);
   if (qty < 1) { log("warn", `auto ${p.symbol}: $${cfg.autoNotionalUsd} buys < 1 share at ${ref}`); return; }
   const target = round2(ref + p.dir * Math.max(0.01, cfg.autoTargetUsd / qty));
@@ -851,6 +924,7 @@ async function autoDecide(t) {
     id: `auto-${day.key.replace(/-/g, "")}-${p.symbol}-${Date.now() % 100000}`,
     kind: state.mode === "live" ? "live" : "paper",
     symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
+    qtyBefore,                        // shares of this symbol held before auto entered
     entry: null, ref: round2(ref), target, targetUsd: cfg.autoTargetUsd,
     stop: null,                       // there is no stop. Deliberately null, not 0.
     notional: round2(qty * ref),
@@ -915,6 +989,34 @@ async function autoManage() {
       const hit = pos.dir > 0 ? bid >= pos.target : ask <= pos.target;
       if (hit) return autoClosePos(pos, pos.target, "target");
     }
+  } else if (pos.closing) {
+    // A hand close / kill is in flight. Book it only when IBKR says we are
+    // actually out; if the close order came back rejected, say so loudly —
+    // the shares are still there and the take-profit has been cancelled.
+    const held = await positionQtyOrThrow(pos.conid).catch(() => null);
+    if (held !== null && autoHeldQty(pos, held) < 1) {
+      return autoClosePos(pos, pos.last, pos.closeWhy || "manual");
+    }
+    const book = await liveOrders();
+    const co = book && (book.get(pos.orders.close) ||
+      (book.rows || []).find((o) => Number(o.conid) === pos.conid &&
+        o.side === (pos.dir > 0 ? "SELL" : "BUY") && /^market/i.test(o.orderType || "")));
+    if (co && ["Cancelled", "Inactive", "Rejected"].includes(co.status)) {
+      pos.closing = false;
+      pos.orders.close = null;
+      log("error", `AUTO ${pos.symbol} close order ${co.status} — STILL OPEN with no exit order. ` +
+        `Outside regular hours IBKR rejects MKT; close it with a limit in TWS.`);
+      notify.closeFailed(pos, co.status);
+      save();
+      return;
+    }
+    // Still working. Nag once a minute so a close that never fills is visible.
+    if (Date.now() - (pos.closeSentAt || 0) > 60000) {
+      pos.closeSentAt = Date.now();
+      log("warn", `AUTO ${pos.symbol} close still unfilled (${pos.closeWhy}) — holding the slot`);
+    }
+    save();
+    return;
   } else {
     const book = await liveOrders();
     if (book) {
@@ -948,7 +1050,7 @@ async function autoManage() {
       // reporting a P&L for shares that are not there.
       if (pos.status === "open") {
         const live = await livePositionQty(pos.conid).catch(() => null);
-        if (live !== null && Math.abs(live) < 1) {
+        if (live !== null && autoHeldQty(pos, live) < 1) {
           return autoClosePos(pos, pos.last, "closed at broker");
         }
       }
@@ -984,22 +1086,61 @@ function autoClosePos(pos, px, why) {
   save();
 }
 
-/** Close the auto position by hand — the only loss exit this design has. */
+/**
+ * Close the auto position by hand — the only loss exit this design has.
+ *
+ * Sending the close order is NOT the same as being out. Outside regular hours
+ * IBKR rejects MKT (the 23x5 night book takes limit orders only), and a
+ * rejected close with the take-profit already cancelled would leave the shares
+ * sitting there unprotected. So this marks the position `closing` and leaves
+ * it open; autoManage() books it only once IBKR reports the account flat. A
+ * `closing` position still fails autoFlat(), so no second trade can open while
+ * a close is unconfirmed.
+ */
 async function autoCloseManual(why = "manual") {
   const pos = state.auto.position;
   if (!pos || pos.status === "closed") throw new Error("No open auto position");
-  if (pos.kind === "live") {
-    if (pos.orders.tp) await cancelOrder(pos.orders.tp).catch(() => {});
-    if (pos.orders.parent) await cancelOrder(pos.orders.parent).catch(() => {});
-    const qty = await livePositionQty(pos.conid).catch(() => pos.qty * pos.dir);
-    if (Math.abs(qty) >= 1) {
-      await submit([{
-        acctId: gwStatus.account, conid: pos.conid, orderType: "MKT",
-        side: qty > 0 ? "SELL" : "BUY", quantity: Math.abs(qty), tif: "DAY",
-      }]);
-    }
+  if (pos.closing) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
+
+  if (pos.kind === "paper") { autoClosePos(pos, pos.last, why); return pos; }
+
+  // Read the real quantity BEFORE cancelling anything: if the gateway cannot
+  // be reached we must not strip the exit order off a live position.
+  let acctQty;
+  try {
+    acctQty = await positionQtyOrThrow(pos.conid);
+  } catch (e) {
+    throw new Error(`Cannot read the ${pos.symbol} position at IBKR (${e.message}) — not closing blind`);
   }
-  autoClosePos(pos, pos.last, why);
+
+  // The account figure covers EVERY share of this symbol — the day engine's,
+  // the ones bought by hand, and auto's. Closing acctQty would liquidate those
+  // other holdings too. Auto sells back only what auto bought: its own size,
+  // and never more than is actually there to sell.
+  const mine = Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0);
+  const sellQty = Math.min(pos.qty, Math.max(0, Math.round(mine)));
+
+  if (pos.orders.tpId || pos.orders.tp) await cancelOrder(pos.orders.tpId || pos.orders.tp);
+  if (pos.status === "pending" && (pos.orders.parentId || pos.orders.parent)) {
+    await cancelOrder(pos.orders.parentId || pos.orders.parent);
+  }
+
+  if (sellQty < 1) { autoClosePos(pos, pos.last, why); return pos; }
+  if (sellQty < pos.qty) {
+    log("warn", `AUTO ${pos.symbol}: only ${sellQty} of ${pos.qty} shares still held — closing that much`);
+  }
+
+  const cOID = `${pos.id}x${Date.now() % 100000}`.slice(0, 40);
+  await submit([{
+    acctId: gwStatus.account, conid: pos.conid, cOID, orderType: "MKT",
+    side: pos.dir > 0 ? "SELL" : "BUY", quantity: sellQty, tif: "DAY",
+  }]);
+  pos.closing = true;
+  pos.closeWhy = why;
+  pos.orders.close = cOID;
+  pos.closeSentAt = Date.now();
+  log("warn", `AUTO ${pos.symbol} close order sent (${why}) — position stays open until IBKR confirms`);
+  save();
   return pos;
 }
 
@@ -1017,6 +1158,7 @@ function autoStatus() {
     reentryMinutes: cfg.autoReentryMinutes,
     stopLoss: null,          // stated explicitly so no UI can imply one exists
     flat: autoFlat(),
+    closing: !!pos?.closing, // a hand close is sent but not confirmed filled
     position: pos
       ? {
           ...pos,

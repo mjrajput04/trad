@@ -91,6 +91,9 @@ export interface AutoStatus {
   reentryMinutes: number;
   stopLoss: null;
   flat: boolean;
+  /** A close order is sent but IBKR has not confirmed the fill: the shares
+   *  may still be held and the take-profit has already been cancelled. */
+  closing?: boolean;
   position: AutoPosition | null;
   closed: AutoPosition[];
   trades: number;

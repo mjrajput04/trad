@@ -145,6 +145,10 @@ class AutoPosition {
 /// Everything the Engine page shows about the auto-trader.
 class AutoStatus {
   final bool enabled, flat, longOnly, disarmedOnBoot;
+
+  /// A close order is sent but IBKR has not confirmed the fill. The shares may
+  /// still be held, and the take-profit order has already been cancelled.
+  final bool closing;
   final double notionalUsd, targetUsd, realized;
   final int reentryMinutes, trades, wins, losses;
   final AutoPosition? position;
@@ -153,6 +157,7 @@ class AutoStatus {
   const AutoStatus({
     required this.enabled,
     required this.flat,
+    this.closing = false,
     required this.longOnly,
     required this.disarmedOnBoot,
     required this.notionalUsd,
@@ -169,6 +174,7 @@ class AutoStatus {
   static const empty = AutoStatus(
     enabled: false,
     flat: true,
+    closing: false,
     longOnly: true,
     disarmedOnBoot: false,
     notionalUsd: 12000,
@@ -185,6 +191,7 @@ class AutoStatus {
   factory AutoStatus.fromJson(Map<String, dynamic> j) => AutoStatus(
         enabled: j['enabled'] == true,
         flat: j['flat'] != false,
+        closing: j['closing'] == true,
         longOnly: j['longOnly'] != false,
         disarmedOnBoot: j['disarmedOnBoot'] == true,
         notionalUsd: _num(j['notionalUsd']),
