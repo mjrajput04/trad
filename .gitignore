@@ -50,3 +50,7 @@ nova-engine/data/
 nova-engine/lab/data/
 nova-engine/lab/*.json
 nova-engine/lab/*.txt
+
+# Firebase service-account private key for nova-mailer push — lives only on the VPS, never in git
+nova-mailer/fcm-service-account.json
+**/fcm-service-account*.json
