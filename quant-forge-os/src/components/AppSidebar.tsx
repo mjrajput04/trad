@@ -17,9 +17,11 @@ import {
   Menu,
   X,
   PanelLeftClose,
-  ChevronRight, Scale } from "lucide-react";
+  ChevronRight, Scale, Bot } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { brokerInfo, onBrokerChange } from "@/lib/broker";
+import { useAuth } from "@/lib/auth-context";
+import { isControlAccount } from "@/lib/app-flags";
 
 const NAV = [
   { to: "/alerts", label: "AI Stock Alerts", icon: BellRing },
@@ -47,6 +49,13 @@ const NAV = [
 // Everything else that reads the active broker already does so inside a
 // component body or a function call, so it re-reads on every render. This was
 // the one place that did not.
+// The auto-trader places real orders with no stop loss, so it is not on the
+// menu for everyone: only the control account sees the row, matching the
+// redirect inside the route and the 403 on the engine itself. It was reachable
+// only by typing /engine until now, which meant the person it is FOR could not
+// find it either.
+const AUTO_NAV = { to: "/engine", label: "Auto-Trader", icon: Bot } as const;
+
 const sysNav = (brokerShort: string) =>
   [
     { to: "/broker", label: `Broker / ${brokerShort}`, icon: Plug },
@@ -108,6 +117,9 @@ function SidebarBody({ onNavigate, onCollapse, collapseIcon }: {
   useEffect(() => onBrokerChange(() => setBrokerShort(brokerInfo().short)), []);
   const SYS = sysNav(brokerShort);
 
+  const { user } = useAuth();
+  const control = isControlAccount(user?.email);
+
   return (
     <>
       <div className="flex items-center gap-2.5 px-5 h-14 hairline-b shrink-0">
@@ -135,6 +147,7 @@ function SidebarBody({ onNavigate, onCollapse, collapseIcon }: {
         <div className="space-y-1">
           <div className="px-3 pb-1 text-[10px] uppercase tracking-[0.18em] text-muted-foreground">Trading</div>
           {NAV.map((n) => <Item key={n.to} {...n} onNavigate={onNavigate} />)}
+          {control && <Item key={AUTO_NAV.to} {...AUTO_NAV} onNavigate={onNavigate} />}
         </div>
         <div className="space-y-1">
           <div className="px-3 pb-1 text-[10px] uppercase tracking-[0.18em] text-muted-foreground">System</div>
