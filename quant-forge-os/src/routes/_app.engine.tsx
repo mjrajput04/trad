@@ -70,6 +70,24 @@ function EnginePage() {
     );
   }
 
+  // The web app and nova-engine deploy separately. An engine from before the
+  // cash-sized auto-trader answers without these fields, and the dashboard
+  // would crash on the first one it reads — say what is wrong instead.
+  if (!st.auto || st.auto.fundsPct == null) {
+    return (
+      <div className="p-6">
+        <div className="max-w-lg mx-auto rounded-2xl glass p-8 text-center">
+          <AlertTriangle className="h-7 w-7 text-warn mx-auto mb-3" />
+          <div className="text-base font-semibold mb-1">The engine on the server is older than this page</div>
+          <div className="text-xs text-muted-foreground">
+            nova-engine is running a version without the auto-trader this page drives. Deploy the
+            current nova-engine and this page comes up on its own.
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return <EngineDashboard st={st} />;
 }
 
