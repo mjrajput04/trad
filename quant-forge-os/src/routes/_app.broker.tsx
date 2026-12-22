@@ -8,20 +8,18 @@ import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
 import { useTrading } from "@/lib/trading-context";
 import { activeBroker, brokerInfo } from "@/lib/broker";
+import { extendedSessionNow, EXTENDED_HINT, SESSION_LABEL, usSession } from "@/lib/session";
 import { EtradeConnect } from "@/components/EtradeConnect";
 import { fmtMoney } from "@/lib/market-data";
 import { SymbolPicker } from "@/components/SymbolPicker";
 import { toast } from "sonner";
 
-// Are we in IBKR's extended session (pre-market 4:00–9:30 or after-hours
-// 16:00–20:00 ET on a weekday)? Outside RTH, a plain LMT is ignored unless the
-// order carries the outsideRTH flag, and MKT orders aren't accepted at all.
+// Is an outside-RTH LIMIT order the right default right now? Outside RTH a plain
+// LMT is ignored unless it carries the outsideRTH flag, and MKT is not accepted.
+// IBKR trades US stocks 23x5 since 2026-12-06; E*TRADE keeps pre/after-hours
+// only. See src/lib/session.ts.
 function inExtendedHours(): boolean {
-  const et = new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" }));
-  const day = et.getDay();
-  if (day === 0 || day === 6) return false;
-  const mins = et.getHours() * 60 + et.getMinutes();
-  return (mins >= 4 * 60 && mins < 9 * 60 + 30) || (mins >= 16 * 60 && mins < 20 * 60);
+  return extendedSessionNow(activeBroker());
 }
 
 type BrokerSearch = {
@@ -369,7 +367,7 @@ function Broker() {
             />
             <span>
               <span className="font-semibold">After-hours execution</span>
-              <span className="text-muted-foreground"> — pre-market 4:00–9:30 / after-hours 16:00–20:00 ET. LIMIT only; liquidity patlu, limit price barabar mukvo.</span>
+              <span className="text-muted-foreground"> — {EXTENDED_HINT[activeBroker()]}</span>
             </span>
           </label>
 
@@ -436,7 +434,7 @@ function Broker() {
               </div>
               <div className="flex justify-between text-xs"><span className="text-muted-foreground">Order type</span><span className="num">{type === "MKT" ? "Market" : `${type} @ $${fmtMoney(price)}`}</span></div>
               {type !== "MKT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Time in force</span><span className="num">{tif === "GTC" ? "GTC · till filled" : "DAY · expires at close"}</span></div>}
-              {afterHours && type === "LMT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Session</span><span className="num text-warn">Extended (pre/after-hours)</span></div>}
+              {afterHours && type === "LMT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Session</span><span className="num text-warn">{activeBroker() === "ibkr" ? `Outside RTH · ${SESSION_LABEL[usSession()]} (23x5)` : "Extended (pre/after-hours)"}</span></div>}
               {nowPrice > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Current price</span><span className="num">${fmtMoney(nowPrice)}</span></div>}
               {stop > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Stop loss</span><span className="num text-bear">${fmtMoney(stop)}</span></div>}
               {tp > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Take profit</span><span className="num text-bull">${fmtMoney(tp)}</span></div>}

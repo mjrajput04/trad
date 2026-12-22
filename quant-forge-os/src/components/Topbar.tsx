@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
+import { usSession, SESSION_LABEL, SESSION_SHORT, type UsSession } from "@/lib/session";
 import { BrokerSwitch } from "@/components/BrokerSwitch";
 
 export function Topbar() {
@@ -63,31 +64,22 @@ export function Topbar() {
     return () => clearInterval(t);
   }, []);
 
-  // Market status in US/Eastern time (9:30–16:00, Mon–Fri)
+  // US session in New York time: pre-market, RTH, after-hours, and since
+  // 2026-12-06 the 9 PM-4 AM night session (23x5). See src/lib/session.ts.
   const et = now
     ? new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }))
     : null;
-  const isWeekday = et ? et.getDay() >= 1 && et.getDay() <= 5 : false;
-  const minutes = et ? et.getHours() * 60 + et.getMinutes() : 0;
-  const isMarketOpen = isWeekday && minutes >= 9 * 60 + 30 && minutes < 16 * 60;
-  // Full session picture: pre-market 4:00–9:30, RTH, after-hours 16:00–20:00 ET
-  const session: "PRE" | "OPEN" | "AFTER" | "CLOSED" = !isWeekday
-    ? "CLOSED"
-    : isMarketOpen
-      ? "OPEN"
-      : minutes >= 4 * 60 && minutes < 9 * 60 + 30
-        ? "PRE"
-        : minutes >= 16 * 60 && minutes < 20 * 60
-          ? "AFTER"
-          : "CLOSED";
+  const session: UsSession = now ? usSession(now) : "CLOSED";
   const sessionStyle = {
     OPEN: "bg-bull/10 text-bull",
     PRE: "bg-warn/10 text-warn",
     AFTER: "bg-violet/10 text-violet",
+    OVERNIGHT: "bg-info/10 text-info",
+    PAUSE: "bg-surface-2 text-muted-foreground",
     CLOSED: "bg-bear/10 text-bear",
   }[session];
-  const sessionLabel = { OPEN: "Market Open", PRE: "Pre-market", AFTER: "After-hours", CLOSED: "Market Closed" }[session];
-  const sessionShort = { OPEN: "Open", PRE: "Pre", AFTER: "AH", CLOSED: "Closed" }[session];
+  const sessionLabel = SESSION_LABEL[session];
+  const sessionShort = SESSION_SHORT[session];
 
   const time = et ? et.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "--:--:--";
   const date = et ? et.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" }) : "";

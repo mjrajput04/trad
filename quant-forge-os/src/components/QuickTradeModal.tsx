@@ -7,6 +7,7 @@ import { fmtMoney } from "@/lib/market-data";
 import { toast } from "sonner";
 import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
+import { extendedSessionNow, EXTENDED_HINT } from "@/lib/session";
 
 export interface QuickTradeDefaults {
   /** Suggested entry/limit price (e.g. the alert's entry). */
@@ -33,14 +34,10 @@ interface Props {
  * stop) for a buy OR a sell-short; brackets attach to whichever order opens
  * exposure. Everything stays editable before the order is sent to the broker.
  */
-// Are we in IBKR's extended session (pre-market 4:00–9:30 or after-hours
-// 16:00–20:00 ET on a weekday)? Regular-hours MKT orders don't work there.
+// Is an outside-RTH LIMIT order the right default right now? IBKR trades US stocks
+// 23x5 since 2026-12-06; E*TRADE keeps pre/after-hours only. See src/lib/session.ts.
 function inExtendedHours(): boolean {
-  const et = new Date(new Date().toLocaleString("en-US", { timeZone: "America/New_York" }));
-  const day = et.getDay();
-  if (day === 0 || day === 6) return false;
-  const mins = et.getHours() * 60 + et.getMinutes();
-  return (mins >= 4 * 60 && mins < 9 * 60 + 30) || (mins >= 16 * 60 && mins < 20 * 60);
+  return extendedSessionNow(activeBroker());
 }
 
 export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defaults, onClose }: Props) {
@@ -263,7 +260,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
           />
           <span>
             <span className="font-semibold">After-hours execution</span>
-            <span className="text-muted-foreground"> — pre-market 4:00–9:30 / after-hours 16:00–20:00 ET. LIMIT only; liquidity thin che, limit price barabar mukvo.</span>
+            <span className="text-muted-foreground"> — {EXTENDED_HINT[activeBroker()]}</span>
           </span>
         </label>
 

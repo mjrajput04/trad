@@ -753,6 +753,10 @@ export async function placeOrder(params: PlaceOrderParams) {
       quantity,
       price: takeProfit,
       tif: "GTC",
+      // An entry placed outside RTH lets its take-profit fill outside RTH too (IBKR 23x5:
+      // 9 PM - 8 PM ET). The STP / TRAIL leg keeps IBKR's default of triggering in
+      // regular hours only: a stop firing into a thin night book can fill far away.
+      ...(params.outsideRth ? { outsideRTH: true } : {}),
     });
   }
 
