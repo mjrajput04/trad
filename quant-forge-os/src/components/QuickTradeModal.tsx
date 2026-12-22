@@ -23,6 +23,19 @@ interface Props {
   /** The position in this symbol, SIGNED: positive is long, negative is short.
    *  A long pre-fills the SELL quantity; a short pre-fills the BUY that covers it. */
   ownedQty?: number;
+  /**
+   * The same thing PER DESK, when the caller knows it.
+   *
+   * The same symbol can sit at both firms, and an order reaches one of them.
+   * Pre-filling a close with the combined size would send a sell for shares
+   * this desk does not hold — the other half shorts by accident. Given this
+   * map, the ticket reads the size off whichever desk it is pointed at, and
+   * re-reads it when that changes. `ownedQty` stays for callers with one
+   * number and no desk to attribute it to.
+   */
+  ownedByBroker?: Partial<Record<BrokerId, number>>;
+  /** Which desk the ticket opens on. Defaults to the one last used. */
+  broker?: BrokerId;
   defaults?: QuickTradeDefaults;
   onClose: () => void;
 }
@@ -41,13 +54,15 @@ function inExtendedHours(broker: BrokerId): boolean {
   return extendedSessionNow(broker);
 }
 
-export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defaults, onClose }: Props) {
-  // A short is a negative position. The size that closes it is its magnitude,
-  // and the side that closes it is the opposite one.
-  const longQty = ownedQty > 0 ? ownedQty : 0;
-  const shortQty = ownedQty < 0 ? -ownedQty : 0;
-  const closingSide: "BUY" | "SELL" | null = longQty > 0 ? "SELL" : shortQty > 0 ? "BUY" : null;
-  const closingQty = longQty > 0 ? longQty : shortQty;
+export function QuickTradeModal({
+  symbol,
+  side: initialSide,
+  ownedQty: ownedQtyProp = 0,
+  ownedByBroker,
+  broker: initialBroker,
+  defaults,
+  onClose,
+}: Props) {
   const qc = useQueryClient();
   const { isPaper, currentAccount } = useTrading();
 
@@ -57,8 +72,16 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   // no broker at all and the answer lived two components away. With both
   // brokers on screen everywhere else, the one place the choice genuinely
   // matters is here — an order goes to one firm, with that firm's money.
-  const [broker, setBroker] = useState<BrokerId>(() => activeBroker());
+  const [broker, setBroker] = useState<BrokerId>(() => initialBroker ?? activeBroker());
   const api = apiFor(broker);
+
+  // What THIS desk holds. A short is a negative position: the size that closes
+  // it is its magnitude, and the side that closes it is the opposite one.
+  const ownedQty = ownedByBroker ? (ownedByBroker[broker] ?? 0) : ownedQtyProp;
+  const longQty = ownedQty > 0 ? ownedQty : 0;
+  const shortQty = ownedQty < 0 ? -ownedQty : 0;
+  const closingSide: "BUY" | "SELL" | null = longQty > 0 ? "SELL" : shortQty > 0 ? "BUY" : null;
+  const closingQty = longQty > 0 ? longQty : shortQty;
   const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours(broker));
 
   const [side, setSide] = useState<"BUY" | "SELL">(initialSide);
@@ -228,7 +251,18 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
             {BROKERS.map((b) => (
               <button
                 key={b.id}
-                onClick={() => setBroker(b.id)}
+                onClick={() => {
+                  if (b.id === broker) return;
+                  setBroker(b.id);
+                  // The two desks keep different hours, and they hold
+                  // different amounts of this stock. Closing 41 shares at one
+                  // firm is not closing 10 at the other, so the size has to be
+                  // re-read rather than carried across.
+                  setAfterHours(inExtendedHours(b.id));
+                  const own = ownedByBroker ? (ownedByBroker[b.id] ?? 0) : ownedQtyProp;
+                  const closes = own > 0 ? "SELL" : own < 0 ? "BUY" : null;
+                  if (closes && side === closes) setQty(Math.abs(own));
+                }}
                 title={b.name}
                 className={`h-9 rounded-lg text-xs font-bold transition ${
                   broker === b.id

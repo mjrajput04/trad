@@ -1,13 +1,14 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueries, useMutation, useQueryClient } from "@tanstack/react-query";
 import { LiveDot } from "@/components/Delta";
 import { Check, ExternalLink, Plug, RefreshCw, Shield, Zap, Loader2, X, AlertTriangle } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
-import { getAccountSummary, getAuthStatus, placeOrder, tickle, ensureSession, getQuotes, verifyOrderLive, gatewayLoginUrl } from "@/lib/api/broker";
 import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
 import { useTrading } from "@/lib/trading-context";
-import { activeBroker, brokerInfo } from "@/lib/broker";
+import { activeBroker, brokerInfo, BROKERS, type BrokerId } from "@/lib/broker";
+import { apiFor, type AccountSummary } from "@/lib/api/multi-broker";
+import { BrokerBadge } from "@/components/BrokerBadge";
 import { extendedSessionNow, EXTENDED_HINT, SESSION_LABEL, usSession } from "@/lib/session";
 import { EtradeConnect } from "@/components/EtradeConnect";
 import { fmtMoney } from "@/lib/market-data";
@@ -17,9 +18,10 @@ import { toast } from "sonner";
 // Is an outside-RTH LIMIT order the right default right now? Outside RTH a plain
 // LMT is ignored unless it carries the outsideRTH flag, and MKT is not accepted.
 // IBKR trades US stocks 23x5 since 2026-12-06; E*TRADE keeps pre/after-hours
-// only. See src/lib/session.ts.
-function inExtendedHours(): boolean {
-  return extendedSessionNow(activeBroker());
+// only. See src/lib/session.ts. Takes the desk the ticket is pointed at — the
+// two sessions are not the same length, so the default has to follow the desk.
+function inExtendedHours(broker: BrokerId): boolean {
+  return extendedSessionNow(broker);
 }
 
 type BrokerSearch = {
@@ -33,7 +35,7 @@ type BrokerSearch = {
 };
 
 export const Route = createFileRoute("/_app/broker")({
-  head: () => ({ meta: [{ title: `Broker · ${brokerInfo().short} · NOVA` }] }),
+  head: () => ({ meta: [{ title: "Brokers · NOVA" }] }),
   // Lets other pages (e.g. an alert's "Trade this") pre-fill the ticket.
   validateSearch: (s: Record<string, unknown>): BrokerSearch => {
     const num = (v: unknown) => (v == null || v === "" ? undefined : Number(v));
@@ -55,7 +57,17 @@ function Broker() {
   const tradingOff = !useTradingAllowed(user?.email).allowed;
   const qc = useQueryClient();
   const search = Route.useSearch();
-  const { isPaper, setIsPaper, paperConfigured, currentAccount } = useTrading();
+  const { isPaper } = useTrading();
+
+  // WHICH DESK THIS TICKET SENDS TO.
+  //
+  // Both desks report above, side by side — but an order goes to one firm,
+  // with that firm's money, so the ticket keeps a choice of its own. It opens
+  // on the desk last used and says so on the button and in the confirm.
+  const [broker, setBroker] = useState<BrokerId>(() => activeBroker());
+  const api = apiFor(broker);
+  const desk = brokerInfo(broker);
+
   // Seed from search params when arriving via an alert's "Trade this" link.
   const [side, setSide] = useState<"BUY" | "SELL">(search.side ?? "BUY");
   const [type, setType] = useState<string>(search.type ?? "LMT");
@@ -67,7 +79,7 @@ function Broker() {
   const [fromAlert, setFromAlert] = useState(!!search.symbol && (search.price ?? 0) > 0);
   // Extended-hours execution (pre/after market). Defaults ON when we're in an
   // extended session so a pre/after-market order actually executes.
-  const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours());
+  const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours(broker));
   // GTC by default: a DAY order expires at the close; "I set it and it never
   // filled the next day" is exactly the silent-death trap we're closing.
   const [tif, setTif] = useState<"DAY" | "GTC">("GTC");
@@ -75,8 +87,8 @@ function Broker() {
   // Live price for the selected symbol — shown next to the ticket and used to
   // auto-fill sensible levels when you pick a new stock.
   const { data: liveQuote } = useQuery({
-    queryKey: [activeBroker(), "order-quote", symbol],
-    queryFn: () => getQuotes([symbol]),
+    queryKey: [broker, "order-quote", symbol],
+    queryFn: () => api.getQuotes([symbol]),
     enabled: symbol.trim().length > 0,
     refetchInterval: 3_000,
   });
@@ -114,17 +126,33 @@ function Broker() {
     autofilledFor.current = "";
   };
 
+  // The ticket's own desk — the cards on the left each poll their own auth.
   const { data: auth } = useQuery({
-    queryKey: [activeBroker(), "ibkr-auth"],
-    queryFn: getAuthStatus,
+    queryKey: [broker, "auth-status"],
+    queryFn: () => api.getAuthStatus(),
     refetchInterval: 30_000,
   });
 
-  const { data: summary, isLoading } = useQuery({
-    queryKey: [activeBroker(), "ibkr-summary"],
-    queryFn: getAccountSummary,
-    refetchInterval: 10_000,
+  // EVERY desk's balance, fetched once here and handed down.
+  //
+  // The cards need them and so does the ticket (the funds on each Send-to
+  // button, and "buying power used"). One query set, shared: a second copy
+  // behind the same numbers would double the polling for nothing.
+  const summaries = useQueries({
+    queries: BROKERS.map((b) => ({
+      queryKey: [b.id, "summary"] as const,
+      queryFn: () => apiFor(b.id).getAccountSummary(),
+      refetchInterval: 10_000,
+      retry: false,
+    })),
   });
+  const summaryOf = (id: BrokerId) => summaries[BROKERS.findIndex((b) => b.id === id)];
+  // null, not 0, when a desk has not answered: "$0" reads as "this desk is
+  // empty", which is a very different thing from "this desk is down".
+  const deskFunds = Object.fromEntries(
+    BROKERS.map((b) => [b.id, summaryOf(b.id)?.data?.availableFunds ?? null]),
+  ) as Record<BrokerId, number | null>;
+  const summary = summaryOf(broker)?.data;
 
   const order = useMutation({
     mutationFn: () => {
@@ -144,7 +172,7 @@ function Broker() {
         if (side === "SELL" && tp > 0 && tp >= price) throw new Error("SELL: take-profit must be below the limit price");
       }
       if (afterHours && type === "MKT") throw new Error("After-hours ma LIMIT order j chale — LMT select karo");
-      return placeOrder({
+      return api.placeOrder({
         symbol: symbol.trim(),
         side,
         quantity: qty,
@@ -157,16 +185,18 @@ function Broker() {
       });
     },
     onSuccess: (result) => {
-      toast.success(`${side} ${qty} ${symbol} sent to ${brokerInfo().short} — #${result.orderId} (${result.status})`);
+      toast.success(`${side} ${qty} ${symbol} sent to ${desk.short} — #${result.orderId} (${result.status})`);
       // The gateway can ACK an order and still silently drop it (dead bridge) —
-      // confirm it actually exists in the real order book.
-      verifyOrderLive(result.orderId).then((st) => {
-        if (st) toast.success(`✅ ${symbol} order ${brokerInfo().short} par LIVE che (${st})`, { duration: 8000 });
-        else toast.error(`⚠️ ${symbol} order ${brokerInfo().short} order book ma NATHI dekhato — Orders page check karo, jarur pade FARI muko!`, { duration: 20000 });
+      // confirm it actually exists in the real order book. On the desk it was
+      // sent to: asking the other one would always answer "not there".
+      api.verifyOrderLive(result.orderId).then((st) => {
+        if (st) toast.success(`✅ ${symbol} order ${desk.short} par LIVE che (${st})`, { duration: 8000 });
+        else toast.error(`⚠️ ${symbol} order ${desk.short} order book ma NATHI dekhato — Orders page check karo, jarur pade FARI muko!`, { duration: 20000 });
       });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-orders"] });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-positions"] });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-summary"] });
+      // The merged tables, and this desk's own cards.
+      qc.invalidateQueries({ queryKey: ["all-orders"] });
+      qc.invalidateQueries({ queryKey: ["all-positions"] });
+      qc.invalidateQueries({ queryKey: [broker] });
     },
     onError: (e: any) => toast.error(e?.message ?? "Order failed"),
   });
@@ -180,118 +210,27 @@ function Broker() {
     setConfirmOpen(true);
   };
 
-  const reconnect = async () => {
-    try {
-      await tickle();
-      await ensureSession(true);
-      qc.invalidateQueries();
-      toast.success("Session refreshed");
-    } catch (e: any) {
-      toast.error(e?.message ?? "Reconnect failed — log in to the gateway");
-    }
-  };
-
   const est = qty * price;
   const connected = auth?.authenticated && auth?.connected;
 
   return (
     <div className="p-6 grid lg:grid-cols-2 gap-4">
+      {/* BOTH DESKS, ALWAYS.
+          This page used to render whichever broker the header switcher had
+          selected, so half the money was simply not on screen: a trader with
+          an account at each firm saw one balance and had to switch to learn
+          the other. The switcher is gone, so the page shows a card per desk
+          and each one polls, connects and reconnects only itself — E*TRADE
+          expiring overnight must not blank out IBKR beside it. */}
       <div className="space-y-4">
-        <div className="rounded-2xl glass p-5 relative overflow-hidden">
-          <div className="absolute -top-12 -right-12 h-40 w-40 rounded-full bg-bull/15 blur-3xl" />
-          <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-lg gradient-primary grid place-items-center glow-primary">
-              <Plug className="h-5 w-5 text-background" />
-            </div>
-            <div>
-              <div className="text-sm font-semibold">{brokerInfo().name}</div>
-              <div className="text-[11px] text-muted-foreground">
-                {currentAccount} · {isPaper ? "Paper" : "Live"} · {activeBroker() === "etrade" ? "OAuth" : "Client Portal"}
-              </div>
-            </div>
-            <div className={`ml-auto flex items-center gap-2 rounded-full px-2.5 py-1 text-[11px] font-medium ${connected ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>
-              <LiveDot /> {connected ? "Connected" : "Disconnected"}
-            </div>
-          </div>
-
-          <div className="mt-5 grid grid-cols-2 gap-2">
-            <Health label="API" status={connected ? "OK" : "ERR"} ok={!!connected} />
-            <Health label="Gateway" status={auth?.connected ? "OK" : "ERR"} ok={!!auth?.connected} />
-            <Health label="Auth" status={auth?.authenticated ? "OK" : "ERR"} ok={!!auth?.authenticated} />
-            <Health label="Order Router" status={connected ? "OK" : "ERR"} ok={!!connected} />
-          </div>
-
-          <div className="mt-5 flex items-center justify-between gap-3 rounded-xl hairline bg-surface-1 p-3">
-            <div className="min-w-0">
-              <div className="text-sm font-medium">{isPaper ? "Paper Account" : "Live Trading"}</div>
-              <div className="text-[11px] text-muted-foreground">
-                {!paperConfigured
-                  ? `Real money — orders execute on ${brokerInfo().short}. (No paper account linked.)`
-                  : isPaper
-                    ? "Uses your paper account — the gateway must be logged into it"
-                    : `Real money — orders execute on ${brokerInfo().short}`}
-              </div>
-            </div>
-            {paperConfigured ? (
-              <button
-                onClick={() => { setIsPaper(!isPaper); qc.invalidateQueries(); }}
-                className={`relative h-6 w-11 shrink-0 rounded-full transition ${isPaper ? "bg-warn" : "bg-bull glow-bull"}`}>
-                <span className="absolute top-0.5 h-5 w-5 rounded-full bg-background transition" style={{ left: isPaper ? 2 : 22 }} />
-              </button>
-            ) : (
-              <span className="shrink-0 rounded-md bg-bull/15 text-bull text-[10px] font-bold px-2 py-1">LIVE</span>
-            )}
-          </div>
-
-          {/* How you connect depends on the broker: {brokerInfo().short} hands you off to its own
-              gateway page, E*TRADE runs an OAuth dance that stays on this page. */}
-          {!connected && (
-            activeBroker() === "etrade" ? (
-              <div className="mt-3">
-                <EtradeConnect status={auth} />
-              </div>
-            ) : (
-              <a href={gatewayLoginUrl()} target="_blank" rel="noreferrer"
-                className="mt-3 flex items-center justify-center gap-2 h-10 rounded-lg bg-primary/15 text-primary text-xs font-semibold hover:bg-primary/25 transition">
-                <ExternalLink className="h-3.5 w-3.5" /> Log in to {brokerInfo().short} Gateway
-              </a>
-            )
-          )}
-
-          <div className="mt-3 flex gap-2">
-            <button onClick={reconnect}
-              className="flex-1 h-9 rounded-lg hairline bg-surface-1 hover:bg-surface-2 text-xs font-medium inline-flex items-center justify-center gap-1.5">
-              <RefreshCw className="h-3.5 w-3.5" /> Reconnect
-            </button>
-            <button onClick={() => qc.invalidateQueries()}
-              className="flex-1 h-9 rounded-lg hairline bg-surface-1 hover:bg-surface-2 text-xs font-medium inline-flex items-center justify-center gap-1.5">
-              <Shield className="h-3.5 w-3.5" /> Sync Account
-            </button>
-          </div>
-        </div>
-
-        <div className="rounded-2xl glass p-5">
-          <div className="text-sm font-semibold mb-3">Account Snapshot</div>
-          {isLoading ? (
-            <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin text-primary" /></div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              {[
-                ["Net Liquidation", `$${fmtMoney(summary?.netLiquidation ?? 0)}`],
-                ["Buying Power", `$${fmtMoney(summary?.buyingPower ?? 0)}`],
-                ["Available Funds", `$${fmtMoney(summary?.availableFunds ?? 0)}`],
-                ["Initial Margin", `$${fmtMoney(summary?.initMarginReq ?? 0)}`],
-                ["Maintenance Margin", `$${fmtMoney(summary?.maintMarginReq ?? 0)}`],
-                ["Excess Liquidity", `$${fmtMoney(summary?.excessLiquidity ?? 0)}`],
-              ].map(([k, v]) => (
-                <div key={k} className="rounded-lg hairline bg-surface-1 p-3">
-                  <div className="text-[10px] uppercase tracking-wider text-muted-foreground">{k}</div>
-                  <div className="text-sm font-semibold num mt-1">{v}</div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        {BROKERS.map((b) => (
+          <DeskCard
+            key={b.id}
+            broker={b.id}
+            summary={summaryOf(b.id)?.data}
+            loading={!!summaryOf(b.id)?.isLoading}
+          />
+        ))}
       </div>
 
       <div className="rounded-2xl glass p-5">
@@ -302,10 +241,43 @@ function Broker() {
           </div>
         </div>
 
+        {/* WHERE THIS ORDER GOES. Both desks report on the left; money leaves
+            exactly one of them, and which one is a decision, not a leftover
+            setting from a switcher nobody can see any more. */}
+        <div className="mb-3">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">Send to</div>
+          <div className="grid grid-cols-2 gap-2">
+            {BROKERS.map((b) => {
+              const on = b.id === broker;
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  onClick={() => {
+                    setBroker(b.id);
+                    // Each desk keeps its own session length, so the
+                    // extended-hours default has to follow the desk.
+                    setAfterHours(inExtendedHours(b.id));
+                  }}
+                  className={`h-10 rounded-lg text-xs font-semibold transition inline-flex items-center justify-center gap-2 ${
+                    on ? "bg-primary/15 text-primary ring-1 ring-inset ring-primary/40" : "hairline bg-surface-1 text-muted-foreground hover:bg-surface-2"
+                  }`}
+                >
+                  <BrokerBadge broker={b.id} title="" />
+                  <span className="num">{deskFunds[b.id] == null ? "—" : `$${fmtMoney(deskFunds[b.id] as number)}`}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-1 text-[10px] text-muted-foreground">
+            Available funds at each desk. The order uses {desk.short}'s money only.
+          </div>
+        </div>
+
         {fromAlert && (
           <div className="mb-3 rounded-lg bg-info/10 border border-info/20 px-3 py-2 text-[11px] text-info flex items-center gap-2">
             <Zap className="h-3.5 w-3.5 shrink-0" />
-            <span>Pre-filled from a TradeScope alert — review the levels, then confirm to send to {brokerInfo().short}.</span>
+            <span>Pre-filled from a TradeScope alert — review the levels, then confirm to send to {desk.short}.</span>
           </div>
         )}
 
@@ -367,7 +339,7 @@ function Broker() {
             />
             <span>
               <span className="font-semibold">After-hours execution</span>
-              <span className="text-muted-foreground"> — {EXTENDED_HINT[activeBroker()]}</span>
+              <span className="text-muted-foreground"> — {EXTENDED_HINT[broker]}</span>
             </span>
           </label>
 
@@ -424,7 +396,7 @@ function Broker() {
               <h3 className="text-base font-semibold">Confirm order</h3>
             </div>
             <p className="text-xs text-muted-foreground mb-4">
-              Sending to {brokerInfo().short} {isPaper ? "paper" : "live"} account <span className="num">{currentAccount}</span>.
+              Sending to <span className="font-semibold">{desk.name}</span> {isPaper ? "paper" : "live"} account <span className="num">{api.getIBKRAccount()}</span>.
             </p>
 
             <div className="rounded-xl hairline bg-surface-1 p-4 space-y-2">
@@ -434,7 +406,7 @@ function Broker() {
               </div>
               <div className="flex justify-between text-xs"><span className="text-muted-foreground">Order type</span><span className="num">{type === "MKT" ? "Market" : `${type} @ $${fmtMoney(price)}`}</span></div>
               {type !== "MKT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Time in force</span><span className="num">{tif === "GTC" ? "GTC · till filled" : "DAY · expires at close"}</span></div>}
-              {afterHours && type === "LMT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Session</span><span className="num text-warn">{activeBroker() === "ibkr" ? `Outside RTH · ${SESSION_LABEL[usSession()]} (23x5)` : "Extended (pre/after-hours)"}</span></div>}
+              {afterHours && type === "LMT" && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Session</span><span className="num text-warn">{broker === "ibkr" ? `Outside RTH · ${SESSION_LABEL[usSession()]} (23x5)` : "Extended (pre/after-hours)"}</span></div>}
               {nowPrice > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Current price</span><span className="num">${fmtMoney(nowPrice)}</span></div>}
               {stop > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Stop loss</span><span className="num text-bear">${fmtMoney(stop)}</span></div>}
               {tp > 0 && <div className="flex justify-between text-xs"><span className="text-muted-foreground">Take profit</span><span className="num text-bull">${fmtMoney(tp)}</span></div>}
@@ -458,6 +430,131 @@ function Broker() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * One broker's whole standing: who it is, whether it answers, how to bring it
+ * back, and what is in it.
+ *
+ * Every query inside is keyed by THIS broker and reconnects only this broker.
+ * That is the point of the card: E*TRADE's token dies at midnight ET every
+ * night, and when it does, IBKR beside it must keep reporting — one desk down
+ * is a card that says so, never a blank page. The balances come from the
+ * parent, which fetches both at once, so a desk is polled once and not twice.
+ */
+function DeskCard({
+  broker,
+  summary,
+  loading,
+}: {
+  broker: BrokerId;
+  summary?: AccountSummary;
+  loading: boolean;
+}) {
+  const qc = useQueryClient();
+  const api = apiFor(broker);
+  const info = brokerInfo(broker);
+  const [busy, setBusy] = useState(false);
+
+  const { data: auth } = useQuery({
+    queryKey: [broker, "auth-status"],
+    queryFn: () => api.getAuthStatus(),
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const connected = !!(auth?.authenticated && auth?.connected);
+  const account = api.getIBKRAccount();
+
+  const reconnect = async () => {
+    setBusy(true);
+    try {
+      await api.tickle();
+      await api.ensureSession(true);
+      // This desk's own data, plus the merged tables it feeds.
+      qc.invalidateQueries({ queryKey: [broker] });
+      qc.invalidateQueries({ queryKey: ["all-positions"] });
+      qc.invalidateQueries({ queryKey: ["all-orders"] });
+      toast.success(`${info.short} session refreshed`);
+    } catch (e: any) {
+      toast.error(e?.message ?? `${info.short} reconnect failed — log in again`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="rounded-2xl glass p-5 relative overflow-hidden">
+      <div className={`absolute -top-12 -right-12 h-40 w-40 rounded-full blur-3xl ${connected ? "bg-bull/15" : "bg-bear/10"}`} />
+      <div className="flex items-center gap-3">
+        <div className="h-10 w-10 rounded-lg gradient-primary grid place-items-center glow-primary">
+          <Plug className="h-5 w-5 text-background" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-sm font-semibold flex items-center gap-2">
+            {info.name} <BrokerBadge broker={broker} title="" />
+          </div>
+          <div className="text-[11px] text-muted-foreground truncate">
+            {account || "account not detected yet"} · Live · {broker === "etrade" ? "OAuth" : "Client Portal"}
+          </div>
+        </div>
+        <div className={`ml-auto flex shrink-0 items-center gap-2 rounded-full px-2.5 py-1 text-[11px] font-medium ${connected ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>
+          <LiveDot /> {connected ? "Connected" : "Disconnected"}
+        </div>
+      </div>
+
+      <div className="mt-5 grid grid-cols-2 gap-2">
+        <Health label="API" status={connected ? "OK" : "ERR"} ok={connected} />
+        <Health label="Gateway" status={auth?.connected ? "OK" : "ERR"} ok={!!auth?.connected} />
+        <Health label="Auth" status={auth?.authenticated ? "OK" : "ERR"} ok={!!auth?.authenticated} />
+        <Health label="Order Router" status={connected ? "OK" : "ERR"} ok={connected} />
+      </div>
+
+      {/* How you connect depends on the broker: IBKR hands you off to its own
+          gateway page, E*TRADE runs an OAuth dance that stays on this page. */}
+      {!connected && (
+        broker === "etrade" ? (
+          <div className="mt-3"><EtradeConnect status={auth} /></div>
+        ) : (
+          <a href={api.GATEWAY_LOGIN_URL} target="_blank" rel="noreferrer"
+            className="mt-3 flex items-center justify-center gap-2 h-10 rounded-lg bg-primary/15 text-primary text-xs font-semibold hover:bg-primary/25 transition">
+            <ExternalLink className="h-3.5 w-3.5" /> Log in to {info.short} Gateway
+          </a>
+        )
+      )}
+
+      <div className="mt-3 flex gap-2">
+        <button onClick={reconnect} disabled={busy}
+          className="flex-1 h-9 rounded-lg hairline bg-surface-1 hover:bg-surface-2 disabled:opacity-50 text-xs font-medium inline-flex items-center justify-center gap-1.5">
+          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Reconnect
+        </button>
+        <button onClick={() => qc.invalidateQueries({ queryKey: [broker] })}
+          className="flex-1 h-9 rounded-lg hairline bg-surface-1 hover:bg-surface-2 text-xs font-medium inline-flex items-center justify-center gap-1.5">
+          <Shield className="h-3.5 w-3.5" /> Sync Account
+        </button>
+      </div>
+
+      <div className="mt-4 text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">Account Snapshot</div>
+      {loading && !summary ? (
+        <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin text-primary" /></div>
+      ) : (
+        <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
+          {([
+            ["Net Liquidation", summary?.netLiquidation],
+            ["Buying Power", summary?.buyingPower],
+            ["Available Funds", summary?.availableFunds],
+            ["Initial Margin", summary?.initMarginReq],
+            ["Maintenance Margin", summary?.maintMarginReq],
+            ["Excess Liquidity", summary?.excessLiquidity],
+          ] as const).map(([k, v]) => (
+            <div key={k} className="rounded-lg hairline bg-surface-1 p-2.5">
+              <div className="text-[10px] uppercase tracking-wider text-muted-foreground">{k}</div>
+              <div className="text-sm font-semibold num mt-1">{v == null ? "—" : `$${fmtMoney(v)}`}</div>
+            </div>
+          ))}
         </div>
       )}
     </div>

@@ -12,12 +12,14 @@ import {
   alertSide, isWorking, alertProgress,
   type TsAlert, type TsBacktest, type AlertSide,
 } from "@/lib/api/alerts";
-import { getPositions, getQuotes, type Position } from "@/lib/api/broker";
+import { getQuotes, type Position } from "@/lib/api/broker";
+import { getAllPositions, type WithBroker } from "@/lib/api/multi-broker";
+import { BrokerBadge } from "@/components/BrokerBadge";
 import { QuickTradeModal, type QuickTradeDefaults } from "@/components/QuickTradeModal";
 import { Level, LevelBar } from "@/components/TradeLevels";
 import { fmtMoney } from "@/lib/market-data";
 import { brokerInfo } from "@/lib/broker";
-import { activeBroker } from "@/lib/broker";
+import { activeBroker, type BrokerId } from "@/lib/broker";
 
 export const Route = createFileRoute("/_app/alerts")({
   head: () => ({ meta: [{ title: "AI Stock Alerts · NOVA" }, { name: "description", content: "Live AI stock alerts, long and short, with entry / target / stop, powered by the TradeScope engine." }] }),
@@ -79,26 +81,54 @@ function Alerts() {
     refetchInterval: 300_000,
   });
 
-  // Your live IBKR holdings — drives the Sell button + owned-qty prefill.
-  const { data: positions = [] } = useQuery({
-    queryKey: [activeBroker(), "ibkr-positions"],
-    queryFn: getPositions,
+  // Your live holdings at BOTH desks — drives the Sell button, the owned-qty
+  // prefill and the "your position" strip on every card. It used to read one
+  // broker, whichever the header had selected, so a stock bought at the other
+  // firm had no position strip, no Sell and no card of its own: money on
+  // screen nowhere.
+  const { data: posData } = useQuery({
+    queryKey: ["all-positions"],
+    queryFn: getAllPositions,
     refetchInterval: 15_000,
     retry: false,
   });
   // Signed: positive is long, negative is short. A short is a live position
   // with real money at risk, so it gets a card, a live price and an exit —
   // filtering on `> 0` used to hide it completely.
-  const ownedBySym = new Map(positions.filter((p) => p.quantity !== 0).map((p) => [p.symbol, p.quantity]));
-  const posBySym = new Map(positions.filter((p) => p.quantity !== 0).map((p) => [p.symbol, p]));
+  const positions = (posData?.rows ?? []).filter((p) => p.quantity !== 0);
+
+  // One symbol can be held at BOTH desks. Keep every lot, keyed by symbol, and
+  // keep them apart by broker: the total is what you own, but a close order
+  // reaches one firm and may only sell what that firm holds.
+  const posBySym = new Map<string, WithBroker<Position>[]>();
+  for (const p of positions) {
+    const list = posBySym.get(p.symbol);
+    if (list) list.push(p);
+    else posBySym.set(p.symbol, [p]);
+  }
+  /** Signed quantity per desk — what the ticket may close where. */
+  const ownedByBrokerFor = (sym: string): Partial<Record<BrokerId, number>> =>
+    Object.fromEntries((posBySym.get(sym) ?? []).map((p) => [p.broker, p.quantity]));
+  /** Signed quantity across every desk — "do I own this, and which way". */
+  const ownedBySym = new Map(
+    [...posBySym].map(([sym, lots]) => [sym, lots.reduce((n, p) => n + p.quantity, 0)]),
+  );
+  /** The desk holding the most of it — where a one-tap close should land. */
+  const deskFor = (sym: string): BrokerId | undefined =>
+    (posBySym.get(sym) ?? [])
+      .slice()
+      .sort((a, b) => Math.abs(b.quantity) - Math.abs(a.quantity))[0]?.broker;
 
   // Quick-trade popup state (Buy/Sell straight from an alert card).
-  const [trade, setTrade] = useState<{ symbol: string; side: "BUY" | "SELL"; defaults?: QuickTradeDefaults } | null>(null);
+  // `broker` is the desk the ticket should OPEN on — the one holding the stock
+  // when there is one. The ticket can still be pointed at the other desk; its
+  // size then re-reads from that desk, never carrying this one's across.
+  const [trade, setTrade] = useState<{ symbol: string; side: "BUY" | "SELL"; broker?: BrokerId; defaults?: QuickTradeDefaults } | null>(null);
   const openBuy = (a: TsAlert) =>
     setTrade({ symbol: a.symbol, side: "BUY", defaults: { price: a.entry, stop: bracketStop(a) || undefined, takeProfit: a.target } });
-  const openSell = (sym: string) => setTrade({ symbol: sym, side: "SELL" });
+  const openSell = (sym: string) => setTrade({ symbol: sym, side: "SELL", broker: deskFor(sym) });
   /** Close a short: buy back exactly what is owed (the modal fills the size). */
-  const openCover = (sym: string) => setTrade({ symbol: sym, side: "BUY" });
+  const openCover = (sym: string) => setTrade({ symbol: sym, side: "BUY", broker: deskFor(sym) });
   /** Open a fresh SHORT from a short alert: sell at entry, protective stop ABOVE, target BELOW. */
   const openShort = (a: TsAlert) =>
     setTrade({ symbol: a.symbol, side: "SELL", defaults: { price: a.entry, stop: bracketStop(a) || undefined, takeProfit: a.target } });
@@ -207,21 +237,23 @@ function Alerts() {
 
   // A held position with P&L recomputed from the live price, so a card's "Now"
   // and its P&L can never contradict each other (both come from one number).
-  const livePos = (sym: string): Position | undefined => {
-    const pos = posBySym.get(sym);
-    if (!pos) return undefined;
+  const livePos = (sym: string): WithBroker<Position>[] | undefined => {
+    const lots = posBySym.get(sym);
+    if (!lots?.length) return undefined;
     const live = livePrice(sym);
-    if (!live || live <= 0 || !(pos.entryPrice > 0)) return pos;
-    // Signed quantity makes the cash P&L come out right for a short on its own.
-    // The PERCENTAGE does not: a short gains when the price falls, so its sign
-    // has to be flipped or a winning short reads as a loss.
-    const dir = pos.quantity < 0 ? -1 : 1;
-    return {
-      ...pos,
-      currentPrice: live,
-      pnl: (live - pos.entryPrice) * pos.quantity,
-      pnlPct: ((live - pos.entryPrice) / pos.entryPrice) * 100 * dir,
-    };
+    return lots.map((pos) => {
+      if (!live || live <= 0 || !(pos.entryPrice > 0)) return pos;
+      // Signed quantity makes the cash P&L come out right for a short on its
+      // own. The PERCENTAGE does not: a short gains when the price falls, so
+      // its sign has to be flipped or a winning short reads as a loss.
+      const dir = pos.quantity < 0 ? -1 : 1;
+      return {
+        ...pos,
+        currentPrice: live,
+        pnl: (live - pos.entryPrice) * pos.quantity,
+        pnlPct: ((live - pos.entryPrice) / pos.entryPrice) * 100 * dir,
+      };
+    });
   };
 
   // Same silent quality-gate as buy alerts: a short play only appears while it
@@ -469,11 +501,11 @@ function Alerts() {
                 ))}
                 {bareHoldings.map((p) => (
                   <HoldingCard
-                    key={p.conid}
+                    key={`${p.broker}:${p.conid}`}
                     p={p}
                     now={livePrice(p.symbol)}
-                    onBuy={() => setTrade({ symbol: p.symbol, side: "BUY" })}
-                    onSell={() => openSell(p.symbol)}
+                    onBuy={() => setTrade({ symbol: p.symbol, side: "BUY", broker: p.broker })}
+                    onSell={() => setTrade({ symbol: p.symbol, side: "SELL", broker: p.broker })}
                   />
                 ))}
               </div>
@@ -514,7 +546,8 @@ function Alerts() {
         <QuickTradeModal
           symbol={trade.symbol}
           side={trade.side}
-          ownedQty={ownedBySym.get(trade.symbol) ?? 0}
+          broker={trade.broker}
+          ownedByBroker={ownedByBrokerFor(trade.symbol)}
           defaults={trade.defaults}
           onClose={() => setTrade(null)}
         />
@@ -527,7 +560,7 @@ function Alerts() {
 // source of truth: avg cost, live price, P&L, and the Buy/Sell buttons.
 function HoldingCard({ p, now, onBuy, onSell }: {
   /** `quantity` is signed: positive long, negative short. */
-  p: { symbol: string; quantity: number; entryPrice: number; currentPrice: number; pnl: number; pnlPct: number };
+  p: { symbol: string; quantity: number; entryPrice: number; currentPrice: number; pnl: number; pnlPct: number; broker: BrokerId };
   now?: number;
   onBuy: () => void;
   onSell: () => void;
@@ -554,6 +587,7 @@ function HoldingCard({ p, now, onBuy, onSell }: {
           <span className={`rounded text-[9px] font-bold px-1.5 py-0.5 ${short ? "bg-bear/15 text-bear" : "bg-info/15 text-info"}`}>
             {short ? "SHORT" : "HOLDING"} {size}
           </span>
+          <BrokerBadge broker={p.broker} />
         </div>
         <span className={`text-xs num font-semibold ${up ? "text-bull" : "text-bear"}`}>
           {up ? "+" : ""}${fmtMoney(pnl)} ({pct(pnlPct)})
@@ -566,7 +600,7 @@ function HoldingCard({ p, now, onBuy, onSell }: {
       <div className="text-[11px] text-muted-foreground">
         {short
           ? `You are short ${size} — buying ${size} back closes it.`
-          : `Your live ${brokerInfo().short} position — no active alert on this symbol right now.`}
+          : `Your live ${brokerInfo(p.broker).short} position — no active alert on this symbol right now.`}
       </div>
       <TradeButtons qty={p.quantity} onBuy={onBuy} onSell={onSell} />
     </div>
@@ -662,22 +696,38 @@ interface TradeCardProps {
   a: TsAlert;
   now?: number;
   owned: number;
-  pos?: Position;
+  /** One entry per desk holding this symbol. */
+  pos?: WithBroker<Position>[];
   onBuy: () => void;
   onSell: () => void;
 }
 
 // "Your position" strip shown on any card whose symbol you actually hold:
 // YOUR average cost + live P&L, alongside the engine's levels.
-function YourPosition({ pos }: { pos?: Position }) {
-  if (!pos) return null;
-  const up = (pos.pnl ?? 0) >= 0;
+function YourPosition({ pos }: { pos?: WithBroker<Position>[] }) {
+  if (!pos?.length) return null;
+  // One line per desk. The same stock can be held at both firms at different
+  // average costs, and a single merged line would invent an average nobody
+  // paid — and hide which desk a close would act on.
   return (
-    <div className="flex items-center justify-between rounded-lg bg-info/10 border border-info/20 px-2.5 py-1.5 text-[11px]">
-      <span className="text-info font-semibold">Your avg ${fmtMoney(pos.entryPrice)}</span>
-      <span className={`num font-semibold ${up ? "text-bull" : "text-bear"}`}>
-        {up ? "+" : ""}${fmtMoney(pos.pnl ?? 0)} ({pct(pos.pnlPct)})
-      </span>
+    <div className="space-y-1">
+      {pos.map((p) => {
+        const up = (p.pnl ?? 0) >= 0;
+        return (
+          <div
+            key={`${p.broker}:${p.conid}`}
+            className="flex items-center gap-2 rounded-lg bg-info/10 border border-info/20 px-2.5 py-1.5 text-[11px]"
+          >
+            <BrokerBadge broker={p.broker} />
+            <span className="text-info font-semibold">
+              {p.quantity < 0 ? "Short" : "Long"} <span className="num">{Math.abs(p.quantity)}</span> · avg ${fmtMoney(p.entryPrice)}
+            </span>
+            <span className={`ml-auto num font-semibold ${up ? "text-bull" : "text-bear"}`}>
+              {up ? "+" : ""}${fmtMoney(p.pnl ?? 0)} ({pct(p.pnlPct)})
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
