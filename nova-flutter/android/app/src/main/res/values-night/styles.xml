@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window behind the Flutter UI while the process starts. NOVA is a
+         dark terminal in both themes, so both the day and night styles use the
+         same dark plate: a white flash before the first frame is the one thing
+         a launch screen must not do. -->
+    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+    </style>
+    <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@color/novaBackground</item>
+    </style>
+</resources>
