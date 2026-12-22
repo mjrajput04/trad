@@ -1,7 +1,5 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { toast } from "sonner";
 import {
   BellRing, Sparkles, Layers, ListOrdered, Wallet, Eye, Coins,
   BarChart3, History, Radar, Plug, Settings as SettingsIcon,
@@ -10,14 +8,11 @@ import { SymbolSearch } from "./SymbolSearch";
 import { useAuth } from "@/lib/auth-context";
 import { useTheme } from "@/lib/theme";
 import { useTradingAllowed } from "@/lib/app-flags";
-import { getAuthStatus, ensureSession, tickle, gatewayLoginUrl } from "@/lib/api/broker";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import { brokerInfo } from "@/lib/broker";
-import { activeBroker } from "@/lib/broker";
 import { BrokerSessions } from "@/components/BrokerSessions";
 
 // Single-row navigation used by every account except the control one, which
@@ -59,19 +54,17 @@ function NavItem({ to, label, icon: Icon }: { to: string; label: string; icon: a
 
 export function TopNav() {
   const [now, setNow] = useState<Date | null>(null);
-  const [reviving, setReviving] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const { user, signOut } = useAuth();
   const [theme, toggleTheme] = useTheme();
   const { allowed } = useTradingAllowed(user?.email);
   const navigate = useNavigate();
-  const qc = useQueryClient();
 
-  const { data: authStatus } = useQuery({
-    queryKey: [activeBroker(), "ibkr-auth"],
-    queryFn: getAuthStatus,
-    refetchInterval: 30_000,
-  });
+  // No session state lives here any more. BrokerSessions below shows one
+  // pill per desk and each reconnects itself; the single-broker poll and
+  // revive-or-login this header used to run were left behind when the
+  // switcher went, still polling the "active" desk for a badge that no
+  // longer exists.
 
   useEffect(() => {
     setNow(new Date());
@@ -79,31 +72,11 @@ export function TopNav() {
     return () => clearInterval(t);
   }, []);
 
-  const reviveOrLogin = async () => {
-    if (reviving) return;
-    setReviving(true);
-    try {
-      await tickle().catch(() => {});
-      await ensureSession(true);
-      const st = await getAuthStatus();
-      if (st.authenticated) {
-        toast.success(`${brokerInfo().short} session reconnected`);
-        qc.invalidateQueries();
-        return;
-      }
-      toast.info(`Session expired — opening the ${brokerInfo().short} login page`);
-      window.open(gatewayLoginUrl(), "_blank", "noopener");
-    } finally {
-      setReviving(false);
-    }
-  };
-
   const et = now ? new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" })) : null;
   const weekday = et ? et.getDay() >= 1 && et.getDay() <= 5 : false;
   const mins = et ? et.getHours() * 60 + et.getMinutes() : 0;
   const open = weekday && mins >= 9 * 60 + 30 && mins < 16 * 60;
 
-  const ibkrOk = !!authStatus?.authenticated;
   const email = user?.email ?? "";
   const initials = (email.split("@")[0] || "U").slice(0, 2).toUpperCase();
 
@@ -169,7 +142,7 @@ export function TopNav() {
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuItem onSelect={() => navigate({ to: "/broker" })}>
-                <Plug className="h-4 w-4 mr-2" /> Broker / {brokerInfo().short}
+                <Plug className="h-4 w-4 mr-2" /> Brokers
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => navigate({ to: "/settings" })}>
                 <SettingsIcon className="h-4 w-4 mr-2" /> Settings
