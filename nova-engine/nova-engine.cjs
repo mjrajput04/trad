@@ -67,13 +67,17 @@ const DEFAULT_CONFIG = {
   // the trade is sized from each broker's AVAILABLE FUNDS, never from buying
   // power (which is the leveraged number: IBKR showed $4,685 of buying power
   // against $1,171 actually free).
+  // Equity floor before AUTO may arm. 0 = no floor, which is the default by
+  // explicit request. Raise it to 25500 to have the engine enforce PDT itself.
+  // Note the broker enforces FINRA 4210 regardless of what is set here.
+  minEquityUsd: 0,
   autoEnabled: false,       // the on/off switch the control account owns
   autoPaper: false,         // true = simulate instead of sending real orders.
                             // Not on the Engine page: AUTO is meant to be one
                             // switch. Flip it over the API to rehearse.
   autoFundsPct: 90,         // % of a broker's available CASH to commit to one trade
   autoMaxNotionalUsd: 50000,// hard ceiling per position, whatever the account holds
-  autoMinNotionalUsd: 500,  // below this the trade is not worth the commission
+  autoMinNotionalUsd: 50,   // enough to buy a share and cover the commission
 
   // ---- the profit rule ----
   //
@@ -101,7 +105,8 @@ const DEFAULT_CONFIG = {
 const LIMITS = {
   riskUsd: [10, 500], targetUsd: [5, 500], topN: [1, 10], maxNotional: [500, 50000],
   dailyLossLimit: [20, 3000], minRv: [1, 10], minGapPct: [0, 20], minPrice: [1, 1000], minAtr: [0, 20],
-  autoFundsPct: [5, 100], autoMaxNotionalUsd: [500, 200000], autoMinNotionalUsd: [100, 10000],
+  minEquityUsd: [0, 200000],
+  autoFundsPct: [5, 100], autoMaxNotionalUsd: [500, 200000], autoMinNotionalUsd: [1, 10000],
   autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
@@ -551,17 +556,42 @@ async function autoCashSize(symbol) {
   return notional;
 }
 
-async function liveEquityOk() {
+/**
+ * Read equity and say whether it clears the PDT line — WITHOUT blocking.
+ *
+ * This used to refuse to arm below $25,500. It no longer does, by explicit
+ * request: the account that clears PDT is at E*TRADE, and this check can only
+ * see IBKR, so it was refusing on the strength of the wrong balance.
+ *
+ * The rule itself has not gone away and is not ours to waive. FINRA 4210 is
+ * enforced by the BROKER: 4+ day trades in 5 business days under $25,000 of
+ * equity and they restrict the account for 90 days, whatever this code thinks.
+ * So the number is still read, still logged, and still reported in status —
+ * it just does not stand in the way.
+ */
+async function equityInfo() {
   try {
     const acct = gwStatus.account;
     const s = await gw(`/portfolio/${acct}/summary`);
     const nl = num(s?.netliquidation?.amount);
-    if (nl < LIVE_MIN_EQUITY) { log("warn", `live blocked: net liquidation $${nl.toFixed(0)} < $${LIVE_MIN_EQUITY} (PDT)`); return false; }
-    return true;
+    const min = state.config.minEquityUsd;
+    const ok = !(min > 0) || nl >= min;
+    if (!ok) {
+      log("warn",
+        `PDT NOTICE: net liquidation $${nl.toFixed(0)} is under $${min} — ` +
+        `trading anyway as configured, but the broker may restrict day trading`);
+    }
+    return { readable: true, netLiquidation: nl, pdtOk: nl >= LIVE_MIN_EQUITY, blocked: !ok };
   } catch (e) {
-    log("warn", `live blocked: cannot read account summary (${e.message})`);
-    return false;
+    log("warn", `cannot read the account summary (${e.message})`);
+    return { readable: false, netLiquidation: 0, pdtOk: false, blocked: false };
   }
+}
+
+/** Blocks only when minEquityUsd is set above zero. Default: never blocks. */
+async function liveEquityOk() {
+  const info = await equityInfo();
+  return !info.blocked;
 }
 
 function costs(sh, entry, exit, dir) {
@@ -1355,6 +1385,8 @@ function autoStatus() {
     sizing: "cash-only",     // stated so no UI can imply leverage is used
     paper: !!cfg.autoPaper,  // AUTO runs for real unless this is set
     live: autoLive(),
+    minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
+    pdtLine: LIVE_MIN_EQUITY,
     longOnly: !!cfg.autoLongOnly,
     reentryMinutes: cfg.autoReentryMinutes,
     stopLoss: null,          // stated explicitly so no UI can imply one exists
@@ -1582,7 +1614,15 @@ const server = http.createServer(async (req, res) => {
         // live/paper flag now.
         if (autoLive()) {
           if (!(await checkGateway())) return send(409, { error: "IBKR session is not authenticated" });
-          if (!(await liveEquityOk())) return send(409, { error: `Net liquidation must be ≥ $${LIVE_MIN_EQUITY} (PDT)` });
+          // No equity floor by default. The figure is still read so the PDT
+          // position is on the record rather than silently ignored.
+          const eq = await equityInfo();
+          if (eq.blocked) {
+            return send(409, { error: `Net liquidation $${eq.netLiquidation.toFixed(0)} is under the configured floor of $${state.config.minEquityUsd}` });
+          }
+          if (eq.readable && !eq.pdtOk) {
+            log("warn", `AUTO armed at $${eq.netLiquidation.toFixed(0)} — under the $${LIVE_MIN_EQUITY} PDT line; the broker may restrict day trading`);
+          }
         }
       }
       state.config.autoEnabled = on;

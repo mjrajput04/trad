@@ -4,8 +4,8 @@ import { Delta } from "@/components/Delta";
 import { Brain, ShieldAlert, TrendingUp, Wallet, Loader2 } from "lucide-react";
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 import { fmtMoney } from "@/lib/market-data";
-import { getAccountSummary, getPositions } from "@/lib/api/broker";
-import { activeBroker } from "@/lib/broker";
+import { getAllBalances, getAllPositions } from "@/lib/api/multi-broker";
+import { BrokerBadge } from "@/components/BrokerBadge";
 
 export const Route = createFileRoute("/_app/portfolio")({
   head: () => ({ meta: [{ title: "Portfolio · NOVA" }] }),
@@ -15,18 +15,24 @@ export const Route = createFileRoute("/_app/portfolio")({
 const COLORS = ["var(--chart-1)", "var(--chart-3)", "var(--chart-2)", "var(--chart-4)", "var(--chart-5)", "var(--muted-foreground)"];
 
 function Portfolio() {
-  const { data: summary, isLoading: loadingSummary } = useQuery({
-    queryKey: [activeBroker(), "ibkr-summary"],
-    queryFn: getAccountSummary,
+  // Every desk, added up. `combined` only counts the brokers that answered,
+  // and `partial` says so, because a total that silently drops a broker is
+  // worse than no total at all.
+  const { data: balances, isLoading: loadingSummary } = useQuery({
+    queryKey: ["all-balances"],
+    queryFn: () => getAllBalances(),
     refetchInterval: 10_000,
   });
 
-  const { data: positions = [], isLoading: loadingPos } = useQuery({
-    queryKey: [activeBroker(), "ibkr-positions"],
-    queryFn: getPositions,
+  const { data: posData, isLoading: loadingPos } = useQuery({
+    queryKey: ["all-positions"],
+    queryFn: () => getAllPositions(),
     refetchInterval: 10_000,
   });
 
+  const summary = balances?.combined;
+  const positions = posData?.rows ?? [];
+  const perBroker = (balances?.results ?? []).filter((r) => r.ok && r.data);
   const isLoading = loadingSummary || loadingPos;
 
   // Build sector allocation from real positions
@@ -56,6 +62,33 @@ function Portfolio() {
             <Kpi label="Unrealized P&L" value={`${totalPnl >= 0 ? "+" : ""}$${fmtMoney(totalPnl)}`} delta={unrealizedPct} icon={TrendingUp} />
             <Kpi label="Buying Power" value={`$${fmtMoney(summary?.buyingPower ?? 0)}`} delta={0} icon={TrendingUp} />
             <Kpi label="Excess Liquidity" value={`$${fmtMoney(summary?.excessLiquidity ?? 0)}`} delta={0} icon={ShieldAlert} suffix="" />
+          </div>
+
+          {/* The combined figures above are a sum. This is what they are made
+              of, because one net-liquidation number across two brokers is not
+              one pot of money and cannot be spent as if it were. */}
+          <div className="rounded-2xl glass overflow-hidden">
+            <div className="grid grid-cols-5 px-4 py-2.5 text-[10px] uppercase tracking-wider text-muted-foreground hairline-b">
+              <div>Broker</div>
+              <div className="text-right">Net Liquidation</div>
+              <div className="text-right">Available Funds</div>
+              <div className="text-right">Buying Power</div>
+              <div className="text-right">Excess Liquidity</div>
+            </div>
+            {perBroker.map((r) => (
+              <div key={r.broker} className="grid grid-cols-5 items-center px-4 py-2.5 text-[12px] hairline-b last:border-0">
+                <div><BrokerBadge broker={r.broker} /></div>
+                <div className="text-right num">${fmtMoney(r.data!.netLiquidation)}</div>
+                <div className="text-right num">${fmtMoney(r.data!.availableFunds)}</div>
+                <div className="text-right num text-muted-foreground">${fmtMoney(r.data!.buyingPower)}</div>
+                <div className="text-right num">${fmtMoney(r.data!.excessLiquidity)}</div>
+              </div>
+            ))}
+            {balances?.partial && (
+              <div className="px-4 py-2 text-[11px] text-warn">
+                One broker did not answer — the totals above are understated.
+              </div>
+            )}
           </div>
 
           <div className="grid lg:grid-cols-3 gap-4">

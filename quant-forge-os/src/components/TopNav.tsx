@@ -18,7 +18,7 @@ import {
 import { cn } from "@/lib/utils";
 import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
-import { BrokerSwitch } from "@/components/BrokerSwitch";
+import { BrokerSessions } from "@/components/BrokerSessions";
 
 // Single-row navigation used by every account except the control one, which
 // keeps the original sidebar terminal. Logo, every section and the account
@@ -142,23 +142,7 @@ export function TopNav() {
             {searchOpen ? <X className="h-4 w-4" /> : <Search className="h-4 w-4" />}
           </button>
 
-          <BrokerSwitch />
-
-          <button
-            onClick={() => (ibkrOk ? navigate({ to: "/broker" }) : reviveOrLogin())}
-            disabled={reviving}
-            title={ibkrOk ? `${brokerInfo().short} session active` : "Session expired — tap to reconnect"}
-            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 h-9 text-[11px] font-semibold transition disabled:opacity-60 ${
-              ibkrOk ? "bg-bull/10 text-bull hover:bg-bull/20" : "bg-bear/10 text-bear hover:bg-bear/20"
-            }`}
-          >
-            {reviving ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <span className={`h-1.5 w-1.5 rounded-full ${ibkrOk ? "bg-bull" : "bg-bear"}`} />
-            )}
-            <span className="hidden md:inline">{ibkrOk ? (open ? "Live" : "Connected") : "Expired"}</span>
-          </button>
+          <BrokerSessions marketOpen={open} />
 
           <button
             onClick={toggleTheme}

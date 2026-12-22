@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, X, Zap } from "lucide-react";
-import { cancelWorkingOrders, getAccountSummary, getQuotes, placeOrder, verifyOrderLive } from "@/lib/api/broker";
+import { apiFor } from "@/lib/api/multi-broker";
 import { useTrading } from "@/lib/trading-context";
 import { fmtMoney } from "@/lib/market-data";
 import { toast } from "sonner";
-import { brokerInfo } from "@/lib/broker";
-import { activeBroker } from "@/lib/broker";
+import { BROKERS, brokerInfo, activeBroker, type BrokerId } from "@/lib/broker";
 import { extendedSessionNow, EXTENDED_HINT } from "@/lib/session";
 
 export interface QuickTradeDefaults {
@@ -36,8 +35,10 @@ interface Props {
  */
 // Is an outside-RTH LIMIT order the right default right now? IBKR trades US stocks
 // 23x5 since 2026-12-06; E*TRADE keeps pre/after-hours only. See src/lib/session.ts.
-function inExtendedHours(): boolean {
-  return extendedSessionNow(activeBroker());
+// Takes the broker rather than reading a global: the two keep different hours,
+// and this ticket's answer must match the desk the order is actually going to.
+function inExtendedHours(broker: BrokerId): boolean {
+  return extendedSessionNow(broker);
 }
 
 export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defaults, onClose }: Props) {
@@ -49,7 +50,16 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   const closingQty = longQty > 0 ? longQty : shortQty;
   const qc = useQueryClient();
   const { isPaper, currentAccount } = useTrading();
-  const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours());
+
+  // WHICH DESK THIS ORDER GOES TO.
+  //
+  // It used to come from the header switcher, which meant the ticket showed
+  // no broker at all and the answer lived two components away. With both
+  // brokers on screen everywhere else, the one place the choice genuinely
+  // matters is here — an order goes to one firm, with that firm's money.
+  const [broker, setBroker] = useState<BrokerId>(() => activeBroker());
+  const api = apiFor(broker);
+  const [afterHours, setAfterHours] = useState<boolean>(() => inExtendedHours(broker));
 
   const [side, setSide] = useState<"BUY" | "SELL">(initialSide);
   // Does this order OPEN exposure (buy when flat/long, sell when flat/short) or
@@ -60,7 +70,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   const shortEntry = opening && side === "SELL";
   const [qty, setQty] = useState<number>(0);
   // extended hours accepts LMT only — default accordingly
-  const [type, setType] = useState<"MKT" | "LMT" | "MIT">(() => (inExtendedHours() ? "LMT" : "MKT"));
+  const [type, setType] = useState<"MKT" | "LMT" | "MIT">(() => (inExtendedHours(broker) ? "LMT" : "MKT"));
   const [price, setPrice] = useState<number>(defaults?.price ?? 0);
   // GTC by default: a DAY limit dies at the close, and "my order was gone the
   // day the price finally touched" is exactly the trap that costs money.
@@ -71,15 +81,15 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
   const [tp, setTp] = useState<number>(defaults?.takeProfit ?? 0);
 
   const { data: quotes } = useQuery({
-    queryKey: [activeBroker(), "order-quote", symbol],
-    queryFn: () => getQuotes([symbol]),
+    queryKey: [broker, "order-quote", symbol],
+    queryFn: () => api.getQuotes([symbol]),
     refetchInterval: 3_000,
   });
   const now = quotes?.[0]?.last ?? 0;
 
   const { data: summary } = useQuery({
-    queryKey: [activeBroker(), "ibkr-summary"],
-    queryFn: getAccountSummary,
+    queryKey: [broker, "ibkr-summary"],
+    queryFn: () => api.getAccountSummary(),
     staleTime: 30_000,
   });
 
@@ -127,7 +137,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
       // Selling out of a position? First cancel its leftover bracket orders
       // (GTC stop/target) — otherwise they fire later and flip you short.
       if (closingSide && side === closingSide && closingQty > 0) {
-        await cancelWorkingOrders({ symbol }).catch(() => {});
+        await api.cancelWorkingOrders({ symbol }).catch(() => {});
       }
       if (afterHours && type !== "LMT") throw new Error("After-hours ma LIMIT order j chale — LMT select karo");
       // Bracket orientation: a buy's stop below / target above, a short's stop
@@ -142,7 +152,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
         if (!tpOk) throw new Error(side === "BUY" ? "A buy's take-profit must sit ABOVE the entry price" : "A short's take-profit must sit BELOW the entry price");
         if (slMode === "fixed" && tp > 0 && (side === "BUY" ? fixedStop >= tp : fixedStop <= tp)) throw new Error("Stop and take-profit are on the wrong sides of each other");
       }
-      return placeOrder({
+      return api.placeOrder({
         symbol,
         side,
         quantity: qty,
@@ -157,22 +167,22 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
       });
     },
     onSuccess: (result) => {
-      toast.success(`${shortEntry ? "SELL SHORT" : side} ${qty} ${symbol} sent to ${brokerInfo().short} — #${result.orderId} (${result.status})`);
+      toast.success(`${shortEntry ? "SELL SHORT" : side} ${qty} ${symbol} sent to ${brokerInfo(broker).short} — #${result.orderId} (${result.status})`);
       // The gateway has ACKed and still dropped an order before (dead bridge,
       // live money) — always confirm it exists in the real order book.
-      verifyOrderLive(result.orderId).then((st) => {
+      api.verifyOrderLive(result.orderId).then((st) => {
         if (st) {
-          toast.success(`✅ ${symbol} order ${brokerInfo().short} par LIVE che (${st})`, { duration: 8000 });
+          toast.success(`✅ ${symbol} order ${brokerInfo(broker).short} par LIVE che (${st})`, { duration: 8000 });
         } else {
           toast.error(
-            `⚠️ ${symbol} order ${brokerInfo().short} na order book ma NATHI dekhato! Orders page check karo — jarur pade FARI muko.`,
+            `⚠️ ${symbol} order ${brokerInfo(broker).short} na order book ma NATHI dekhato! Orders page check karo — jarur pade FARI muko.`,
             { duration: 20000 }
           );
         }
       });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-orders"] });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-positions"] });
-      qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-summary"] });
+      qc.invalidateQueries({ queryKey: ["all-orders"] });
+      qc.invalidateQueries({ queryKey: ["all-positions"] });
+      qc.invalidateQueries({ queryKey: ["all-balances"] });
       onClose();
     },
     onError: (e: any) => toast.error(e?.message ?? "Order failed"),
@@ -203,10 +213,42 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
           </button>
         </div>
         <p className="text-[11px] text-muted-foreground mb-3">
-          {brokerInfo().short} {isPaper ? "paper" : "live"} account <span className="num">{currentAccount}</span>
+          {brokerInfo(broker).short} {isPaper ? "paper" : "live"} account <span className="num">{currentAccount}</span>
           {longQty > 0 && <> · you hold <span className="num font-semibold">{longQty}</span> shares</>}
           {shortQty > 0 && <> · you are short <span className="num font-semibold">{shortQty}</span> shares</>}
         </p>
+
+        {/* The desk this order goes to. Explicit on the ticket because the
+            header no longer carries a switcher — and because the two accounts
+            hold different money, so "which broker" is part of the order, not
+            a background setting. */}
+        <div className="mb-3">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground mb-1">Send to</div>
+          <div className="grid grid-cols-2 gap-2">
+            {BROKERS.map((b) => (
+              <button
+                key={b.id}
+                onClick={() => setBroker(b.id)}
+                title={b.name}
+                className={`h-9 rounded-lg text-xs font-bold transition ${
+                  broker === b.id
+                    ? b.id === "ibkr"
+                      ? "bg-sky-500/20 text-sky-400 ring-1 ring-sky-500/40"
+                      : "bg-violet-500/20 text-violet-400 ring-1 ring-violet-500/40"
+                    : "hairline bg-surface-1 text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {b.short}
+              </button>
+            ))}
+          </div>
+          {summary && (
+            <div className="mt-1 text-[10px] text-muted-foreground">
+              available at {brokerInfo(broker).short}:{" "}
+              <span className="num">${(summary.availableFunds ?? 0).toLocaleString("en-US", { maximumFractionDigits: 0 })}</span>
+            </div>
+          )}
+        </div>
 
         <div className="grid grid-cols-2 gap-2 mb-3">
           <button onClick={() => { setSide("BUY"); if (closingSide === "BUY") setQty(closingQty); }} className={`h-9 rounded-lg text-sm font-bold transition ${side === "BUY" ? "bg-bull text-background glow-bull" : "hairline bg-surface-1 text-muted-foreground"}`}>BUY</button>
@@ -246,7 +288,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
             <input type="checkbox" checked={tif === "GTC"} onChange={(e) => setTif(e.target.checked ? "GTC" : "DAY")} />
             <span>
               <span className="font-semibold">GTC — order expire NAHI thay</span>
-              <span className="text-muted-foreground"> — fill na thay tya sudhi roj {brokerInfo().short} par live rahe (logout/app bandh thi farak nathi padto). Off karo to aaje market close par order mari jase.</span>
+              <span className="text-muted-foreground"> — fill na thay tya sudhi roj {brokerInfo(broker).short} par live rahe (logout/app bandh thi farak nathi padto). Off karo to aaje market close par order mari jase.</span>
             </span>
           </label>
         )}
@@ -260,7 +302,7 @@ export function QuickTradeModal({ symbol, side: initialSide, ownedQty = 0, defau
           />
           <span>
             <span className="font-semibold">After-hours execution</span>
-            <span className="text-muted-foreground"> — {EXTENDED_HINT[activeBroker()]}</span>
+            <span className="text-muted-foreground"> — {EXTENDED_HINT[broker]}</span>
           </span>
         </label>
 

@@ -1,12 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { fmtMoney } from "@/lib/market-data";
-import { getOrders, cancelOrder } from "@/lib/api/broker";
+import { apiFor, failures, getAllOrders, rowKey, type WithBroker } from "@/lib/api/multi-broker";
+import { BrokerBadge } from "@/components/BrokerBadge";
+import { brokerInfo } from "@/lib/broker";
 import { Check, Clock, Loader2, X } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
-import { brokerInfo } from "@/lib/broker";
-import { activeBroker } from "@/lib/broker";
 
 export const Route = createFileRoute("/_app/orders")({
   head: () => ({ meta: [{ title: "Orders · NOVA" }] }),
@@ -40,22 +40,44 @@ function Orders() {
   const [tab, setTab] = useState<(typeof TABS)[number]>("Working");
   const qc = useQueryClient();
 
-  const { data: allOrders = [], isLoading } = useQuery({
-    queryKey: [activeBroker(), "ibkr-orders"],
-    queryFn: getOrders,
+  // Both desks in one book. Not keyed on a selected broker: there is no
+  // selection any more, and an order belongs to the broker holding it.
+  const { data, isLoading } = useQuery({
+    queryKey: ["all-orders"],
+    queryFn: () => getAllOrders(),
     refetchInterval: 3_000,
   });
 
+  const allOrders = data?.rows ?? [];
+  const down = failures(data?.results ?? []);
+
+  // Cancel goes to the broker that holds the order. Routing it through the
+  // old facade would have sent an E*TRADE cancel to IBKR.
   const cancel = useMutation({
-    mutationFn: (orderId: string) => cancelOrder(orderId),
-    onSuccess: () => { toast.success("Order cancelled"); qc.invalidateQueries({ queryKey: [activeBroker(), "ibkr-orders"] }); },
+    mutationFn: (o: WithBroker<{ orderId: string }>) => apiFor(o.broker).cancelOrder(o.orderId),
+    onSuccess: (_r, o) => {
+      toast.success(`Order cancelled at ${brokerInfo(o.broker).short}`);
+      qc.invalidateQueries({ queryKey: ["all-orders"] });
+      qc.invalidateQueries({ queryKey: ["all-positions"] });
+    },
     onError: (e: any) => toast.error(e?.message ?? "Cancel failed"),
   });
 
   const orders = allOrders.filter((o) => o.status === tab);
 
+  const downNotice = down.length > 0 && (
+    <div className="rounded-xl border border-warn/40 bg-warn/10 px-4 py-2.5 text-[12px]">
+      {down.map((f) => (
+        <div key={f.broker}>
+          <span className="font-semibold">{f.label}</span> did not answer — its orders are not listed. {f.error}
+        </div>
+      ))}
+    </div>
+  );
+
   return (
     <div className="p-6 space-y-5">
+      {downNotice}
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold">Orders</h1>
@@ -83,8 +105,9 @@ function Orders() {
           <div className="overflow-x-auto scrollbar-thin">
           <div className="min-w-[760px]">
           <div className="grid grid-cols-12 px-4 py-3 text-[11px] uppercase tracking-wider text-muted-foreground hairline-b">
+            <div className="col-span-1">Broker</div>
             <div className="col-span-1">Time</div>
-            <div className="col-span-2">Symbol</div>
+            <div className="col-span-1">Symbol</div>
             <div className="col-span-1">Side</div>
             <div className="col-span-1">Type</div>
             <div className="col-span-1 text-right">Qty</div>
@@ -94,9 +117,10 @@ function Orders() {
             <div className="col-span-1 text-right">Action</div>
           </div>
           {orders.map((o) => (
-            <div key={o.orderId} className="grid grid-cols-12 items-center px-4 py-3 hairline-b last:border-0 hover:bg-surface-2 transition">
+            <div key={rowKey(o.broker, o.orderId)} className="grid grid-cols-12 items-center px-4 py-3 hairline-b last:border-0 hover:bg-surface-2 transition">
+              <div className="col-span-1"><BrokerBadge broker={o.broker} /></div>
               <div className="col-span-1 text-xs text-muted-foreground num">{o.time}</div>
-              <div className="col-span-2 text-sm font-semibold">{o.symbol}</div>
+              <div className="col-span-1 text-sm font-semibold">{o.symbol}</div>
               <div className="col-span-1">
                 <span className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${o.side === "BUY" ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>{o.side}</span>
               </div>
@@ -178,8 +202,8 @@ function Orders() {
                 {tab === "Working" && (
                   <button
                     onClick={() => {
-                      if (window.confirm(`Cancel ${o.side} ${o.quantity} ${o.symbol} (order #${o.orderId})?`)) {
-                        cancel.mutate(String(o.orderId));
+                      if (window.confirm(`Cancel ${o.side} ${o.quantity} ${o.symbol} at ${brokerInfo(o.broker).short} (order #${o.orderId})?`)) {
+                        cancel.mutate({ broker: o.broker, orderId: String(o.orderId) });
                       }
                     }}
                     disabled={cancel.isPending}

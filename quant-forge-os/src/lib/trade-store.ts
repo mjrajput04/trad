@@ -4,7 +4,9 @@
 // and Analysis then read the full archive instead of just the last week.
 
 import { supabase } from "@/integrations/supabase/client";
-import { activeBroker, type BrokerId } from "./broker";
+import { activeBroker, BROKERS, type BrokerId } from "./broker";
+
+const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
 import { getTrades, getOrders, type Trade } from "./api/broker";
 
 /**
@@ -165,6 +167,41 @@ export async function getTradesAllTime(): Promise<Trade[]> {
 // ---------------------------------------------------------------------------
 // Both brokers at once
 // ---------------------------------------------------------------------------
+
+/** A fill, plus the desk it was executed at. */
+export type TradeWithBroker = Trade & { broker: BrokerId };
+
+export interface AllTimeHistory {
+  trades: TradeWithBroker[];
+  /** Per broker, so a page can name which desk came up short. */
+  sources: BrokerHistory[];
+  /** True when any broker failed: the list below is not the whole story. */
+  partial: boolean;
+}
+
+/**
+ * Every fill from every broker, newest first, each tagged with its desk.
+ *
+ * Built on getBrokerHistory so the archive-plus-live merge and the dedupe by
+ * execution id stay in one place. Execution ids are only unique WITHIN a
+ * broker, so nothing here dedupes across them — two firms can legitimately
+ * issue the same id for different trades.
+ */
+export async function getAllTimeHistoryAllBrokers(): Promise<AllTimeHistory> {
+  const sources = await Promise.all(
+    BROKER_IDS.map((b) => getBrokerHistory(b).catch((e): BrokerHistory => ({
+      broker: b,
+      trades: [],
+      liveOk: false,
+      archiveOk: false,
+      error: e instanceof Error ? e.message : "history failed",
+    }))),
+  );
+  const trades = sources
+    .flatMap((s) => s.trades.map((t) => ({ ...t, broker: s.broker })))
+    .sort((a, b) => b.time - a.time);
+  return { trades, sources, partial: sources.some((s) => s.error) };
+}
 
 export interface BrokerHistory {
   broker: BrokerId;

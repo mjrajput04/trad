@@ -19,7 +19,6 @@ import {
   PanelLeftClose,
   ChevronRight, Scale, Bot } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { brokerInfo, onBrokerChange } from "@/lib/broker";
 import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
 
@@ -56,9 +55,12 @@ const NAV = [
 // find it either.
 const AUTO_NAV = { to: "/engine", label: "Auto-Trader", icon: Bot } as const;
 
-const sysNav = (brokerShort: string) =>
+// Names no single broker any more. With the header switcher gone there is no
+// "current" desk to name, and labelling this row after one of two connected
+// brokers suggested the other was not there.
+const sysNav = () =>
   [
-    { to: "/broker", label: `Broker / ${brokerShort}`, icon: Plug },
+    { to: "/broker", label: "Brokers", icon: Plug },
     { to: "/settings", label: "Settings", icon: Settings },
   ] as const;
 
@@ -113,9 +115,7 @@ function SidebarBody({ onNavigate, onCollapse, collapseIcon }: {
 }) {
   // Follow a switch made from the header, or in another tab, so the row below
   // always names the desk the rest of the app is actually talking to.
-  const [brokerShort, setBrokerShort] = useState(() => brokerInfo().short);
-  useEffect(() => onBrokerChange(() => setBrokerShort(brokerInfo().short)), []);
-  const SYS = sysNav(brokerShort);
+  const SYS = sysNav();
 
   const { user } = useAuth();
   const control = isControlAccount(user?.email);

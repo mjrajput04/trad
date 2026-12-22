@@ -20,7 +20,7 @@ import {
 import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
 import { usSession, SESSION_LABEL, SESSION_SHORT, type UsSession } from "@/lib/session";
-import { BrokerSwitch } from "@/components/BrokerSwitch";
+import { BrokerSessions } from "@/components/BrokerSessions";
 
 export function Topbar() {
   const [now, setNow] = useState<Date | null>(null);
@@ -112,39 +112,7 @@ export function Topbar() {
             PAPER
           </div>
         )}
-          <BrokerSwitch />
-
-        <button
-          onClick={() => {
-            if (ibkrOk) navigate({ to: "/broker" });
-            else reviveOrLogin();
-          }}
-          disabled={reviving}
-          title={ibkrOk ? `${brokerInfo().short} session active — open broker page` : "Click to reconnect (auto-tries revive first, login only if needed)"}
-          className={`hidden md:inline-flex items-center gap-2 rounded-lg hairline px-3 h-9 text-xs transition disabled:opacity-60 ${
-          ibkrOk
-            ? 'bg-bull/10 text-bull hover:bg-bull/20'
-            : 'bg-bear/10 text-bear hover:bg-bear/20'
-        }`}>
-          {reviving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug2 className="h-3.5 w-3.5" />}
-          <span>{ibkrOk ? `${brokerInfo().short} Connected` : reviving ? 'Reconnecting…' : `${brokerInfo().short} Reconnect`}</span>
-          <LiveDot />
-        </button>
-
-        {/* compact {brokerInfo().short} status for phones (the full button is md+ only) */}
-        <button
-          onClick={() => {
-            if (ibkrOk) navigate({ to: "/broker" });
-            else reviveOrLogin();
-          }}
-          disabled={reviving}
-          title={ibkrOk ? `${brokerInfo().short} connected` : `Tap to reconnect ${brokerInfo().short}`}
-          className={`md:hidden h-9 w-9 grid place-items-center rounded-lg hairline transition disabled:opacity-60 ${
-            ibkrOk ? 'bg-bull/10 text-bull' : 'bg-bear/10 text-bear'
-          }`}
-        >
-          {reviving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plug2 className="h-4 w-4" />}
-        </button>
+        <BrokerSessions />
 
         <button
           onClick={toggleTheme}

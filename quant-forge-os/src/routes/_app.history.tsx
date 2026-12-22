@@ -1,7 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Loader2, History as HistoryIcon } from "lucide-react";
-import { getTradesAllTime } from "@/lib/trade-store";
+import { getAllTimeHistoryAllBrokers } from "@/lib/trade-store";
+import { BrokerBadge } from "@/components/BrokerBadge";
 import { fmtMoney } from "@/lib/market-data";
 import { brokerInfo } from "@/lib/broker";
 import { activeBroker } from "@/lib/broker";
@@ -21,13 +22,17 @@ const timeLabel = (t: number) =>
   t ? `${new Date(t).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" })} ET` : "—";
 
 function History() {
-  const { data: trades = [], isLoading, isError, error } = useQuery({
-    // IBKR's week of executions gets archived into our own DB on every load,
-    // so this returns ALL-TIME history, not just 7 days.
-    queryKey: [activeBroker(), "trades-all-time"],
-    queryFn: getTradesAllTime,
+  // Every desk's fills, archive plus live window, newest first. Each broker's
+  // week of executions is archived into our own DB on every load, so this is
+  // ALL-TIME history, not just the last 7 days.
+  const { data, isLoading, isError, error } = useQuery({
+    queryKey: ["trades-all-time-all-brokers"],
+    queryFn: () => getAllTimeHistoryAllBrokers(),
     refetchInterval: 10_000, // provisional fills make fresh trades visible in seconds
   });
+
+  const trades = data?.trades ?? [];
+  const brokenSources = (data?.sources ?? []).filter((s) => s.error);
 
   const buys = trades.filter((t) => t.side === "BUY").length;
   const sells = trades.length - buys;
@@ -88,17 +93,19 @@ function History() {
                 <div className="overflow-x-auto scrollbar-thin">
                   <div className="min-w-[560px]">
                     <div className="grid grid-cols-12 px-4 py-2 text-[10px] uppercase tracking-wider text-muted-foreground hairline-b">
+                      <div className="col-span-1">Desk</div>
                       <div className="col-span-2">Time</div>
-                      <div className="col-span-3">Symbol</div>
+                      <div className="col-span-2">Symbol</div>
                       <div className="col-span-2">Side</div>
                       <div className="col-span-1 text-right">Qty</div>
                       <div className="col-span-2 text-right">Price</div>
                       <div className="col-span-2 text-right">Value</div>
                     </div>
                     {dayTrades.map((t) => (
-                      <div key={t.executionId} className="grid grid-cols-12 items-center px-4 py-2.5 hairline-b last:border-0 hover:bg-surface-2 transition text-sm">
+                      <div key={`${t.broker}:${t.executionId}`} className="grid grid-cols-12 items-center px-4 py-2.5 hairline-b last:border-0 hover:bg-surface-2 transition text-sm">
+                        <div className="col-span-1"><BrokerBadge broker={t.broker} /></div>
                         <div className="col-span-2 text-xs text-muted-foreground num whitespace-nowrap">{timeLabel(t.time)}</div>
-                        <div className="col-span-3 font-semibold">{t.symbol}</div>
+                        <div className="col-span-2 font-semibold">{t.symbol}</div>
                         <div className="col-span-2">
                           <span className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${t.side === "BUY" ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>{t.side}</span>
                         </div>
