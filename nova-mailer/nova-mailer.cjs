@@ -44,6 +44,16 @@ const {
   GMAIL_USER, GMAIL_APP_PASS,
 } = process.env;
 const ALERT_EMAIL = process.env.ALERT_EMAIL || "nassphx@gmail.com";
+
+// Owner decision 2026-12-22: stock alerts (mail + push) and the daily / monthly
+// statements go to these addresses ONLY, not to every registered user. Comma-
+// separated; set NOTIFY_ONLY in the env to change it. An address that is not a
+// registered NOVA user is skipped, so a typo can never mail a stranger; if none is
+// registered, nothing is sent and the log says so. Fills are not affected: they
+// still go to ALERT_EMAIL, the account owner, as before.
+const NOTIFY_ONLY = (process.env.NOTIFY_ONLY || "vivekvora32262@gmail.com")
+  .split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+const onlyListed = (rows) => rows.filter((r) => NOTIFY_ONLY.includes(String(r.email || "").toLowerCase()));
 // IMPORTANT: go through the ibkr-proxy (8002), NOT the raw gateway (7175) —
 // several gateway endpoints reject direct localhost calls (Akamai "Bad
 // Request" HTML) but work fine through the proxy's header handling.
@@ -134,9 +144,11 @@ async function allUserEmails() {
 /** Every user who wants stock alerts, by mail and by push. */
 async function alertAudience() {
   try {
-    const { rows } = await pool.query(
+    const { rows: all } = await pool.query(
       `select user_id, email, alerts_email, alerts_push from public.notify_targets`
     );
+    const rows = onlyListed(all);
+    if (!rows.length) console.error(`alertAudience: none of NOTIFY_ONLY (${NOTIFY_ONLY.join(", ")}) is a registered user — alert not sent`);
     const recipients = rows.filter((r) => r.alerts_email).map((r) => r.email);
 
     let tokens = [];
@@ -152,8 +164,9 @@ async function alertAudience() {
     }
     return { recipients, tokens };
   } catch (e) {
+    // database unreachable: the explicitly configured list, never "everyone"
     console.error("alertAudience:", e.message);
-    return { recipients: [ALERT_EMAIL], tokens: [] };
+    return { recipients: [...NOTIFY_ONLY], tokens: [] };
   }
 }
 
@@ -169,13 +182,13 @@ async function dailyRecipients() {
     const { rows } = await pool.query(
       `select email from public.notify_targets where daily_email`
     );
-    const list = rows.map((r) => r.email).filter(Boolean);
-    return list.length ? list : [ALERT_EMAIL];
+    const list = onlyListed(rows).map((r) => r.email).filter(Boolean);
+    if (!list.length) console.error(`dailyRecipients: no NOTIFY_ONLY address (${NOTIFY_ONLY.join(", ")}) is a registered user with the statement on — not sent`);
+    return list;
   } catch (e) {
-    // notify_targets missing (SQL not run yet) — fall back to the old query so
-    // the statement still goes out on the day of the upgrade.
+    // database unreachable: the explicitly configured list, never every user
     console.error("dailyRecipients:", e.message);
-    return allUserEmails();
+    return [...NOTIFY_ONLY];
   }
 }
 
@@ -557,16 +570,18 @@ async function sendMonthly(monthKey, to) {
 
   // node nova-mailer.cjs --test-push
   //
-  // Sends one push to the owner's phones and prints what happened. Worth
-  // running right after the service account lands: the alternative is
-  // discovering that push never worked at the moment a real setup fires.
+  // Sends one push to the phones that receive stock alerts (the NOTIFY_ONLY
+  // users) and prints what happened. Worth running right after the service
+  // account lands: the alternative is discovering that push never worked at
+  // the moment a real setup fires. Fill pushes go to the owner's phones.
   if (process.argv.includes("--test-push")) {
     if (!push.enabled()) {
       console.error(`TEST: push is OFF — no usable service account at ${push.KEY_PATH}`);
       process.exit(1);
     }
-    const tokens = await ownerTokens();
-    console.log(`TEST: ${tokens.length} device(s) registered for the owner`);
+    const { tokens } = await alertAudience();
+    console.log(`TEST: ${tokens.length} device(s) registered for ${NOTIFY_ONLY.join(", ")} (alerts)`);
+    console.log(`TEST: ${(await ownerTokens()).length} device(s) registered for the owner ${ALERT_EMAIL} (fills)`);
     if (!tokens.length) {
       console.error("TEST: nothing to send to. Sign in on the phone, allow notifications, then retry.");
       process.exit(1);
@@ -582,8 +597,8 @@ async function sendMonthly(monthKey, to) {
   }
 
   console.log(
-    `nova-mailer up — alerts to every opted-in user, fills to the owner, ` +
-    `daily/monthly to all users · push ${push.enabled() ? "ON" : "OFF"}`
+    `nova-mailer up — alerts + daily/monthly to ${NOTIFY_ONLY.join(", ")} only, fills to the owner ` +
+    `· push ${push.enabled() ? "ON" : "OFF"}`
   );
   setInterval(() => pollTrades().catch((e) => console.error("pollTrades:", e.message)), 60_000);
   setInterval(() => pollAlerts().catch((e) => console.error("pollAlerts:", e.message)), 60_000);
