@@ -21,6 +21,13 @@ Object.assign(process.env, {
   GW_URL: "http://ibkr.test/v1/api",
   ETRADE_PROXY: "http://etrade.test",
   ETRADE_ENGINE_TOKEN: TOKEN,
+  // The notifier finds nodemailer on the server by itself. These fake trades
+  // must never reach anyone's inbox or phone, so its credentials are blanked
+  // and its push module pointed at nothing.
+  GMAIL_USER: "",
+  GMAIL_APP_PASS: "",
+  PGHOST: "",
+  NOVA_PUSH_PATH: path.join(DATA, "no-push.cjs"),
 });
 
 // ------------------------------------------------------------------ fake IBKR
