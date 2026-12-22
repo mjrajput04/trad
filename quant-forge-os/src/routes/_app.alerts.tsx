@@ -308,7 +308,8 @@ function Alerts() {
             <Bell className="h-5 w-5 text-info" /> AI Stock Alerts
           </h1>
           <p className="text-sm text-muted-foreground">
-            Live stock setups, long and short — up to {data?.maxPerSide ?? 3} of each, with entry, target and stop. New setups 9:45 AM – 3:45 PM ET.
+            Swing setups, long and short — up to {data?.maxPerSide ?? 3} of each, held up to {data?.holdSessions ?? 12} sessions, with entry, target and stop.
+            BUY only while SPY is in an uptrend, SELL only in a downtrend. New setups 9:45 AM – 3:45 PM ET.
           </p>
         </div>
         {data && (
@@ -320,10 +321,10 @@ function Alerts() {
             {/* Hidden until the engine has measured SPY (checkedAt null right after a restart). */}
             {data.regime && data.regime.checkedAt !== null && (
               <span
-                className={`rounded-full px-2.5 py-1 font-medium ${data.regime.strong ? "bg-bull/15 text-bull" : data.regime.ok ? "bg-warn/15 text-warn" : "bg-bear/15 text-bear"}`}
-                title="SPY vs its 20/50-day EMAs. Shown for context — it no longer blocks alerts: in the 550-day backtest the gate cut both-sides results from PF 1.30 / 9.1 trades a month to PF 1.12 / 3.9."
+                className={`rounded-full px-2.5 py-1 font-medium ${data.regime.strong ? "bg-bull/15 text-bull" : data.regime.strongDown ? "bg-bear/15 text-bear" : "bg-warn/15 text-warn"}`}
+                title="SPY vs its 20/50-day EMAs on completed daily bars. It gates new alerts: BUY setups only in a strong uptrend (close and EMA20 above EMA50), SELL setups only in the mirror downtrend, none while mixed. Chosen by a 12-year walk-forward (Dec 2026)."
               >
-                SPY {data.regime.strong ? "uptrend" : data.regime.ok ? "mixed" : "downtrend"}
+                SPY {data.regime.strong ? "uptrend · BUY on" : data.regime.strongDown ? "downtrend · SELL on" : "mixed · no new setups"}
               </span>
             )}
             {data.issuing === false && (
@@ -450,7 +451,9 @@ function Alerts() {
               <div className="rounded-2xl glass p-8 text-center text-muted-foreground text-sm">
                 {data?.issuing === false
                   ? "No open setups. New long and short setups are issued 9:45 AM – 3:45 PM ET, US market days."
-                  : "No strong setups right now. Quality over quantity — new long and short setups appear as soon as they qualify."}
+                  : data?.regime && data.regime.checkedAt && data.mode === "daily-swing" && !data.regime.strong && !data.regime.strongDown
+                    ? "SPY is mixed (neither a clear uptrend nor downtrend), so no new BUY or SELL setups are issued until it trends. This is the rule the 12-year backtest chose — not a fault."
+                    : "No strong setups right now. Quality over quantity — new long and short setups appear as soon as they qualify."}
               </div>
             ) : (
               <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">

@@ -74,11 +74,16 @@ export interface TsAlertsResponse {
   alerts: TsAlert[];
   closed: TsAlert[];
   /**
-   * SPY regime the engine reports for display only (close > EMA50 = ok, and
-   * EMA20 > EMA50 = strong). It no longer gates alerts. Optional: older engine
-   * builds do not send it; coordinate the field name with the server-side spec.
+   * SPY regime on completed daily bars (close > EMA50 = ok; strong = also EMA20 >
+   * EMA50; strongDown = the mirror). Engines from 2026-12-22 (mode "daily-swing")
+   * gate on it: LONG only when strong, SHORT only when strongDown, nothing while
+   * mixed. Optional: older engine builds do not send it.
    */
   regime?: { ok: boolean; strong: boolean; strongDown?: boolean; checkedAt?: string | null };
+  /** "daily-swing" from 2026-12-22: completed daily bars, positions held up to holdSessions sessions. */
+  mode?: string;
+  holdSessions?: number;
+  regimeGate?: { long: string; short: string };
   /**
    * Whether the engine is issuing NEW alerts right now. It issues only inside
    * `issueWindow` ("09:45-15:45 ET"); open alerts are managed all session.
