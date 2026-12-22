@@ -147,7 +147,7 @@ function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<R
         </div>
       </div>
 
-      <AutoTrader auto={st.auto} mode={st.mode} />
+      <AutoTrader auto={st.auto} />
 
       {st.auto.enabled && !st.auto.paper && (
         <div className="rounded-xl border border-bear/40 bg-bear/10 px-4 py-2.5 text-xs text-bear font-medium flex items-center gap-2">
@@ -597,7 +597,7 @@ function TrackRecord({ history }: { history: Awaited<ReturnType<typeof getEngine
 // capped profit and an uncapped loss is a specific choice, and someone glancing
 // at a green "ARMED" pill should still be able to see what it costs when it is
 // wrong. See the AUTO block in nova-engine.cjs.
-function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
+function AutoTrader({ auto }: { auto: AutoStatus }) {
   const qc = useQueryClient();
   const [armOpen, setArmOpen] = useState(false);
   const [typed, setTyped] = useState("");
@@ -748,7 +748,12 @@ function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
                   NO STOP LOSS. A losing trade is held until it recovers — days, weeks or months —
                   and blocks every new trade while it does.
                 </li>
-                {mode === "live" && <li className="text-bear">Mode is LIVE: real orders with real money.</li>}
+                {!auto.paper && (
+                  <li className="text-bear">
+                    This sends REAL orders with REAL money as soon as a setup qualifies.
+                    There is no second switch behind this one.
+                  </li>
+                )}
               </ul>
             </DialogDescription>
           </DialogHeader>
