@@ -9,8 +9,10 @@ import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
 import { fmtMoney } from "@/lib/market-data";
 import {
-  closeEnginePosition, getEngineHistory, getEngineStatus, killEngine, setEngineConfig, setEngineMode,
-  type EngineCandidate, type EngineConfig, type EngineMode, type EnginePosition, type EngineStatus,
+  closeEngineAuto, closeEnginePosition, getEngineHistory, getEngineStatus, killEngine,
+  setEngineAuto, setEngineConfig, setEngineMode,
+  type AutoStatus, type EngineCandidate, type EngineConfig, type EngineMode,
+  type EnginePosition, type EngineStatus,
 } from "@/lib/api/engine";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -161,6 +163,8 @@ function EngineDashboard({ st, history }: { st: EngineStatus; history: Awaited<R
           </button>
         </div>
       </div>
+
+      <AutoTrader auto={st.auto} mode={st.mode} />
 
       {st.mode === "live" && (
         <div className="rounded-xl border border-bear/40 bg-bear/10 px-4 py-2.5 text-xs text-bear font-medium flex items-center gap-2">
@@ -687,5 +691,152 @@ function ArmLiveDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Auto-trader — one position at a time, held until +$target, NO stop loss
+// ---------------------------------------------------------------------------
+//
+// The panel states the downside in plain words on purpose. A trade with a
+// capped profit and an uncapped loss is a specific choice, and someone glancing
+// at a green "ARMED" pill should still be able to see what it costs when it is
+// wrong. See the AUTO block in nova-engine.cjs.
+function AutoTrader({ auto, mode }: { auto: AutoStatus; mode: EngineMode }) {
+  const qc = useQueryClient();
+  const [armOpen, setArmOpen] = useState(false);
+  const [typed, setTyped] = useState("");
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ["engine-status"] });
+  const arm = useMutation({
+    mutationFn: (on: boolean) => setEngineAuto(on, on ? "AUTO" : undefined),
+    onSuccess: (_d, on) => { refresh(); setArmOpen(false); setTyped(""); toast.success(on ? "Auto-trader armed" : "Auto-trader off"); },
+    onError: (e: Error) => toast.error(e.message),
+  });
+  const closeNow = useMutation({
+    mutationFn: closeEngineAuto,
+    onSuccess: () => { refresh(); toast.success("Position closed"); },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const p = auto.position;
+  const busy = arm.isPending || closeNow.isPending;
+
+  return (
+    <div className="rounded-2xl glass p-4 space-y-3">
+      <div className="flex items-center gap-3">
+        <span className={cn("h-2 w-2 rounded-full", auto.enabled ? "bg-bull animate-pulse" : "bg-muted-foreground")} />
+        <div className="flex-1">
+          <div className="text-sm font-semibold">
+            Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
+          </div>
+          <div className="text-[11px] text-muted-foreground">
+            ${fmtMoney(auto.notionalUsd)} per trade · sells at +${fmtMoney(auto.targetUsd)} · one at a time · no stop loss
+          </div>
+        </div>
+        <button
+          onClick={() => (auto.enabled ? arm.mutate(false) : setArmOpen(true))}
+          disabled={busy}
+          className={cn(
+            "inline-flex items-center gap-1.5 h-9 px-3 rounded-lg text-xs font-semibold transition disabled:opacity-60",
+            auto.enabled ? "bg-bear/15 text-bear hover:bg-bear/25" : "bg-bull/15 text-bull hover:bg-bull/25",
+          )}
+        >
+          {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
+          {auto.enabled ? "Turn off" : "Arm"}
+        </button>
+      </div>
+
+      {auto.disarmedOnBoot && (
+        <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn">
+          The engine restarted, so the auto-trader was disarmed. Any open position is still managed.
+        </div>
+      )}
+
+      {p ? (
+        <div className="rounded-xl hairline p-3 space-y-2">
+          <div className="flex items-center gap-2">
+            <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-bold", p.dir > 0 ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear")}>
+              {p.dir > 0 ? "LONG" : "SHORT"}
+            </span>
+            <span className="font-semibold">{p.symbol}</span>
+            <span className="text-[11px] text-muted-foreground">
+              {p.qty} sh · ${fmtMoney(p.notional)} · held {p.heldDays ? `${p.heldDays}d` : "today"}
+              {p.kind === "paper" && " · PAPER"}
+            </span>
+            <span className={cn("ml-auto num font-semibold", p.pnl >= 0 ? "text-bull" : "text-bear")}>
+              {p.pnl >= 0 ? "+" : "−"}${fmtMoney(Math.abs(p.pnl))}
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-2 text-[11px]">
+            <div><div className="text-muted-foreground">Entry</div><div className="num">${fmtMoney(p.entry ?? p.ref)}</div></div>
+            <div><div className="text-muted-foreground">Last</div><div className="num">${fmtMoney(p.last)}</div></div>
+            <div><div className="text-muted-foreground">Target</div><div className="num text-bull">${fmtMoney(p.target)}</div></div>
+            <div><div className="text-muted-foreground">Stop</div><div className="num text-bear">NONE</div></div>
+          </div>
+          {p.pnl < 0 && (
+            <div className="text-[11px] text-bear">
+              Down {Math.abs(p.downPct ?? 0).toFixed(1)}%. There is no stop — this is held until ${fmtMoney(p.target)},
+              and no new trade can open until it closes.
+            </div>
+          )}
+          <button
+            onClick={() => { if (window.confirm(`Close ${p.symbol} at market now?`)) closeNow.mutate(); }}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-bear/15 text-bear hover:bg-bear/25 text-[11px] font-semibold transition disabled:opacity-60"
+          >
+            <X className="h-3 w-3" /> Close now at market
+          </button>
+        </div>
+      ) : (
+        <div className="text-[11px] text-muted-foreground">
+          Flat. {auto.enabled ? "The next qualifying 09:45 setup opens a trade automatically." : "Nothing will open while this is off."}
+        </div>
+      )}
+
+      {auto.trades > 0 && (
+        <div className="text-[11px] text-muted-foreground">
+          {auto.trades} closed · {auto.wins}W / {auto.losses}L ·
+          <span className={auto.realized >= 0 ? "text-bull" : "text-bear"}>
+            {" "}{auto.realized >= 0 ? "+" : "−"}${fmtMoney(Math.abs(auto.realized))}
+          </span>
+        </div>
+      )}
+
+      <Dialog open={armOpen} onOpenChange={setArmOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Arm the auto-trader?</DialogTitle>
+            <DialogDescription asChild>
+              <ul className="list-disc pl-4 space-y-1 text-xs">
+                <li>${fmtMoney(auto.notionalUsd)} per trade, one position at a time.</li>
+                <li className="text-bull">Sells automatically at +${fmtMoney(auto.targetUsd)}.</li>
+                <li className="text-bear">
+                  NO STOP LOSS. A losing trade is held until it recovers — days, weeks or months —
+                  and blocks every new trade while it does.
+                </li>
+                {mode === "live" && <li className="text-bear">Mode is LIVE: real orders with real money.</li>}
+              </ul>
+            </DialogDescription>
+          </DialogHeader>
+          <input
+            value={typed}
+            onChange={(e) => setTyped(e.target.value.toUpperCase())}
+            placeholder="Type AUTO to confirm"
+            className="w-full h-10 rounded-lg bg-surface-2 hairline px-3 text-sm num"
+          />
+          <DialogFooter>
+            <button onClick={() => setArmOpen(false)} className="h-9 px-3 rounded-lg text-xs text-muted-foreground">Cancel</button>
+            <button
+              onClick={() => arm.mutate(true)}
+              disabled={typed !== "AUTO" || arm.isPending}
+              className="h-9 px-3 rounded-lg bg-bear/15 text-bear text-xs font-semibold disabled:opacity-40"
+            >
+              Arm
+            </button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 }

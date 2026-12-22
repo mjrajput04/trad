@@ -3,10 +3,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'api/config.dart';
+
 import 'screens/alerts_screen.dart';
 import 'screens/analysis_screen.dart';
 import 'screens/auth_screen.dart';
 import 'screens/broker_screen.dart';
+import 'screens/engine_screen.dart';
 import 'screens/fno_screen.dart';
 import 'screens/history_screen.dart';
 import 'screens/options_screen.dart';
@@ -114,6 +117,19 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/settings',
             pageBuilder: (_, s) => _fade(s, const SettingsScreen()),
+          ),
+          // The auto-trader arms real, unstopped positions. Only the control
+          // account reaches it: this redirect, the nav entry that is not drawn
+          // for anyone else, and the engine rejecting a token that is not that
+          // account — three locks, because losing one should not open it.
+          GoRoute(
+            path: '/engine',
+            redirect: (_, __) {
+              final email =
+                  Supabase.instance.client.auth.currentUser?.email?.toLowerCase();
+              return email == ApiConfig.controlEmail.toLowerCase() ? null : '/alerts';
+            },
+            pageBuilder: (_, s) => _fade(s, const EngineScreen()),
           ),
           GoRoute(
             path: '/search',

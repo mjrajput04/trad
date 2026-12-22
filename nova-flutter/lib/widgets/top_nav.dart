@@ -37,6 +37,10 @@ const navDestinations = <NavDest>[
   NavDest('/scanner', 'Scanner', Icons.radar_outlined),
 ];
 
+/// The auto-trader tab, shown only to the control account. Kept out of
+/// [navDestinations] so no other session can even see that it exists.
+const _autoDest = NavDest('/engine', 'Auto', Icons.smart_toy_outlined);
+
 class TopNav extends ConsumerStatefulWidget {
   const TopNav({super.key});
 
@@ -110,7 +114,10 @@ class _TopNavState extends ConsumerState<TopNav> {
       _ => true,
     };
 
-    final activeIndex = navDestinations.indexWhere(
+    final dests = ref.watch(isControlProvider)
+        ? const [...navDestinations, _autoDest]
+        : navDestinations;
+    final activeIndex = dests.indexWhere(
       (d) => path == d.path || (d.path == '/alerts' && path == '/'),
     );
     if (activeIndex >= 0) {
@@ -202,10 +209,10 @@ class _TopNavState extends ConsumerState<TopNav> {
                     controller: _stripCtl,
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    itemCount: navDestinations.length,
+                    itemCount: dests.length,
                     separatorBuilder: (_, __) => const SizedBox(width: 2),
                     itemBuilder: (context, i) {
-                      final d = navDestinations[i];
+                      final d = dests[i];
                       final active =
                           path == d.path || (d.path == '/alerts' && path == '/');
                       return _NavItem(dest: d, active: active, onTap: () => context.go(d.path));

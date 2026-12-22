@@ -56,10 +56,54 @@ export interface EnginePosition {
   last: number;
 }
 
+/** The no-stop auto-trader: one position at a time, held until the target. */
+export interface AutoPosition {
+  id: string;
+  kind: "paper" | "live";
+  symbol: string;
+  conid: number;
+  dir: 1 | -1;
+  qty: number;
+  entry: number | null;
+  exit: number | null;
+  ref: number;
+  target: number;
+  targetUsd: number;
+  /** Always null. This mode never places a stop — see nova-engine.cjs AUTO. */
+  stop: null;
+  notional: number;
+  status: "pending" | "open" | "closed";
+  opened: number;
+  closed: number | null;
+  why: string;
+  pnl: number;
+  last: number;
+  heldDays?: number;
+  downPct?: number;
+}
+
+export interface AutoStatus {
+  enabled: boolean;
+  disarmedOnBoot: boolean;
+  notionalUsd: number;
+  targetUsd: number;
+  longOnly: boolean;
+  reentryMinutes: number;
+  stopLoss: null;
+  flat: boolean;
+  position: AutoPosition | null;
+  closed: AutoPosition[];
+  trades: number;
+  wins: number;
+  losses: number;
+  realized: number;
+}
+
 export interface EngineStatus {
   now: number;
   mode: EngineMode;
   config: EngineConfig;
+  auto: AutoStatus;
   gateway: { authenticated: boolean; ok: boolean; checked: number; account: string | null };
   day: {
     key: string;
@@ -114,4 +158,11 @@ export const setEngineMode = (mode: EngineMode, confirm?: string) =>
   engineFetch<EngineStatus>("/mode", { mode, confirm });
 export const setEngineConfig = (cfg: Partial<EngineConfig>) => engineFetch<EngineStatus>("/config", cfg);
 export const killEngine = () => engineFetch<EngineStatus>("/kill", {});
+
+/** Arm or disarm the auto-trader. Arming requires confirm: "AUTO". */
+export const setEngineAuto = (enabled: boolean, confirm?: string) =>
+  engineFetch<EngineStatus>("/auto", { enabled, confirm });
+
+/** Close the auto position at market — with no stop, the only exit from a loser. */
+export const closeEngineAuto = () => engineFetch<EngineStatus>("/auto/close", {});
 export const closeEnginePosition = (id: string) => engineFetch<EngineStatus>("/close", { id });

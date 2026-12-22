@@ -1,0 +1,265 @@
+import 'package:dio/dio.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'config.dart';
+
+/// Client for the server-side NOVA Engine — a port of lib/api/engine.ts.
+///
+/// nginx exposes it at nassphx.com/engine-api/. Every route but /health needs
+/// a Supabase access token belonging to the control account; the engine checks
+/// that itself, so hiding the page is not the only lock.
+class EngineApi {
+  EngineApi._();
+
+  static final _dio = Dio(BaseOptions(
+    baseUrl: '${ApiConfig.site}/engine-api',
+    connectTimeout: const Duration(seconds: 12),
+    receiveTimeout: const Duration(seconds: 20),
+    validateStatus: (_) => true,
+  ));
+
+  static Future<Map<String, dynamic>> _call(String path, [Object? body]) async {
+    final token = Supabase.instance.client.auth.currentSession?.accessToken;
+    if (token == null) throw EngineException('Not signed in');
+    final res = await _dio.request<dynamic>(
+      path,
+      data: body,
+      options: Options(
+        method: body == null ? 'GET' : 'POST',
+        headers: {'Authorization': 'Bearer $token'},
+      ),
+    );
+    final data = res.data;
+    final map = data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
+    if (res.statusCode == null || res.statusCode! >= 400) {
+      throw EngineException(
+        (map['error'] ?? 'Engine request failed (${res.statusCode})').toString(),
+      );
+    }
+    return map;
+  }
+
+  static Future<EngineStatus> status() async =>
+      EngineStatus.fromJson(await _call('/status'));
+
+  /// Arm or disarm the no-stop auto-trader. Arming needs confirm: 'AUTO'.
+  static Future<EngineStatus> setAuto(bool enabled, {String? confirm}) async =>
+      EngineStatus.fromJson(
+        await _call('/auto', {'enabled': enabled, if (confirm != null) 'confirm': confirm}),
+      );
+
+  /// Close the auto position at market. With no stop loss this is the only
+  /// exit a losing trade has.
+  static Future<EngineStatus> closeAuto() async =>
+      EngineStatus.fromJson(await _call('/auto/close', const {}));
+
+  static Future<EngineStatus> setMode(String mode, {String? confirm}) async =>
+      EngineStatus.fromJson(
+        await _call('/mode', {'mode': mode, if (confirm != null) 'confirm': confirm}),
+      );
+
+  static Future<EngineStatus> setConfig(Map<String, dynamic> cfg) async =>
+      EngineStatus.fromJson(await _call('/config', cfg));
+
+  static Future<EngineStatus> kill() async =>
+      EngineStatus.fromJson(await _call('/kill', const {}));
+}
+
+class EngineException implements Exception {
+  final String message;
+  EngineException(this.message);
+  @override
+  String toString() => message;
+}
+
+double _num(dynamic v) =>
+    v is num ? v.toDouble() : double.tryParse('${v ?? ''}') ?? 0;
+int _int(dynamic v) => _num(v).toInt();
+
+/// The auto position: one at a time, no stop, held until the target fills.
+class AutoPosition {
+  final String id, symbol, kind, why;
+  final int conid, qty, dir;
+  final double? entry;
+  final double? exit;
+  final double ref, target, last, pnl, notional, targetUsd;
+  final String status;
+  final int opened, heldDays;
+  final double downPct;
+
+  const AutoPosition({
+    required this.id,
+    required this.symbol,
+    required this.kind,
+    required this.why,
+    required this.conid,
+    required this.qty,
+    required this.dir,
+    required this.entry,
+    required this.exit,
+    required this.ref,
+    required this.target,
+    required this.last,
+    required this.pnl,
+    required this.notional,
+    required this.targetUsd,
+    required this.status,
+    required this.opened,
+    required this.heldDays,
+    required this.downPct,
+  });
+
+  factory AutoPosition.fromJson(Map<String, dynamic> j) => AutoPosition(
+        id: (j['id'] ?? '').toString(),
+        symbol: (j['symbol'] ?? '').toString(),
+        kind: (j['kind'] ?? 'paper').toString(),
+        why: (j['why'] ?? '').toString(),
+        conid: _int(j['conid']),
+        qty: _int(j['qty']),
+        dir: _int(j['dir']) >= 0 ? 1 : -1,
+        entry: j['entry'] == null ? null : _num(j['entry']),
+        exit: j['exit'] == null ? null : _num(j['exit']),
+        ref: _num(j['ref']),
+        target: _num(j['target']),
+        last: _num(j['last']),
+        pnl: _num(j['pnl']),
+        notional: _num(j['notional']),
+        targetUsd: _num(j['targetUsd']),
+        status: (j['status'] ?? '').toString(),
+        opened: _int(j['opened']),
+        heldDays: _int(j['heldDays']),
+        downPct: _num(j['downPct']),
+      );
+
+  bool get isLong => dir > 0;
+  bool get isOpen => status == 'open' || status == 'pending';
+
+  /// How far the price still has to travel to reach the target, in percent.
+  double get toTargetPct {
+    final from = entry ?? ref;
+    if (from <= 0) return 0;
+    return (target / from - 1) * 100 * dir;
+  }
+}
+
+/// Everything the Engine page shows about the auto-trader.
+class AutoStatus {
+  final bool enabled, flat, longOnly, disarmedOnBoot;
+  final double notionalUsd, targetUsd, realized;
+  final int reentryMinutes, trades, wins, losses;
+  final AutoPosition? position;
+  final List<AutoPosition> closed;
+
+  const AutoStatus({
+    required this.enabled,
+    required this.flat,
+    required this.longOnly,
+    required this.disarmedOnBoot,
+    required this.notionalUsd,
+    required this.targetUsd,
+    required this.realized,
+    required this.reentryMinutes,
+    required this.trades,
+    required this.wins,
+    required this.losses,
+    required this.position,
+    required this.closed,
+  });
+
+  static const empty = AutoStatus(
+    enabled: false,
+    flat: true,
+    longOnly: true,
+    disarmedOnBoot: false,
+    notionalUsd: 12000,
+    targetUsd: 75,
+    realized: 0,
+    reentryMinutes: 0,
+    trades: 0,
+    wins: 0,
+    losses: 0,
+    position: null,
+    closed: [],
+  );
+
+  factory AutoStatus.fromJson(Map<String, dynamic> j) => AutoStatus(
+        enabled: j['enabled'] == true,
+        flat: j['flat'] != false,
+        longOnly: j['longOnly'] != false,
+        disarmedOnBoot: j['disarmedOnBoot'] == true,
+        notionalUsd: _num(j['notionalUsd']),
+        targetUsd: _num(j['targetUsd']),
+        realized: _num(j['realized']),
+        reentryMinutes: _int(j['reentryMinutes']),
+        trades: _int(j['trades']),
+        wins: _int(j['wins']),
+        losses: _int(j['losses']),
+        position: j['position'] is Map
+            ? AutoPosition.fromJson(Map<String, dynamic>.from(j['position'] as Map))
+            : null,
+        closed: ((j['closed'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => AutoPosition.fromJson(Map<String, dynamic>.from(e)))
+            .toList(growable: false),
+      );
+
+  /// The engine never sets a stop in auto mode. Stated as a value rather than
+  /// assumed, so the UI can say it out loud instead of showing a blank.
+  bool get hasStopLoss => false;
+
+  double get hitRate => trades == 0 ? 0 : wins / trades * 100;
+}
+
+class EngineStatus {
+  final String mode;
+  final String phase, dayKey;
+  final bool gatewayAuthenticated;
+  final String? account;
+  final int universe;
+  final double realized, unrealized;
+  final AutoStatus auto;
+  final List<({int t, String level, String msg})> log;
+
+  const EngineStatus({
+    required this.mode,
+    required this.phase,
+    required this.dayKey,
+    required this.gatewayAuthenticated,
+    required this.account,
+    required this.universe,
+    required this.realized,
+    required this.unrealized,
+    required this.auto,
+    required this.log,
+  });
+
+  factory EngineStatus.fromJson(Map<String, dynamic> j) {
+    final day = j['day'] is Map ? Map<String, dynamic>.from(j['day'] as Map) : const {};
+    final gw = j['gateway'] is Map
+        ? Map<String, dynamic>.from(j['gateway'] as Map)
+        : const <String, dynamic>{};
+    return EngineStatus(
+      mode: (j['mode'] ?? 'off').toString(),
+      phase: (day['phase'] ?? '—').toString(),
+      dayKey: (day['key'] ?? '').toString(),
+      gatewayAuthenticated: gw['authenticated'] == true,
+      account: gw['account']?.toString(),
+      universe: _int(day['universe']),
+      realized: _num(day['realized']),
+      unrealized: _num(day['unrealized']),
+      auto: j['auto'] is Map
+          ? AutoStatus.fromJson(Map<String, dynamic>.from(j['auto'] as Map))
+          : AutoStatus.empty,
+      log: ((j['log'] as List?) ?? const [])
+          .whereType<Map>()
+          .map((e) => (
+                t: _int(e['t']),
+                level: (e['level'] ?? 'info').toString(),
+                msg: (e['msg'] ?? '').toString(),
+              ))
+          .toList(growable: false),
+    );
+  }
+
+  bool get isLive => mode == 'live';
+}

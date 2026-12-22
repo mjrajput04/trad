@@ -56,10 +56,20 @@ const DEFAULT_CONFIG = {
   minGapPct: 1,         // opening gap, % (same sign as the trade)
   minPrice: 5,
   minAtr: 0.5,
+
+  // ---- AUTO mode (see the AUTO block further down) ----
+  autoEnabled: false,       // the on/off switch the control account owns
+  autoNotionalUsd: 12000,   // fixed $ per trade — there is no stop to size from
+  autoTargetUsd: 75,        // $ profit taken, then flat again
+  autoLongOnly: true,       // see autoDecide(): a naked short held forever is unbounded
+  autoReentryMinutes: 0,    // 0 = one entry per day at 09:45. >0 = rescan that often while flat
+  autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
 };
 const LIMITS = {
   riskUsd: [10, 500], targetUsd: [5, 500], topN: [1, 10], maxNotional: [500, 50000],
   dailyLossLimit: [20, 3000], minRv: [1, 10], minGapPct: [0, 20], minPrice: [1, 1000], minAtr: [0, 20],
+  autoNotionalUsd: [500, 50000], autoTargetUsd: [10, 500], autoReentryMinutes: [0, 240],
+  autoWarnPct: [1, 50],
 };
 const ENTRY_MIN = 9 * 60 + 45;   // 09:45 ET decision
 const ENTRY_LAST_MIN = ENTRY_MIN + 3; // give up on today's entries after 09:48
@@ -72,14 +82,28 @@ const state = {
   mode: "paper", // first boot paper-trades; LIVE is only ever armed by hand
   config: { ...DEFAULT_CONFIG },
   day: null,
+  // AUTO lives OUTSIDE state.day on purpose. Its position is held until the
+  // target fills, which may be weeks — a day-scoped array would lose it at the
+  // next rollover, and flattenAll() would close it at 15:55.
+  auto: { position: null, closed: [], lastEntryKey: null, lastScanAt: 0, warnedAt: 0 },
   log: [],
 };
 try {
   const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
-  Object.assign(state, s, { config: { ...DEFAULT_CONFIG, ...(s.config || {}) } });
+  Object.assign(state, s, {
+    config: { ...DEFAULT_CONFIG, ...(s.config || {}) },
+    auto: { position: null, closed: [], lastEntryKey: null, lastScanAt: 0, warnedAt: 0, ...(s.auto || {}) },
+  });
 } catch (_) {}
 // Never come back up in LIVE after a crash/restart — a human re-arms it.
 if (state.mode === "live") state.mode = "paper";
+// ...and never come back up ARMED. The auto-trader opens real positions that
+// nothing will close automatically at a loss, so a restart must not silently
+// resume hunting for a new one. The open position is kept and still managed.
+if (state.config.autoEnabled) {
+  state.config.autoEnabled = false;
+  state.autoDisarmedOnBoot = true;
+}
 
 let saveTimer = null;
 function save() {
@@ -748,6 +772,266 @@ async function flattenAll(why) {
   save();
 }
 
+// ===========================================================================
+// AUTO — one position at a time, held until +$autoTargetUsd, NO stop loss
+// ===========================================================================
+//
+// This is a different trade from the intraday one above, and deliberately so.
+// What it does, and what that means:
+//
+//   size      autoNotionalUsd / price. There is no stop, so there is no stop
+//             distance to size from. Risk per trade is the WHOLE notional.
+//   entry     the same 09:45 setup the intraday engine uses (gap, own first
+//             15 minutes and SPY's first 15 minutes all agreeing) because that
+//             is the only entry in this codebase with lab evidence behind it.
+//             autoReentryMinutes > 0 also rescans while flat.
+//   exit      a GTC limit at entry + autoTargetUsd/qty. That is the ONLY exit
+//             the engine places. No stop, no end-of-day flatten, no time stop.
+//   held      until that limit fills — the same session, or months later.
+//
+// The arithmetic to keep in mind: the win is capped at autoTargetUsd and the
+// loss is not capped at all, so the break-even hit rate is high. At $12k
+// notional and a $75 target, a 3% adverse move costs ~$360, which five winners
+// pay for. Someone asked for this knowingly; it is written down here so the
+// next person to read the file does not think it was an oversight.
+//
+// One position at a time also means an underwater trade blocks every future
+// trade. underwater() pushes and mails a warning so that is never a surprise.
+
+const notify = require("./engine-notify.cjs");
+
+function autoFlat() {
+  return !state.auto.position || state.auto.position.status === "closed";
+}
+
+/** Is the auto-trader allowed to open something right now? */
+function autoArmed(t) {
+  const cfg = state.config;
+  if (!cfg.autoEnabled) return false;
+  if (state.mode === "off") return false;
+  if (!autoFlat()) return false;                 // one at a time, always
+  if (!isTradingDay(t)) return false;
+  if (t.min < ENTRY_MIN || t.min >= flatMinFor(t.key)) return false;
+  return true;
+}
+
+/**
+ * Open the auto position from today's qualified candidates.
+ *
+ * Shorts are refused unless autoLongOnly is turned off. A long held forever
+ * can at worst go to zero; a naked short held forever has no upper bound, and
+ * a squeeze plus a margin call force-liquidates at the worst possible price —
+ * which is a stop loss, just one chosen by the broker instead of by you.
+ */
+async function autoDecide(t) {
+  const cfg = state.config;
+  const day = state.day;
+  if (!autoArmed(t)) return;
+  if (cfg.autoReentryMinutes <= 0 && state.auto.lastEntryKey === day.key) return;
+  if (cfg.autoReentryMinutes > 0 && Date.now() - state.auto.lastScanAt < cfg.autoReentryMinutes * 60000) return;
+  state.auto.lastScanAt = Date.now();
+
+  let picks = day.candidates
+    .filter((c) => c.status === "qualified" || c.status === "picked" || c.status === "entered")
+    .filter((c) => c.dir)
+    .sort((a, b) => b.rv - a.rv);
+  if (cfg.autoLongOnly) picks = picks.filter((c) => c.dir > 0);
+  const p = picks[0];
+  if (!p) return;
+
+  const q = (await snapshot([p.conid])).get(p.conid);
+  const ref = q ? (p.dir > 0 ? q.ask || q.last : q.bid || q.last) : 0;
+  if (!(ref > 0)) { log("warn", `auto ${p.symbol}: no live quote`); return; }
+
+  const qty = Math.floor(cfg.autoNotionalUsd / ref);
+  if (qty < 1) { log("warn", `auto ${p.symbol}: $${cfg.autoNotionalUsd} buys < 1 share at ${ref}`); return; }
+  const target = round2(ref + p.dir * Math.max(0.01, cfg.autoTargetUsd / qty));
+
+  const pos = {
+    id: `auto-${day.key.replace(/-/g, "")}-${p.symbol}-${Date.now() % 100000}`,
+    kind: state.mode === "live" ? "live" : "paper",
+    symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
+    entry: null, ref: round2(ref), target, targetUsd: cfg.autoTargetUsd,
+    stop: null,                       // there is no stop. Deliberately null, not 0.
+    notional: round2(qty * ref),
+    status: "pending", opened: Date.now(), openedKey: day.key,
+    closed: null, exit: null, why: "", pnl: 0, last: ref, orders: {},
+  };
+  state.auto.position = pos;
+  state.auto.lastEntryKey = day.key;
+
+  if (pos.kind === "paper") {
+    pos.entry = round2(ref + p.dir * 0.01);
+    pos.status = "open";
+  } else {
+    try {
+      await autoPlace(pos);
+    } catch (e) {
+      pos.status = "closed";
+      pos.why = `submit error: ${e.message.slice(0, 60)}`;
+      pos.closed = Date.now();
+      state.auto.position = null;
+      log("error", `auto ${p.symbol} entry: ${e.message}`);
+      save();
+      return;
+    }
+  }
+  log("trade", `AUTO ${pos.kind.toUpperCase()} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} target ${target} (+$${cfg.autoTargetUsd}) NO STOP`);
+  notify.entered(pos);
+  save();
+}
+
+/**
+ * Entry at market, take-profit GTC. Two orders, not three.
+ *
+ * The target is GTC, not DAY: a DAY limit expires at the close and the
+ * position would sit with no resting exit at all until the engine noticed.
+ */
+async function autoPlace(pos) {
+  if (!gwStatus.account) throw new Error("no IBKR account");
+  const acctId = gwStatus.account;
+  const side = pos.dir > 0 ? "BUY" : "SELL";
+  const close = pos.dir > 0 ? "SELL" : "BUY";
+  const cOID = `${pos.id}`.slice(0, 40);
+  pos.orders = { parent: cOID, tp: `${cOID}-tp` };
+  await submit([
+    { acctId, conid: pos.conid, cOID, orderType: "MKT", side, quantity: pos.qty, tif: "DAY" },
+    { acctId, conid: pos.conid, cOID: pos.orders.tp, parentId: cOID, orderType: "LMT", side: close, quantity: pos.qty, price: pos.target, tif: "GTC" },
+  ]);
+}
+
+/** Watch the open auto position: fills, P&L, and the underwater warning. */
+async function autoManage() {
+  const pos = state.auto.position;
+  if (!pos || pos.status === "closed") return;
+  const cfg = state.config;
+
+  const q = (await snapshot([pos.conid])).get(pos.conid);
+  if (q && q.last > 0) pos.last = q.last;
+
+  if (pos.kind === "paper") {
+    if (pos.status === "open" && q && q.last > 0) {
+      const bid = q.bid || q.last, ask = q.ask || q.last;
+      const hit = pos.dir > 0 ? bid >= pos.target : ask <= pos.target;
+      if (hit) return autoClosePos(pos, pos.target, "target");
+    }
+  } else {
+    const book = await liveOrders();
+    if (book) {
+      // Same lookup liveStep() uses: the parent by its own cOID, the exit by
+      // findChild, which falls back to matching conid/side/type when IBKR has
+      // dropped our order_ref.
+      const parent = book.get(pos.orders.parent);
+      if (parent) pos.orders.parentId = parent.orderId;
+      if (pos.status === "pending" && parent) {
+        if (parent.status === "Filled") {
+          pos.entry = num(parent.avgPrice) || pos.ref;
+          pos.status = "open";
+          log("trade", `AUTO ${pos.symbol} entry filled @ ${pos.entry}`);
+        } else if (["Cancelled", "Inactive"].includes(parent.status)) {
+          pos.status = "closed";
+          pos.why = `entry ${parent.status}`;
+          pos.closed = Date.now();
+          state.auto.position = null;
+          log("warn", `AUTO ${pos.symbol} entry ${parent.status}`);
+          save();
+          return;
+        }
+      }
+      const tp = findChild(book, pos, "tp");
+      if (tp) pos.orders.tpId = tp.orderId;
+      if (pos.status === "open" && tp && tp.status === "Filled") {
+        return autoClosePos(pos, num(tp.avgPrice) || pos.target, "target");
+      }
+      // The broker flattened it — a margin call, a hard-to-borrow recall, or
+      // someone closing it in TWS. Treat the position as gone rather than
+      // reporting a P&L for shares that are not there.
+      if (pos.status === "open") {
+        const live = await livePositionQty(pos.conid).catch(() => null);
+        if (live !== null && Math.abs(live) < 1) {
+          return autoClosePos(pos, pos.last, "closed at broker");
+        }
+      }
+    }
+  }
+
+  if (pos.status === "open" && pos.entry) {
+    pos.pnl = round2(pos.dir * (pos.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, pos.last, pos.dir));
+    const downPct = pos.dir * (pos.last / pos.entry - 1) * -100;
+    // Once a day at most, or a losing trade would push every single tick.
+    if (downPct >= cfg.autoWarnPct && Date.now() - (state.auto.warnedAt || 0) > 86400000) {
+      state.auto.warnedAt = Date.now();
+      log("warn", `AUTO ${pos.symbol} down ${downPct.toFixed(1)}% — no stop, blocking new trades`);
+      notify.underwater(pos, downPct);
+    }
+  }
+  save();
+}
+
+function autoClosePos(pos, px, why) {
+  pos.exit = round2(px);
+  pos.why = why;
+  pos.status = "closed";
+  pos.closed = Date.now();
+  pos.last = pos.exit;
+  pos.pnl = round2(pos.dir * (pos.exit - (pos.entry ?? pos.ref)) * pos.qty - costs(pos.qty, pos.entry ?? pos.ref, pos.exit, pos.dir));
+  state.auto.closed.unshift(pos);
+  state.auto.closed = state.auto.closed.slice(0, 200);
+  state.auto.position = null;
+  state.auto.warnedAt = 0;
+  log("trade", `AUTO ${pos.symbol} closed (${why}) @ ${pos.exit} → ${pos.pnl >= 0 ? "+" : "−"}$${Math.abs(pos.pnl).toFixed(2)}`);
+  notify.exited(pos);
+  save();
+}
+
+/** Close the auto position by hand — the only loss exit this design has. */
+async function autoCloseManual(why = "manual") {
+  const pos = state.auto.position;
+  if (!pos || pos.status === "closed") throw new Error("No open auto position");
+  if (pos.kind === "live") {
+    if (pos.orders.tp) await cancelOrder(pos.orders.tp).catch(() => {});
+    if (pos.orders.parent) await cancelOrder(pos.orders.parent).catch(() => {});
+    const qty = await livePositionQty(pos.conid).catch(() => pos.qty * pos.dir);
+    if (Math.abs(qty) >= 1) {
+      await submit([{
+        acctId: gwStatus.account, conid: pos.conid, orderType: "MKT",
+        side: qty > 0 ? "SELL" : "BUY", quantity: Math.abs(qty), tif: "DAY",
+      }]);
+    }
+  }
+  autoClosePos(pos, pos.last, why);
+  return pos;
+}
+
+function autoStatus() {
+  const pos = state.auto.position;
+  const cfg = state.config;
+  const closed = state.auto.closed;
+  const wins = closed.filter((p) => p.pnl > 0).length;
+  return {
+    enabled: !!cfg.autoEnabled,
+    disarmedOnBoot: !!state.autoDisarmedOnBoot,
+    notionalUsd: cfg.autoNotionalUsd,
+    targetUsd: cfg.autoTargetUsd,
+    longOnly: !!cfg.autoLongOnly,
+    reentryMinutes: cfg.autoReentryMinutes,
+    stopLoss: null,          // stated explicitly so no UI can imply one exists
+    flat: autoFlat(),
+    position: pos
+      ? {
+          ...pos,
+          heldDays: Math.max(0, Math.round((Date.now() - pos.opened) / 86400000)),
+          downPct: pos.entry ? round2(pos.dir * (pos.last / pos.entry - 1) * -100) : 0,
+        }
+      : null,
+    closed: closed.slice(0, 50),
+    trades: closed.length,
+    wins,
+    losses: closed.length - wins,
+    realized: round2(closed.reduce((a, p) => a + p.pnl, 0)),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Main clock
 // ---------------------------------------------------------------------------
@@ -766,6 +1050,12 @@ async function tick() {
       day.phase = "closed";
       return;
     }
+    // The auto position is managed on every tick of the session, in every
+    // phase. It is not part of day.positions, so the 15:55 flatten below
+    // never touches it — that is the whole point of this mode.
+    if (gwStatus.authenticated || state.auto.position?.kind === "paper") {
+      await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
+    }
     const flatMin = flatMinFor(t.key);
     if (t.min < 570) day.phase = "premarket";
     else if (t.min < SCAN_MIN) day.phase = "opening";
@@ -776,6 +1066,11 @@ async function tick() {
       day.phase = "deciding";
       if (!day.scanned && gwStatus.authenticated) await scan();
       if (day.scanned && gwStatus.authenticated) await decide();
+      // AUTO picks from the same qualified list, right after the intraday
+      // engine has built it — the one entry in this codebase with evidence.
+      if (day.decided && gwStatus.authenticated) {
+        await autoDecide(t).catch((e) => log("error", `autoDecide: ${e.message}`));
+      }
     } else if (t.min < flatMin) {
       if (!day.decided) {
         day.decided = true;
@@ -783,6 +1078,10 @@ async function tick() {
       }
       day.phase = day.halted ? "halted" : "managing";
       if (gwStatus.authenticated) await manage();
+      // Only fires when autoReentryMinutes > 0; otherwise one entry per day.
+      if (gwStatus.authenticated && state.config.autoReentryMinutes > 0) {
+        await autoDecide(t).catch((e) => log("error", `autoDecide: ${e.message}`));
+      }
     } else if (!day.flattened) {
       // Retried every tick until nothing is left open: brackets are DAY
       // orders, so a position that survives 16:00 would sit unprotected.
@@ -841,6 +1140,7 @@ function status() {
   const closed = day.positions.filter((p) => p.status === "closed");
   return {
     now: Date.now(), et: et(), mode: state.mode, config: state.config,
+    auto: autoStatus(),
     gateway: { authenticated: gwStatus.authenticated, ok: gwStatus.ok, checked: gwStatus.checked, account: gwStatus.account ? `${gwStatus.account.slice(0, 3)}…${gwStatus.account.slice(-3)}` : null },
     day: {
       key: day.key, phase: day.phase, scanned: day.scanned, decided: day.decided, halted: day.halted,
@@ -920,10 +1220,52 @@ const server = http.createServer(async (req, res) => {
       save();
       return send(200, status());
     }
+    // ---- AUTO: the one switch the control account flips from app or web ----
+    //
+    // Arming asks for confirmation the same way live mode does, because this
+    // opens real positions that NOTHING will close at a loss. Disarming is
+    // one tap with no ceremony: making someone type a word to stop a trading
+    // system is how you end up with a system that will not stop.
+    if (req.method === "POST" && p === "/auto") {
+      const b = await readBody(req);
+      const on = b.enabled === true;
+      if (on) {
+        if (b.confirm !== "AUTO") {
+          return send(400, { error: 'Type AUTO to arm the no-stop auto-trader' });
+        }
+        if (state.mode === "live") {
+          if (!(await checkGateway())) return send(409, { error: "IBKR session is not authenticated" });
+          if (!(await liveEquityOk())) return send(409, { error: `Net liquidation must be ≥ $${LIVE_MIN_EQUITY}` });
+        }
+      }
+      state.config.autoEnabled = on;
+      state.autoDisarmedOnBoot = false;
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · $${state.config.autoNotionalUsd}/trade · +$${state.config.autoTargetUsd} target · NO STOP LOSS` : ""}`);
+      save();
+      return send(200, status());
+    }
+    // Close the auto position by hand. With no stop this is the only way out
+    // of a loser, so it is a first-class route, not buried in /close.
+    if (req.method === "POST" && p === "/auto/close") {
+      try {
+        await autoCloseManual("manual");
+      } catch (e) {
+        return send(400, { error: e.message });
+      }
+      log("warn", `AUTO position closed by hand (${email})`);
+      return send(200, status());
+    }
     if (req.method === "POST" && p === "/kill") {
       state.mode = "off";
       log("warn", `KILL SWITCH by ${email} — flattening everything, engine OFF`);
       if (state.day) { state.day.halted = true; state.day.haltReason = "kill switch"; await flattenAll("kill switch"); }
+      // The auto position lives outside the day, so flattenAll cannot see it.
+      // A kill switch that left a naked no-stop position open would be a kill
+      // switch in name only.
+      state.config.autoEnabled = false;
+      if (state.auto.position && state.auto.position.status !== "closed") {
+        await autoCloseManual("kill switch").catch((e) => log("error", `auto kill: ${e.message}`));
+      }
       save();
       return send(200, status());
     }
