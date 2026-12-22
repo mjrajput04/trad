@@ -99,8 +99,29 @@ const DEFAULT_CONFIG = {
   autoBigTrailPct: 25,      // % of peak profit given back once past autoBigProfitUsd
 
   autoLongOnly: true,       // see autoDecide(): a naked short held forever is unbounded
-  autoReentryMinutes: 0,    // 0 = one entry per day at 09:45. >0 = rescan that often while flat
+  autoReentryMinutes: 5,    // how often to look for the next trade while flat. 0 = once a day
   autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
+
+  // ---- when AUTO may trade -------------------------------------------
+  //
+  // AUTO used to be allowed to open only between 09:45 and 15:55, because it
+  // picked from the opening-bell engine's list and that list did not exist
+  // outside those hours. It has its own scan now (autoScan), which works off
+  // live quotes rather than the opening range, so it can run whenever the
+  // market is open in any form. Pre-market is 04:00-09:30 ET and after-hours
+  // 16:00-20:00 ET; both are thinner and wider than the regular session,
+  // which is what autoMaxSpreadPct is for.
+  autoPremarket: true,
+  autoAfterHours: true,
+
+  // ---- what AUTO looks for -------------------------------------------
+  //
+  // One momentum rule, applied the same way in every session: a stock that is
+  // moving today, with a quote tight enough to get in and out of. Nothing here
+  // depends on the opening bell.
+  autoMinMovePct: 2,        // % from the previous close before a name is worth a look
+  autoMaxSpreadPct: 1,      // widest bid/ask, % of mid - pre-market spreads can be brutal
+  autoLimitSlipPct: 0.3,    // how far THROUGH the quote a marketable limit may reach
 };
 const LIMITS = {
   riskUsd: [10, 500], targetUsd: [5, 500], topN: [1, 10], maxNotional: [500, 50000],
@@ -110,6 +131,7 @@ const LIMITS = {
   autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
+  autoMinMovePct: [0.2, 30], autoMaxSpreadPct: [0.05, 5], autoLimitSlipPct: [0.05, 3],
 };
 const ENTRY_MIN = 9 * 60 + 45;   // 09:45 ET decision
 const ENTRY_LAST_MIN = ENTRY_MIN + 3; // give up on today's entries after 09:48
@@ -135,6 +157,17 @@ try {
     auto: { position: null, closed: [], lastEntryKey: null, lastScanAt: 0, warnedAt: 0, ...(s.auto || {}) },
   });
 } catch (_) {}
+// One-time move off the opening-bell settings. AUTO ran once a day at 09:45
+// because that was the only moment its candidate list existed; it scans for
+// itself now and is meant to look for the next trade as soon as it is flat.
+// Only the setting that pinned it to that one moment is touched.
+if (!state.config.autoSchemaV2) {
+  state.config.autoSchemaV2 = true;
+  if (!(state.config.autoReentryMinutes > 0)) {
+    state.config.autoReentryMinutes = DEFAULT_CONFIG.autoReentryMinutes;
+  }
+}
+
 // Never come back up in LIVE after a crash/restart — a human re-arms it.
 if (state.mode === "live") state.mode = "paper";
 // ...and never come back up ARMED. The auto-trader opens real positions that
@@ -189,6 +222,38 @@ const HOLIDAYS = new Set([
 const EARLY_CLOSE = new Set(["2026-11-27", "2026-12-24", "2027-11-26"]);
 const isTradingDay = (t) => !["Sat", "Sun"].includes(t.wd) && !HOLIDAYS.has(t.key);
 const flatMinFor = (key) => (EARLY_CLOSE.has(key) ? 12 * 60 + 55 : FLAT_MIN);
+
+// ---- the whole US session, not just the regular one ----------------------
+//
+// Pre-market runs 04:00-09:30 ET and after-hours 16:00-20:00; on an early-close
+// day the regular session ends at 13:00 and the late one at 17:00. The two
+// outside sessions are real trading, with one rule that is easy to forget:
+// a MKT order is REJECTED outside regular hours and a LMT is IGNORED unless it
+// carries outsideRTH. Every order AUTO sends outside 09:30-16:00 therefore
+// goes as a marketable limit with that flag — see autoPlace/autoCloseManual.
+const PRE_OPEN_MIN = 4 * 60;
+const RTH_OPEN_MIN = 9 * 60 + 30;
+const rthCloseMinFor = (key) => (EARLY_CLOSE.has(key) ? 13 * 60 : 16 * 60);
+const postCloseMinFor = (key) => (EARLY_CLOSE.has(key) ? 17 * 60 : 20 * 60);
+
+/** Which US session is running right now: "pre" | "rth" | "post" | null. */
+function sessionNow(t) {
+  if (!isTradingDay(t)) return null;
+  if (t.min < PRE_OPEN_MIN) return null;
+  if (t.min < RTH_OPEN_MIN) return "pre";
+  if (t.min < rthCloseMinFor(t.key)) return "rth";
+  if (t.min < postCloseMinFor(t.key)) return "post";
+  return null;
+}
+
+const SESSION_LABEL = { pre: "pre-market", rth: "regular hours", post: "after-hours" };
+
+/** When the next session opens, as "HH:MM ET", for the status payload. */
+function nextSessionAt(t) {
+  if (!isTradingDay(t) || t.min >= postCloseMinFor(t.key)) return "04:00";
+  if (t.min < PRE_OPEN_MIN) return "04:00";
+  return null; // something is open right now
+}
 
 // ---------------------------------------------------------------------------
 // Gateway access
@@ -336,6 +401,11 @@ function writeJournal(day) {
 // ---------------------------------------------------------------------------
 const ETF_RE = /\b(ETF|ETN|FUND|TRUST|PROSHARES|DIREXION|ISHARES|SPDR|INVESCO QQQ|LEVERAGED|INVERSE|ULTRA|BULL|BEAR|[0-9]X)\b/i;
 const SCANS = ["HIGH_OPEN_GAP", "LOW_OPEN_GAP", "TOP_PERC_GAIN", "TOP_PERC_LOSE", "HOT_BY_VOLUME", "MOST_ACTIVE"];
+// AUTO's net. The two GAP scanners are left out on purpose: a gap is a fact
+// about the opening auction, so they say nothing at 05:00 or at 18:00, which
+// are hours AUTO now trades. These four are about what is moving and being
+// traded, which means the same thing in every session.
+const AUTO_SCANS = ["TOP_PERC_GAIN", "TOP_PERC_LOSE", "HOT_BY_VOLUME", "MOST_ACTIVE"];
 
 let scanBusy = false;
 async function scan() {
@@ -967,6 +1037,20 @@ function autoLive() {
   return !state.config.autoPaper;
 }
 
+/**
+ * The session AUTO may open a trade in right now, or null.
+ *
+ * Pre-market and after-hours each have their own switch, so either can be
+ * turned off without touching the other or the regular session.
+ */
+function autoSession(t) {
+  const s = sessionNow(t);
+  if (!s) return null;
+  if (s === "pre" && !state.config.autoPremarket) return null;
+  if (s === "post" && !state.config.autoAfterHours) return null;
+  return s;
+}
+
 function autoArmed(t) {
   const cfg = state.config;
   if (!cfg.autoEnabled) return false;
@@ -976,9 +1060,104 @@ function autoArmed(t) {
   // for one decision — and a silent dead end when only one of them was set.
   // Arming AUTO is the whole decision, and the typed confirmation guards it.
   if (!autoFlat()) return false;                 // one at a time, always
-  if (!isTradingDay(t)) return false;
-  if (t.min < ENTRY_MIN || t.min >= flatMinFor(t.key)) return false;
-  return true;
+  // No 09:45 gate any more. AUTO brings its own candidates, so it is bound by
+  // nothing but whether a session is open and whether that session is enabled.
+  return !!autoSession(t);
+}
+
+// ---------------------------------------------------------------------------
+// AUTO's own scan — one momentum rule, every session
+// ---------------------------------------------------------------------------
+//
+// This replaces AUTO's old dependence on the opening-bell engine's candidate
+// list. That list was built from the first five-minute bar and the SPY's first
+// fifteen minutes, so it simply did not exist before 09:45 or after the close,
+// and AUTO inherited those hours whether or not they suited it.
+//
+// What it looks for is deliberately plain, because it has to mean the same
+// thing at 04:10 as at 15:10: a stock that is MOVING today, priced above the
+// penny range, with a two-sided quote tight enough to get into and out of.
+// That last test is what makes it safe outside regular hours — pre-market a
+// great many names show a last price and no real market behind it, and a
+// marketable limit into a $2-wide spread is how an account donates money.
+let autoScanBusy = false;
+let autoUniverse = { at: 0, rows: [] };
+
+/** The tradable universe, refreshed at most every few minutes (scanner pacing). */
+async function autoMovers() {
+  if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length) return autoUniverse.rows;
+  const cfg = state.config;
+  const uni = new Map();
+  for (const type of AUTO_SCANS) {
+    const r = await gw("/iserver/scanner/run", {
+      method: "POST",
+      retry: true,
+      body: {
+        instrument: "STK", location: "STK.US.MAJOR", type,
+        filter: [
+          { code: "priceAbove", value: cfg.minPrice },
+          { code: "avgVolumeAbove", value: 1000000 },
+          { code: "marketCapAbove1e6", value: 500 },
+        ],
+      },
+    }).catch((e) => { log("warn", `auto scanner ${type}: ${e.message}`); return null; });
+    for (const c of r?.contracts || []) {
+      const conid = Number(c.con_id || c.conidex);
+      if (!conid || c.sec_type !== "STK" || ETF_RE.test(c.company_name || "")) continue;
+      if (!uni.has(conid)) uni.set(conid, { conid, symbol: c.symbol, name: c.company_name || "" });
+    }
+    await sleep(1100); // scanner pacing: 1 req/s
+  }
+  if (uni.size) autoUniverse = { at: Date.now(), rows: [...uni.values()].slice(0, 120) };
+  return autoUniverse.rows;
+}
+
+/**
+ * Rank what is worth buying right now. Returns [] rather than throwing: a scan
+ * that cannot see the market must leave AUTO flat, not guess.
+ */
+async function autoScan(session) {
+  if (autoScanBusy) return [];
+  autoScanBusy = true;
+  const cfg = state.config;
+  try {
+    const movers = await autoMovers();
+    if (!movers.length) return [];
+    const snaps = await snapshot(movers.map((m) => m.conid));
+
+    const rows = [];
+    for (const m of movers) {
+      const q = snaps.get(m.conid);
+      if (!q || !(q.last > 0) || !(q.prevClose > 0)) continue;
+      if (q.last < cfg.minPrice) continue;
+      // A two-sided quote is required OUTSIDE regular hours and merely sane
+      // inside it: with no bid there is nothing to sell into later.
+      const twoSided = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
+      if (session !== "rth" && !twoSided) continue;
+      const mid = twoSided ? (q.bid + q.ask) / 2 : q.last;
+      const spreadPct = twoSided ? ((q.ask - q.bid) / mid) * 100 : 0;
+      if (twoSided && spreadPct > cfg.autoMaxSpreadPct) continue;
+      const chgPct = (q.last / q.prevClose - 1) * 100;
+      if (Math.abs(chgPct) < cfg.autoMinMovePct) continue;
+      rows.push({
+        conid: m.conid, symbol: m.symbol, name: m.name,
+        dir: chgPct > 0 ? 1 : -1,
+        chgPct: round2(chgPct), spreadPct: round2(spreadPct),
+        last: q.last, bid: q.bid, ask: q.ask,
+      });
+    }
+    rows.sort((a, b) => Math.abs(b.chgPct) - Math.abs(a.chgPct));
+    state.auto.lastScan = {
+      at: Date.now(), session, scanned: movers.length,
+      rows: rows.slice(0, 12).map((r) => ({ symbol: r.symbol, chgPct: r.chgPct, spreadPct: r.spreadPct, last: r.last, dir: r.dir })),
+    };
+    return rows;
+  } catch (e) {
+    log("error", `auto scan failed: ${e.message}`);
+    return [];
+  } finally {
+    autoScanBusy = false;
+  }
 }
 
 /**
@@ -993,20 +1172,19 @@ async function autoDecide(t) {
   const cfg = state.config;
   const day = state.day;
   if (!autoArmed(t)) return;
+  const session = autoSession(t);
+  if (!session) return;
   if (cfg.autoReentryMinutes <= 0 && state.auto.lastEntryKey === day.key) return;
   if (cfg.autoReentryMinutes > 0 && Date.now() - state.auto.lastScanAt < cfg.autoReentryMinutes * 60000) return;
   state.auto.lastScanAt = Date.now();
 
-  let picks = day.candidates
-    .filter((c) => c.status === "qualified" || c.status === "picked" || c.status === "entered")
-    .filter((c) => c.dir)
-    .sort((a, b) => b.rv - a.rv);
+  let picks = await autoScan(session);
   if (cfg.autoLongOnly) picks = picks.filter((c) => c.dir > 0);
   const p = picks[0];
   if (!p) return;
 
-  const q = (await snapshot([p.conid])).get(p.conid);
-  const ref = q ? (p.dir > 0 ? q.ask || q.last : q.bid || q.last) : 0;
+  // Price off the side we have to cross, from the scan's own quote.
+  const ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
   if (!(ref > 0)) { log("warn", `auto ${p.symbol}: no live quote`); return; }
 
   // Never trade a symbol the account is already in. Auto's exit sizing, its
@@ -1042,7 +1220,12 @@ async function autoDecide(t) {
     kind: autoLive() ? "live" : "paper",
     symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
     qtyBefore,                        // shares of this symbol held before auto entered
+    session,                          // which session it was opened in — decides MKT vs marketable LMT
+    chgPct: p.chgPct,                 // the move that got it picked
     entry: null, ref: round2(ref),
+    // The worst price the entry may pay. Outside regular hours this IS the
+    // order; inside them it is kept for the record.
+    limit: round2(ref * (1 + p.dir * cfg.autoLimitSlipPct / 100)),
     // No fixed take-profit any more: the winner runs and the trail protects it.
     target: null,
     peakPnl: 0,                       // best unrealized profit seen, $
@@ -1073,7 +1256,8 @@ async function autoDecide(t) {
     }
   }
   log("trade", `AUTO ${pos.kind.toUpperCase()} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
-    `($${round2(qty * ref)} cash) — runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
+    `(${SESSION_LABEL[session]}, ${p.chgPct > 0 ? "+" : ""}${p.chgPct}% today, $${round2(qty * ref)} cash) — ` +
+    `runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
   notify.entered(pos);
   save();
 }
@@ -1094,8 +1278,23 @@ async function autoPlace(pos) {
   // a protective stop that does not exist until the trade is actually in
   // profit, placed by autoTrail() once it crosses autoMinProfitUsd.
   pos.orders = { parent: cOID, tp: null, trail: `${cOID}-tr` };
+
+  // OUTSIDE REGULAR HOURS A MARKET ORDER IS REJECTED, and a limit without the
+  // outsideRTH flag is accepted and then ignored until 09:30 — which looks
+  // exactly like a working order that never fills. Pre-market and after-hours
+  // entries therefore go as a MARKETABLE LIMIT: priced through the quote far
+  // enough to fill, and no further, so a thin book cannot fill it at any price
+  // it likes. Inside regular hours a plain market order is still the fastest
+  // and the spread is tight enough that it costs nothing to use it.
+  const outside = pos.session !== "rth";
   await submit([
-    { acctId, conid: pos.conid, cOID, orderType: "MKT", side, quantity: pos.qty, tif: "DAY" },
+    outside
+      ? {
+          acctId, conid: pos.conid, cOID,
+          orderType: "LMT", price: pos.limit,
+          side, quantity: pos.qty, tif: "DAY", outsideRTH: true,
+        }
+      : { acctId, conid: pos.conid, cOID, orderType: "MKT", side, quantity: pos.qty, tif: "DAY" },
   ]);
   void close;
 }
@@ -1355,10 +1554,27 @@ async function autoCloseManual(why = "manual") {
   }
 
   const cOID = `${pos.id}x${Date.now() % 100000}`.slice(0, 40);
-  await submit([{
-    acctId: gwStatus.account, conid: pos.conid, cOID, orderType: "MKT",
-    side: pos.dir > 0 ? "SELL" : "BUY", quantity: sellQty, tif: "DAY",
-  }]);
+  // Same rule as the entry: outside regular hours a MKT close is rejected and
+  // the position would sit with its profit stop already cancelled. Close with
+  // a marketable limit through the quote instead, and say what it was priced
+  // at so an unfilled close is readable in the log.
+  const side = pos.dir > 0 ? "SELL" : "BUY";
+  const outside = sessionNow(et()) !== "rth";
+  const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
+  const limit = round2(ref * (1 - pos.dir * state.config.autoLimitSlipPct / 100));
+  await submit([
+    outside && ref > 0
+      ? {
+          acctId: gwStatus.account, conid: pos.conid, cOID,
+          orderType: "LMT", price: limit,
+          side, quantity: sellQty, tif: "DAY", outsideRTH: true,
+        }
+      : {
+          acctId: gwStatus.account, conid: pos.conid, cOID, orderType: "MKT",
+          side, quantity: sellQty, tif: "DAY",
+        },
+  ]);
+  pos.closeLimit = outside && ref > 0 ? limit : null;
   pos.closing = true;
   pos.closeWhy = why;
   pos.orders.close = cOID;
@@ -1389,6 +1605,15 @@ function autoStatus() {
     pdtLine: LIVE_MIN_EQUITY,
     longOnly: !!cfg.autoLongOnly,
     reentryMinutes: cfg.autoReentryMinutes,
+    // When it may trade, and what it hunts for. The page shows these rather
+    // than the old 09:36 / 09:45 / 15:55 schedule, which AUTO no longer uses.
+    premarket: !!cfg.autoPremarket,
+    afterHours: !!cfg.autoAfterHours,
+    minMovePct: cfg.autoMinMovePct,
+    maxSpreadPct: cfg.autoMaxSpreadPct,
+    limitSlipPct: cfg.autoLimitSlipPct,
+    // The last pass of AUTO's own scan: what it looked at and what stood out.
+    lastScan: state.auto.lastScan || null,
     stopLoss: null,          // stated explicitly so no UI can imply one exists
     flat: autoFlat(),
     closing: !!pos?.closing, // a hand close is sent but not confirmed filled
@@ -1419,57 +1644,64 @@ async function tick() {
     const t = et();
     rollDay(t);
     const day = state.day;
-    const marketWindow = isTradingDay(t) && t.min >= 9 * 60 && t.min < 16 * 60 + 5;
+    // The whole US session now, not the regular one: AUTO trades pre-market
+    // and after-hours, so the loop has to be awake for them.
+    const session = sessionNow(t);
+    const marketWindow = !!session;
     if (Date.now() - lastGwCheck > (marketWindow ? 20000 : 120000)) { lastGwCheck = Date.now(); await checkGateway(); }
     if (!marketWindow) {
       day.phase = "closed";
       return;
     }
-    // The auto position is managed on every tick of the session, in every
-    // phase. It is not part of day.positions, so the 15:55 flatten below
-    // never touches it — that is the whole point of this mode.
+    day.session = session;
+    day.phase = session === "pre" ? "premarket" : session === "post" ? "afterhours" : "open";
+
+    // MANAGE FIRST, ALWAYS. An open position is money at risk; finding the
+    // next trade is not. If one of them has to be skipped because the gateway
+    // is slow, it must never be this one.
     if (gwStatus.authenticated || state.auto.position?.kind === "paper") {
       await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
     }
-    const flatMin = flatMinFor(t.key);
-    if (t.min < 570) day.phase = "premarket";
-    else if (t.min < SCAN_MIN) day.phase = "opening";
-    else if (t.min < ENTRY_MIN) {
-      day.phase = "scanning";
-      if (!day.scanned && gwStatus.authenticated) await scan();
-    } else if (!day.decided && t.min < ENTRY_LAST_MIN) {
-      day.phase = "deciding";
-      if (!day.scanned && gwStatus.authenticated) await scan();
-      if (day.scanned && gwStatus.authenticated) await decide();
-      // AUTO picks from the same qualified list, right after the intraday
-      // engine has built it — the one entry in this codebase with evidence.
-      if (day.decided && gwStatus.authenticated) {
-        await autoDecide(t).catch((e) => log("error", `autoDecide: ${e.message}`));
+    // Then look for an entry. autoDecide re-checks the session, the arm switch
+    // and the re-entry spacing for itself, so this stays one call.
+    if (gwStatus.authenticated) {
+      await autoDecide(t).catch((e) => log("error", `autoDecide: ${e.message}`));
+    }
+
+    // THE OPENING-BELL ENGINE IS DORMANT.
+    //
+    // It is the strategy this process was built around: scan at 09:36, enter
+    // on the 15-minute range at 09:45, flatten at 15:55. AUTO replaced it —
+    // it has its own scan, it runs every session, and it is the only thing on
+    // the Engine page now. The code below is left in place rather than torn
+    // out of a process that is holding real positions, but nothing reaches it
+    // while mode is "off", which is where it stays and where it comes back up
+    // after every restart.
+    if (state.mode !== "off") {
+      const flatMin = flatMinFor(t.key);
+      if (t.min < SCAN_MIN) { /* before the first complete bar */ }
+      else if (t.min < ENTRY_MIN) {
+        if (!day.scanned && gwStatus.authenticated) await scan();
+      } else if (!day.decided && t.min < ENTRY_LAST_MIN) {
+        if (!day.scanned && gwStatus.authenticated) await scan();
+        if (day.scanned && gwStatus.authenticated) await decide();
+      } else if (t.min < flatMin) {
+        if (!day.decided) {
+          day.decided = true;
+          log("warn", "missed the 09:45 window (gateway down or engine started late) — no entries today");
+        }
+        if (gwStatus.authenticated) await manage();
+      } else if (!day.flattened) {
+        // Retried every tick until nothing is left open: brackets are DAY
+        // orders, so a position that survives 16:00 would sit unprotected.
+        if (gwStatus.authenticated || day.positions.every((p) => p.kind === "paper")) await flattenAll("eod");
+        day.flattened = !day.positions.some((p) => p.status === "open" || p.status === "pending");
+        if (day.flattened) writeJournal(day);
+        else if (t.min >= 16 * 60 && !day.flattenWarned) {
+          day.flattenWarned = true;
+          log("error", "EOD flatten incomplete — check IBKR positions by hand");
+        }
       }
-    } else if (t.min < flatMin) {
-      if (!day.decided) {
-        day.decided = true;
-        log("warn", "missed the 09:45 window (gateway down or engine started late) — no entries today");
-      }
-      day.phase = day.halted ? "halted" : "managing";
-      if (gwStatus.authenticated) await manage();
-      // Only fires when autoReentryMinutes > 0; otherwise one entry per day.
-      if (gwStatus.authenticated && state.config.autoReentryMinutes > 0) {
-        await autoDecide(t).catch((e) => log("error", `autoDecide: ${e.message}`));
-      }
-    } else if (!day.flattened) {
-      // Retried every tick until nothing is left open: brackets are DAY
-      // orders, so a position that survives 16:00 would sit unprotected.
-      day.phase = "flattening";
-      if (gwStatus.authenticated || day.positions.every((p) => p.kind === "paper")) await flattenAll("eod");
-      day.flattened = !day.positions.some((p) => p.status === "open" || p.status === "pending");
-      if (day.flattened) writeJournal(day);
-      else if (t.min >= 16 * 60 && !day.flattenWarned) {
-        day.flattenWarned = true;
-        log("error", "EOD flatten incomplete — check IBKR positions by hand");
-      }
-    } else {
-      day.phase = "done";
     }
   } catch (e) {
     log("error", `tick: ${e.message}`);
@@ -1528,6 +1760,25 @@ function status() {
     },
     log: state.log.slice(-80),
     schedule: { scan: "09:36", entry: "09:45", flatten: EARLY_CLOSE.has(day.key) ? "12:55" : "15:55" },
+    // What AUTO is bound by now: which session is open, which ones it is
+    // allowed to trade, and when the next one starts if none is.
+    session: (() => {
+      const t = et();
+      const now = sessionNow(t);
+      return {
+        now,                                   // "pre" | "rth" | "post" | null
+        label: now ? SESSION_LABEL[now] : "closed",
+        tradable: !!autoSession(t),            // open AND enabled for AUTO
+        premarket: state.config.autoPremarket,
+        afterHours: state.config.autoAfterHours,
+        opens: nextSessionAt(t),               // "HH:MM" when nothing is open
+        hours: {
+          pre: "04:00–09:30",
+          rth: `09:30–${EARLY_CLOSE.has(day.key) ? "13:00" : "16:00"}`,
+          post: `${EARLY_CLOSE.has(day.key) ? "13:00" : "16:00"}–${EARLY_CLOSE.has(day.key) ? "17:00" : "20:00"}`,
+        },
+      };
+    })(),
   };
 }
 
@@ -1554,6 +1805,11 @@ function setConfig(body) {
     if (!["both", "long"].includes(body.side)) throw new Error("side must be both or long");
     next.side = body.side;
   }
+  // The session switches are booleans, so LIMITS (a numeric range check) has
+  // nothing to say about them.
+  for (const k of ["autoPremarket", "autoAfterHours", "autoLongOnly"]) {
+    if (body[k] !== undefined) next[k] = !!body[k];
+  }
   state.config = next;
   log("info", `config updated: ${JSON.stringify(body)}`);
 }
@@ -1566,7 +1822,17 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, "http://x");
     const p = url.pathname.replace(/^\/engine-api/, "");
-    if (p === "/health") return send(200, { ok: true, mode: state.mode, phase: state.day?.phase });
+    // Unauthenticated on purpose — it says whether the process is up and what
+    // the clock says, and nothing about the account or its positions.
+    if (p === "/health") {
+      return send(200, {
+        ok: true,
+        mode: state.mode,
+        phase: state.day?.phase,
+        session: sessionNow(et()),
+        armed: !!state.config.autoEnabled,
+      });
+    }
     const email = await authEmail(req);
     if (!email) return send(401, { error: "Sign in required" });
     if (email !== CONTROL_EMAIL) return send(403, { error: "Not available for this account" });

@@ -77,6 +77,12 @@ export interface AutoPosition {
   trailStop?: number | null;
   /** The dollar profit that stop locks in. */
   trailLevelUsd?: number;
+  /** Which session it was opened in. Decides MKT vs marketable limit. */
+  session?: "pre" | "rth" | "post";
+  /** The move, in %, that got it picked. */
+  chgPct?: number;
+  /** The worst price the entry was willing to pay. The order, outside RTH. */
+  limit?: number;
   /** Always null. This mode never places a LOSS stop — see nova-engine.cjs AUTO. */
   stop: null;
   notional: number;
@@ -113,6 +119,23 @@ export interface AutoStatus {
   live?: boolean;
   longOnly: boolean;
   reentryMinutes: number;
+  /** Trade the 04:00–09:30 ET session. */
+  premarket?: boolean;
+  /** Trade the 16:00–20:00 ET session. */
+  afterHours?: boolean;
+  /** % from the previous close before a name is worth a look. */
+  minMovePct?: number;
+  /** Widest bid/ask it will touch, as % of mid. */
+  maxSpreadPct?: number;
+  /** How far through the quote a marketable limit may reach, %. */
+  limitSlipPct?: number;
+  /** The last pass of the auto-trader's own scan. */
+  lastScan?: {
+    at: number;
+    session: "pre" | "rth" | "post";
+    scanned: number;
+    rows: { symbol: string; chgPct: number; spreadPct: number; last: number; dir: 1 | -1 }[];
+  } | null;
   stopLoss: null;
   flat: boolean;
   /** A close order is sent but IBKR has not confirmed the fill: the shares
@@ -152,7 +175,20 @@ export interface EngineStatus {
     losses: number;
   };
   log: { t: number; level: string; msg: string }[];
+  /** The opening-bell engine's old clock. Dormant — kept for the journal. */
   schedule: { scan: string; entry: string; flatten: string };
+  /** What the auto-trader is actually bound by: which session is open. */
+  session: {
+    now: "pre" | "rth" | "post" | null;
+    label: string;
+    /** Open AND enabled for the auto-trader. */
+    tradable: boolean;
+    premarket: boolean;
+    afterHours: boolean;
+    /** "HH:MM" when nothing is open, else null. */
+    opens: string | null;
+    hours: { pre: string; rth: string; post: string };
+  };
 }
 
 export interface EngineDay {
