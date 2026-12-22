@@ -224,7 +224,12 @@ export function QuickTradeModal({
 
   return (
     <div className="fixed inset-0 z-[60] grid place-items-center bg-black/60 backdrop-blur-sm p-4" onClick={onClose}>
-      <div className="w-full max-w-sm rounded-2xl glass hairline p-5" onClick={(e) => e.stopPropagation()}>
+      {/* Never taller than the screen. On a phone the ticket is longer than
+          the viewport, and centred without a limit both ends were cut off
+          with nothing to scroll — the BUY/SELL button was simply not there.
+          The form scrolls; the warnings and the buttons stay pinned below. */}
+      <div className="w-full max-w-sm max-h-[calc(100dvh-2rem)] flex flex-col rounded-2xl glass hairline" onClick={(e) => e.stopPropagation()}>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5 pb-2">
         <div className="flex items-center justify-between mb-1">
           <div className="flex items-center gap-2">
             <Zap className="h-4 w-4 text-info" />
@@ -387,7 +392,9 @@ export function QuickTradeModal({
             </div>
           )}
         </div>
+        </div>
 
+        <div className="shrink-0 hairline-t px-5 pt-3 pb-5">
         {side === "SELL" && longQty === 0 && shortQty === 0 && (
           <div className="mb-3 rounded-lg bg-warn/10 border border-warn/20 px-3 py-2 text-[11px] text-warn flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" /> Sell short — you hold no {symbol}, so this SELL opens a short position: profit if it is bought back lower, loss if it rises. The stop above protects it.
@@ -413,6 +420,7 @@ export function QuickTradeModal({
           >
             {order.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : `${shortEntry ? "SELL SHORT" : side} ${qty || ""} ${symbol}`}
           </button>
+        </div>
         </div>
       </div>
     </div>
