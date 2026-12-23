@@ -344,7 +344,8 @@ const ORDERS = [
   order("o-m5", "MP", "BUY", 212, 43.65, et(23, "05:21:23"), "auto-MP-3"),
   order("o-m6", "MP", "SELL", 0, 0, et(23, "08:51:41"), "nova-m6", "Submitted"),
 ];
-const prov = (orders, real) => provisionalFills(orders, real, D23, dayKey);
+const NOW23 = et(23, "12:00:00");
+const prov = (orders, real, now = NOW23) => provisionalFills(orders, real, now, dayKey);
 const mpReal = DEC23.filter((t) => t.symbol === "MP");
 {
   ok("everything reported: nothing provisional", prov(ORDERS, mpReal).length === 0);
@@ -373,19 +374,53 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
   const p = prov(ORDERS, archivedShape);
   ok("matched by reference instead", p.length === 1 && p[0].quantity === 212, JSON.stringify(p));
 
-  // Neither id nor reference (the mailer archives without one): shared out, oldest order first.
+  // Neither id nor reference (the mailer archives without one): each goes to the order sent just before it.
   const bare = mpReal.filter((t) => t.orderId !== "o-m5").map((t) => ({ ...t, orderId: undefined, orderRef: "" }));
   const q = prov(ORDERS, bare);
-  ok("shared out oldest first, the newest order is what is left", q.length === 1 && q[0].executionId === "ord-o-m5" && q[0].quantity === 212, JSON.stringify(q));
+  ok("each to the order sent just before it; the newest order is what is left", q.length === 1 && q[0].executionId === "ord-o-m5" && q[0].quantity === 212, JSON.stringify(q));
+  {
+    // A sale that has rested since the day before fills last. With no names on
+    // the rows, the earlier sales must not be taken for it.
+    const resting = order("o-m6", "MP", "SELL", 212, 43.8, et(22, "03:00:00"), "nova-m6");
+    const sold = mpReal.filter((t) => t.side === "SELL").map((t) => ({ ...t, orderId: undefined, orderRef: "" }));
+    const rest = prov([...ORDERS.slice(0, 5), resting], sold);
+    const sale = rest.filter((x) => x.side === "SELL");
+    ok("the resting sale is the one still unreported, at its own price", sale.length === 1 && sale[0].executionId === "ord-o-m6" && sale[0].quantity === 212 && sale[0].price === 43.8, JSON.stringify(sale));
+  }
 
   // An execution that names an order the list no longer has is not spent on another.
   const gone = [fill("MP", "BUY", 500, 40, 1, et(23, "03:00:00"), "o-gone", "auto-MP-0")];
   const g = prov(ORDERS, gone);
   ok("someone else's execution covers nobody", g.length === 5, `${g.length} rows`);
 
-  // Yesterday's executions and orders are not today's business.
-  const old = prov([order("o-old", "MP", "BUY", 100, 40, et(22, "10:00:00"), "auto-MP-old")], []);
-  ok("an order from yesterday is left alone", old.length === 0);
+  // An execution that carries some other order's reference has an owner, and it is not here.
+  const stranger = prov([ORDERS[4]], [fill("MP", "BUY", 212, 43.65, 1.06, et(23, "05:21:24"), undefined, "auto-MP-elsewhere")]);
+  ok("another order's reference covers nobody", stranger.length === 1 && stranger[0].quantity === 212, JSON.stringify(stranger));
+
+  // An order sent on an earlier day that has since filled is news all the same.
+  const oldOrder = order("o-old", "MP", "SELL", 100, 44, et(22, "23:50:00"), "nova-old");
+  const old = prov([oldOrder], []);
+  ok("an order sent yesterday that has filled is shown", old.length === 1 && old[0].quantity === 100, JSON.stringify(old));
+  ok("dated now, not on the day it was sent", old[0].time === NOW23 && dayKey(old[0].time) === D23);
+  ok("gone once its execution is listed, by order id", prov([oldOrder], [fill("MP", "SELL", 100, 44, 0.5, et(23, "00:20:00"), "o-old", "nova-old")]).length === 0);
+  ok("or by its reference", prov([oldOrder], [fill("MP", "SELL", 100, 44, 0.5, et(23, "00:20:00"), undefined, "nova-old")]).length === 0);
+  ok("or by an execution with no name on it, made after the order was sent", prov([oldOrder], [fill("MP", "SELL", 100, 44, 0.5, et(23, "00:20:00"), undefined, "")]).length === 0);
+  ok("but not by one made before it was sent", prov([oldOrder], [fill("MP", "SELL", 100, 44, 0.5, et(22, "09:00:00"), undefined, "")]).length === 1);
+  {
+    // The whole point: bought in the evening, the resting sale fills after midnight.
+    const evening = fill("MP", "BUY", 100, 43, 0.5, et(22, "23:40:00"), "o-eve", "auto-MP-eve");
+    const r = computeRealized([evening, ...prov([oldOrder], [evening])]);
+    near("the sale closes the evening's purchase", r.leftovers.get("MP") ?? 0, 0);
+    near("and its profit is today's", r.byDayKey.get(D23), 100 - 0.5);
+  }
+  {
+    const two = prov([
+      order("o-l1", "MP", "BUY", 10, 40, et(22, "21:00:00"), "a"),
+      order("o-l2", "MP", "SELL", 10, 41, et(22, "21:05:00"), "b"),
+      order("o-t", "MP", "BUY", 5, 42, et(23, "09:00:00"), "c"),
+    ], []);
+    ok("two late orders keep the order they were sent in", two.length === 3 && two[0].time < two[1].time && two[1].time === NOW23 && two[2].time === et(23, "09:00:00"), JSON.stringify(two.map((x) => x.time)));
+  }
   ok("an order with no time is left alone", prov([order("o-nt", "MP", "BUY", 100, 40, 0, "x")], []).length === 0);
   ok("an order with no price is left alone", prov([order("o-np", "MP", "BUY", 100, 0, et(23, "10:00:00"), "x")], []).length === 0);
   const yesterdays = [fill("MP", "BUY", 212, 43.65, 1.06, et(22, "05:21:23"), undefined, "")];
@@ -399,9 +434,27 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
   const working = prov([order("o-w", "MP", "BUY", 80, 43.5, et(23, "10:00:00"), "auto-MP-9", "Working")], []);
   ok("a part-fill counts while the rest still works", working.length === 1 && working[0].quantity === 80);
 
-  // Buys never cover sells.
-  const cross = prov([order("o-s", "MP", "SELL", 100, 44, et(23, "10:00:00"), "nova-s")], [fill("MP", "BUY", 100, 44, 0, et(23, "09:00:00"), undefined, "")]);
+  // Buys never cover sells — also when the purchase was made after the sale was sent.
+  const cross = prov([order("o-s", "MP", "SELL", 100, 44, et(23, "10:00:00"), "nova-s")], [fill("MP", "BUY", 100, 44, 0, et(23, "10:00:30"), undefined, "")]);
   ok("a buy does not cover a sale", cross.length === 1 && cross[0].side === "SELL");
+  const bothSides = prov(
+    [order("o-b", "MP", "BUY", 100, 43, et(23, "10:00:00"), ""), order("o-s", "MP", "SELL", 100, 44, et(23, "10:05:00"), "")],
+    [fill("MP", "BUY", 100, 43, 0.5, et(23, "10:06:00"), undefined, "")],
+  );
+  ok("an unnamed purchase goes to the buy order, not to the sale sent after it", bothSides.length === 1 && bothSides[0].executionId === "ord-o-s", JSON.stringify(bothSides));
+
+  // The order id is on the execution for a reason: it settles the matter even
+  // where the stock is not the order's (which the broker would never send).
+  const wrongBook = prov([order("o-X", "MP", "BUY", 100, 43, et(23, "10:00:00"), "")], [fill("USAR", "BUY", 100, 6, 0.5, et(23, "10:00:05"), "o-X", "")]);
+  ok("an execution in another stock covers nothing, whatever id it carries", wrongBook.length === 1 && wrongBook[0].quantity === 100, JSON.stringify(wrongBook));
+
+  // Executions are stamped to the whole second, orders to the millisecond: a
+  // fill in the same second as its order reads as "before" it.
+  const sameSecond = prov(
+    [order("o-ms", "MP", "BUY", 100, 40, et(23, "10:00:00") + 700, "")],
+    [fill("MP", "BUY", 100, 40, 0.5, et(23, "10:00:00"), undefined, "")],
+  );
+  ok("an execution stamped to the second its order was sent in is that order's", sameSecond.length === 0, JSON.stringify(sameSecond));
 
   // Float dust: 1.1 - 1.0 - 0.1 is 8e-17, not nothing.
   const dust = prov([order("o-d", "MP", "BUY", 1.1, 44, et(23, "10:00:00"), "r")], [
@@ -418,6 +471,23 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
   ];
   const byRef = prov(two, [fill("MP", "BUY", 100, 41, 0.5, et(23, "10:05:01"), undefined, "auto-MP-B")]);
   ok("the execution goes to the order whose reference it carries", byRef.length === 1 && byRef[0].executionId === "ord-o-A", JSON.stringify(byRef));
+  // And the other way about, where "the order sent last" would be the wrong guess:
+  // the older order rested and is the one that traded, after the newer was sent.
+  const byRefOld = prov(two, [fill("MP", "BUY", 100, 40, 0.5, et(23, "10:06:00"), undefined, "auto-MP-A")]);
+  ok("carrying the older order's reference, it is the older order's", byRefOld.length === 1 && byRefOld[0].executionId === "ord-o-B", JSON.stringify(byRefOld));
+  const byIdOld = prov(two, [fill("MP", "BUY", 100, 40, 0.5, et(23, "10:06:00"), "o-A", "")]);
+  ok("naming the older order by id, it is the older order's", byIdOld.length === 1 && byIdOld[0].executionId === "ord-o-B", JSON.stringify(byIdOld));
+  {
+    // A reference is looked for among the orders of that stock and side only:
+    // the same tag on a sale says nothing about a purchase.
+    const tagged = [
+      order("o-A1", "MP", "BUY", 100, 40, et(23, "10:00:00"), "x"),
+      order("o-S", "MP", "SELL", 100, 41, et(23, "10:01:00"), "x"),
+      order("o-A2", "MP", "BUY", 100, 40.5, et(23, "10:05:00"), "y"),
+    ];
+    const t = prov(tagged, [fill("MP", "BUY", 100, 40, 0.5, et(23, "10:06:00"), undefined, "x")]);
+    ok("a tag shared with a sale still finds its one purchase", t.length === 2 && t.some((x) => x.executionId === "ord-o-A2") && t.some((x) => x.executionId === "ord-o-S"), JSON.stringify(t.map((x) => x.executionId)));
+  }
 
   // A reference two orders share says nothing about which: share it out instead.
   const shared = [
@@ -425,7 +495,7 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
     order("o-B", "MP", "BUY", 100, 41, et(23, "10:05:00"), "dup"),
   ];
   const sh = prov(shared, [fill("MP", "BUY", 150, 40.5, 0.5, et(23, "10:05:01"), undefined, "dup")]);
-  ok("150 reported against two orders of 100: 50 of the newer one left", sh.length === 1 && sh[0].executionId === "ord-o-B" && sh[0].quantity === 50, JSON.stringify(sh));
+  ok("150 reported against two orders of 100: the newer is covered first, 50 of the older left", sh.length === 1 && sh[0].executionId === "ord-o-A" && sh[0].quantity === 50, JSON.stringify(sh));
 
   // The price a fill is shown at is what it filled at, not the limit it was given.
   const lim = prov([{ ...order("o-L", "MP", "BUY", 100, 43.65, et(23, "10:00:00"), "x"), price: 44 }], []);
@@ -504,7 +574,7 @@ section("7. Archive, live answer and order list together");
   const merged = mergeHistory(archived, live);
   ok("each execution once", merged.length === DEC22.length + live.length, `${merged.length} rows`);
   const orders = [...ORDERS.slice(0, 5), order("o-m6", "MP", "SELL", 212, 43.8, et(23, "08:51:41"), "nova-m6")];
-  const p = provisionalFills(orders, merged, D23, dayKey);
+  const p = provisionalFills(orders, merged, NOW23, dayKey);
   ok("the two unreported fills, and only those", p.length === 2 && p.every((x) => x.quantity === 212), JSON.stringify(p));
   const r = computeRealized([...p, ...merged]);
   ok("flat at the end, as the account is", [...r.leftovers.values()].every((q) => q === 0));

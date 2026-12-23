@@ -119,6 +119,9 @@ export interface FilledOrderLike {
   orderRef?: string;
 }
 
+/** How far before its order's stamp an execution's whole-second time may fall. */
+const SENT_SLACK_MS = 5000;
+
 /**
  * Filled orders the broker has not yet reported as executions, as provisional
  * fills — so a trade shows within seconds instead of minutes.
@@ -136,19 +139,50 @@ export interface FilledOrderLike {
  * the walk ends flat in a name the account holds 212 shares of.
  *
  * So an execution is given to an order in three steps, most certain first:
- * by the broker's order id when the execution carries one (live rows do), by
- * the order reference when exactly one of the day's orders in that name and
- * side has it, and only what is left is shared out, oldest order first.
+ *
+ *  1. by the broker's order id, when the execution carries one (live rows do);
+ *  2. by the order reference, when exactly one listed order in that name and
+ *     side has it;
+ *  3. an execution with neither goes to the order sent most recently before
+ *     it traded that still has quantity unaccounted for — never to an order
+ *     that had not been sent yet.
+ *
+ * An execution that names an order which is not in the list (by id, or by a
+ * reference no listed order carries) is not spent on some other order: it has
+ * an owner, and the owner is not here.
+ *
+ * Every listed order that has filled anything is looked at, whatever day it
+ * was sent. It used to be today's orders only, which lost exactly the fill
+ * this layer exists for when an order rested across midnight: a sale sent at
+ * 23:50 New York that fills at 00:20 was "yesterday's order" and stayed off
+ * the page until IBKR listed the execution. The day test was there to stop
+ * yesterday's executions being taken for today's orders in the same name;
+ * step 3's "already sent" does that job without it — an execution from
+ * yesterday morning cannot belong to an order sent this morning.
+ *
+ * "Most recently", not "oldest first": an order usually trades just after it
+ * is sent, and the one that does not is the resting order, which was sent
+ * first and fills last. Oldest first hands the resting order the executions of
+ * every later order in the name, and what is then left looking unreported is
+ * one of THOSE, at its price: a sale resting since the day before showed as
+ * 212 MP at 43.60 when it had filled at 43.80.
+ *
+ * The time on the row: an order's stamp is when it was SENT (seen on every
+ * resting order in the 23 Dec book: the sale sent at 00:54 that filled at
+ * 03:14 is stamped 00:54). For an order sent today that is kept, since it puts
+ * the fill in the right order among the others. For an order sent on an
+ * earlier day it would date the fill to a day it did not happen on, so the row
+ * is dated `now`: an execution IBKR has not listed yet is minutes old.
  */
 export function provisionalFills(
   orders: FilledOrderLike[],
   real: Trade[],
-  today: string,
+  now: number,
   dayOf: (t: number) => string,
 ): Trade[] {
-  // STRICT: only orders with a REAL timestamp, and only TODAY's. (A missing
-  // timestamp used to default to "now", which dodged the dedup window and
-  // duplicated old trades in the day's numbers.)
+  // Only orders with a REAL timestamp. (A missing one used to default to
+  // "now", which put old trades into the day's numbers a second time; and
+  // without it there is no telling which executions came before the order.)
   const cand = orders
     .map((o) => ({
       o,
@@ -157,38 +191,53 @@ export function provisionalFills(
       px: Number(o.avgPrice) > 0 ? Number(o.avgPrice) : Number(o.price) || 0,
       left: Number(o.filled) || 0,
     }))
-    .filter((c) => c.left > 0 && c.t > 0 && dayOf(c.t) === today && c.px > 0 && (c.o.side === "BUY" || c.o.side === "SELL"))
+    .filter((c) => c.left > 0 && c.t > 0 && c.px > 0 && (c.o.side === "BUY" || c.o.side === "SELL"))
     .sort((a, b) => a.t - b.t);
   if (!cand.length) return [];
 
   const book = (symbol: string, side: string) => `${symbol}|${side}`;
   const byId = new Map(cand.map((c) => [c.id, c]));
-  const pool = new Map<string, number>(); // executions no order could be named for
+  /** Executions that name no order at all. */
+  const loose: Array<{ k: string; time: number; left: number }> = [];
 
   for (const r of real) {
-    if (r.orderRef === "provisional" || !(r.quantity > 0) || dayOf(r.time) !== today) continue;
+    if (r.orderRef === "provisional" || !(r.quantity > 0)) continue;
     const k = book(r.symbol, r.side);
-    const named = r.orderId ? byId.get(String(r.orderId)) : undefined;
     if (r.orderId) {
-      // It names its order. If that order is not in the list (the order list
-      // is a snapshot and can be short), it still must not be spent on another.
+      const named = byId.get(String(r.orderId));
       if (named && book(named.o.symbol, named.o.side) === k) named.left -= r.quantity;
       continue;
     }
-    const sameRef = r.orderRef ? cand.filter((c) => c.o.orderRef === r.orderRef && book(c.o.symbol, c.o.side) === k) : [];
-    if (sameRef.length === 1) sameRef[0].left -= r.quantity;
-    else pool.set(k, (pool.get(k) ?? 0) + r.quantity);
+    if (r.orderRef) {
+      const sameRef = cand.filter((c) => c.o.orderRef === r.orderRef && book(c.o.symbol, c.o.side) === k);
+      if (sameRef.length === 1) {
+        sameRef[0].left -= r.quantity;
+        continue;
+      }
+      if (sameRef.length === 0) continue;
+      // Two listed orders with one reference: it says nothing about which.
+    }
+    loose.push({ k, time: r.time, left: r.quantity });
+  }
+  loose.sort((a, b) => a.time - b.time);
+
+  const newestFirst = [...cand].sort((a, b) => b.t - a.t);
+  for (const r of loose) {
+    for (const c of newestFirst) {
+      if (!(r.left > 0)) break;
+      if (!(c.left > 0) || book(c.o.symbol, c.o.side) !== r.k) continue;
+      // Not this order's: it traded before this order existed. (Executions
+      // are stamped to the whole second, so a few seconds of slack.)
+      if (r.time < c.t - SENT_SLACK_MS) continue;
+      const used = Math.min(r.left, c.left);
+      r.left -= used;
+      c.left -= used;
+    }
   }
 
+  const today = dayOf(now);
   const out: Trade[] = [];
   for (const c of cand) {
-    const k = book(c.o.symbol, c.o.side);
-    const spare = pool.get(k) ?? 0;
-    if (c.left > 0 && spare > 0) {
-      const used = Math.min(c.left, spare);
-      c.left -= used;
-      pool.set(k, spare - used);
-    }
     // a hair of floating-point residue is not a fill
     if (!(c.left > 1e-6)) continue;
     out.push({
@@ -197,13 +246,18 @@ export function provisionalFills(
       side: c.o.side as Trade["side"],
       quantity: c.left,
       price: c.px,
-      time: c.t,
+      time: dayOf(c.t) === today ? c.t : now,
       // Not known until the execution itself arrives. The page says so.
       commission: 0,
       netAmount: c.px * c.left,
       orderRef: "provisional",
     });
   }
+  // Rows dated `now` keep the order their orders were sent in.
+  const late = out.filter((row) => row.time === now);
+  late.forEach((row, i) => {
+    row.time = now - (late.length - 1 - i);
+  });
   return out;
 }
 

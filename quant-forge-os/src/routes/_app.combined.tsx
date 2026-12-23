@@ -211,6 +211,13 @@ function Combined() {
   const wins = sides.reduce((a, s) => a + s.wins, 0);
   const winRate = trips > 0 ? (wins / trips) * 100 : null;
   const pending = sides.reduce((a, s) => a + s.pending, 0);
+  // Fills that were read but could not be saved take nothing off this page
+  // today. They will, once the broker stops returning them.
+  const unsaved = desks.flatMap((d) =>
+    d.history.saveError
+      ? [`${brokerInfo(d.broker).short}'s fills could not be saved to the history (${d.history.saveError}).`]
+      : [],
+  );
 
   // A side that could not be read at all contributes nothing and makes the
   // total a guess. Name those plainly rather than letting the number stand.
@@ -269,7 +276,8 @@ function Combined() {
               <span className="font-semibold text-foreground">{mismatched.join(", ")}</span> ends on a
               position the broker does not report holding, which means the history here does not reach
               back to where those positions were opened. Without the opening fills there is no cost
-              basis, so the realized numbers for those symbols are wrong rather than merely incomplete.
+              basis, so the realized numbers for those symbols are wrong rather than merely incomplete —
+              and so is every total here that includes them.
             </span>
           </div>
         </div>
@@ -323,7 +331,13 @@ function Combined() {
           label="Realized + open"
           value={unrealizedKnown.length ? signed(realized + unrealized) : signed(realized)}
           valueTone={tone(realized + unrealized)}
-          sub="to date, closed and still running"
+          sub={
+            unrealizedKnown.length === sides.length
+              ? "to date, closed and still running"
+              : unrealizedKnown.length
+                ? `to date · open counted at ${unrealizedKnown.map((s) => s.short).join(" + ")} only`
+                : "to date · nothing open could be read"
+          }
         />
         <Tile
           label="Win rate"
@@ -337,6 +351,13 @@ function Combined() {
           {pending === 1 ? "One of today's fills is" : `${pending} of today's fills are`} known from the order
           list only — the broker has not reported {pending === 1 ? "its" : "their"} commission yet, so today
           reads a little high until it does, usually within a few minutes.
+        </p>
+      )}
+
+      {unsaved.length > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">
+          {unsaved.join(" ")} Nothing is missing from this page because of it — but a broker only keeps its
+          fills for so long, and what is not saved by then is gone from here too.
         </p>
       )}
 
@@ -479,11 +500,14 @@ function Combined() {
       )}
 
       <p className="text-[11px] text-muted-foreground">
-        Realized counts only quantity that was both opened and closed in what the brokers and the
-        archive hold, matched against the position's average cost and after commissions and fees —
-        the way a broker reports it. Each broker is worked out on its own and only the results are
-        added. Anything opened before that has no cost basis here and is left out rather than guessed.
-        "Today" is the New York calendar day; "to date" is everything since each broker's history here
+        Realized counts quantity that was both opened and closed in what the brokers and the saved
+        history hold, matched against the position's average cost and after commissions and fees.
+        That is how IBKR reports it; E*TRADE's own gain and loss report can divide the same total
+        differently between days. Each broker is worked out on its own and only the results are
+        added. A sale with no earlier purchase in the history is read as a short sale, so a history
+        that begins partway through a position gives wrong figures for that stock — the warning
+        above appears when what the fills leave over does not match what the broker holds. "Today"
+        is the New York calendar day; "to date" is everything since each broker's history here
         begins. What is open is valued at the live price.
       </p>
     </div>

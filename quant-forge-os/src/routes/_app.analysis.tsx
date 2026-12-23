@@ -157,6 +157,12 @@ function Analysis() {
     return [];
   });
 
+  // Fills that were read but could not be saved take nothing off this page
+  // today. They will, once the broker stops returning them.
+  const unsaved = desks.flatMap((d) =>
+    d.history.saveError ? [`${short(d.broker)}'s fills could not be saved to the history (${d.history.saveError}).`] : [],
+  );
+
   const trades: DeskTrade[] = desks.flatMap((d) => d.history.trades.map((t) => ({ ...t, broker: d.broker })));
   // What is open is priced the way the Positions page prices it: from the
   // live price, not from the broker's own mark. That mark is cached for up to
@@ -194,12 +200,11 @@ function Analysis() {
   const maxAbsSym = Math.max(1, ...symbols.map((s) => Math.abs(s.realized)));
   const maxAbsPos = Math.max(1, ...positions.map((p) => Math.abs(p.pnl || 0)));
 
-  // The archive only reaches back to when it started collecting (IBKR itself
-  // exposes just ~7 days) — label the window honestly instead of "all time".
+  // A figure that adds two desks cannot carry one date: their histories start
+  // on different days, and the earlier date would be claimed for both. Each
+  // desk's own date is on its chip at the top. With one desk, its date.
   const firstTradeMs = trades.reduce((a, t) => (t.time > 0 && t.time < a ? t.time : a), Infinity);
-  const sinceLabel = Number.isFinite(firstTradeMs)
-    ? `since ${new Date(firstTradeMs).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" })}`
-    : "archived";
+  const sinceLabel = !many && Number.isFinite(firstTradeMs) ? `since ${shortDate(firstTradeMs)}` : "to date";
 
   const deskTag = (broker: BrokerId) => (many ? <BrokerBadge broker={broker} className="ml-1.5 align-middle" /> : null);
 
@@ -230,13 +235,19 @@ function Analysis() {
           </div>
         </div>
       )}
+      {ready && unsaved.length > 0 && (
+        <p className="text-[11px] text-muted-foreground">
+          {unsaved.join(" ")} Nothing is missing from this page because of it — but a broker only keeps its
+          fills for so long, and what is not saved by then is gone from here too.
+        </p>
+      )}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold flex items-center gap-2">
             <BarChart3 className="h-5 w-5 text-info" /> P&L Analysis
           </h1>
           <p className="text-sm text-muted-foreground">
-            Where your profit and loss actually came from — closed round-trips from your FULL archived history plus your open positions
+            Where your profit and loss actually came from — every closed round trip the brokers and the saved history hold, plus your open positions
             {many ? `, ${deskNames} together.` : ` at ${deskNames}.`}
           </p>
         </div>
@@ -408,7 +419,7 @@ function Analysis() {
           {/* ---- Realized P&L per symbol ---- */}
           <div className="rounded-2xl glass p-5">
             <div className="text-sm font-semibold mb-1">Realized P&L by Stock</div>
-            <p className="text-[11px] text-muted-foreground mb-3">Only round-trips (buy AND sell inside the history) are counted — no guessed numbers. Each figure is after commissions and fees.</p>
+            <p className="text-[11px] text-muted-foreground mb-3">What was both opened and closed inside the history, stock by stock. Each figure is after commissions and fees.</p>
             {symbols.length === 0 ? (
               <div className="py-8 text-center text-muted-foreground text-sm">No closed round-trips yet.</div>
             ) : (
@@ -466,9 +477,11 @@ function Analysis() {
           {/* ---- How the realized figures are made ---- */}
           <p className="text-[11px] text-muted-foreground">
             Realized is what a trade made after its commissions and fees, matched against the position's average
-            cost — the way each broker reports it — and each broker is worked out on its own. Quantity opened
-            before the history here begins has no cost basis and is left out of the round-trip numbers rather
-            than guessed.
+            cost, and each broker is worked out on its own. That is how IBKR reports it; E*TRADE's own gain and
+            loss report can divide the same total differently between days. A sale with no earlier purchase in
+            the history is read as a short sale, so a history that begins partway through a position gives wrong
+            figures for that stock — the warning at the top of this page appears when what the fills leave over
+            does not match what the broker holds.
           </p>
         </>
       )}

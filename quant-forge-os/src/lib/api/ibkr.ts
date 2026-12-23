@@ -998,6 +998,12 @@ export interface Trade {
    * is a help where present and never something to rely on.
    */
   orderId?: string;
+  /**
+   * The order behind this row is still working. What has filled so far is a
+   * trade like any other, but the quantity can still grow, so the row is not
+   * final. Only where a "trade" is built from an order (E*TRADE).
+   */
+  working?: boolean;
 }
 
 /**

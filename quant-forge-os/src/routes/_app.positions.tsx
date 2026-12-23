@@ -47,10 +47,12 @@ function Positions() {
   // contradict each other again.
   const held = data?.rows ?? [];
   const { livePrice } = useLivePrices(
-    [...new Set(held.filter((p) => p.quantity !== 0).map((p) => p.symbol))],
+    [...new Set(held.filter((p) => p.quantity !== 0 && p.assetClass === "STK").map((p) => p.symbol))],
     "positions",
   );
-  const positions = held.map((p) => repriced(p, livePrice(p.symbol)));
+  // Shares only. An option row carries its underlying's ticker, and pricing a
+  // contract at the stock's price would be a number from nowhere.
+  const positions = held.map((p) => (p.assetClass === "STK" ? repriced(p, livePrice(p.symbol)) : p));
   const down = failures(data?.results ?? []);
 
   const refresh = () => {

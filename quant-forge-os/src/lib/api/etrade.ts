@@ -1013,6 +1013,24 @@ type BookOrder = Awaited<ReturnType<typeof readOrders>>[number];
 let wholeBook: { at: number; account: string; orders: BookOrder[] } | null = null;
 
 /**
+ * Does the order book, as last read in full, hold this account's whole history?
+ *
+ * It does unless something was cut off the far end: by the count (the proxy
+ * stops at BOOK_COUNT_MAX orders) or by the calendar (E*TRADE keeps two
+ * years). An account whose first order sits well inside both has all of its
+ * fills in the book, and a saved copy of them adds nothing — so a saved copy
+ * that cannot be read takes nothing away either. "Well inside" is a month:
+ * if the oldest order is that close to the two-year edge, older ones may
+ * already have dropped off it.
+ */
+export function historyBookIsWhole(now = Date.now()): boolean {
+  if (!wholeBook) return false;
+  if (wholeBook.orders.length >= BOOK_COUNT_MAX) return false;
+  const oldest = wholeBook.orders.reduce((a, o) => (o.timeMs > 0 && o.timeMs < a ? o.timeMs : a), Infinity);
+  return !Number.isFinite(oldest) || oldest > now - (BOOK_DAYS_MAX - 30) * DAY_MS;
+}
+
+/**
  * Every order E*TRADE still has, for building history.
  *
  * getOrders() asks without a date range, and E*TRADE then answers with about
@@ -1094,6 +1112,8 @@ export async function getTrades(days = 6): Promise<Trade[]> {
       commission: feesForFilled(o.fees, o.filled, o.quantity),
       netAmount: o.avgPrice * o.filled,
       orderRef: String(o.orderId),
+      // Caught mid-fill: counted as it stands, but not yet what it will be.
+      ...(o.status === "Working" ? { working: true } : {}),
     }))
     .sort((a, b) => b.time - a.time);
 }

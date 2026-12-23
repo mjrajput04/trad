@@ -6,6 +6,7 @@
 import { supabase } from "@/integrations/supabase/client";
 import { activeBroker, BROKERS, type BrokerId } from "./broker";
 import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "./trade-merge";
+import { summarizeDesk } from "./pnl";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
 import { getTrades, type Position, type Trade } from "./api/broker";
@@ -150,7 +151,7 @@ async function getProvisionalFills(real: Trade[], broker: BrokerId = activeBroke
   if (broker === "etrade") return [];
   const orders = await ibkrApi.getOrders().catch(() => []);
   // Which order each known execution belongs to is worked out in trade-merge.
-  return provisionalFills(orders, real, etDay(Date.now()), etDay);
+  return provisionalFills(orders, real, Date.now(), etDay);
 }
 
 /**
@@ -198,6 +199,7 @@ export async function getAllTimeHistoryAllBrokers(): Promise<AllTimeHistory> {
       trades: [],
       liveOk: false,
       archiveOk: false,
+      saveError: null,
       error: e instanceof Error ? e.message : "history failed",
     }))),
   );
@@ -213,11 +215,35 @@ export interface BrokerHistory {
   trades: Trade[];
   /** The broker answered. False means no session — what is here is archive only. */
   liveOk: boolean;
-  /** The archive answered. False usually means its table has not been created. */
+  /**
+   * The saved history answered — or was not needed, because the broker's own
+   * answer already holds this account's whole history. False means fills
+   * older than the broker itself still returns are missing from `trades`.
+   */
   archiveOk: boolean;
+  /**
+   * Set when the fills just read could not be SAVED. Nothing is missing from
+   * `trades` because of it. It will be, once the broker stops returning them.
+   */
+  saveError: string | null;
   /** Whichever side failed, in words, for a page that must not imply a total is whole. */
   error: string | null;
 }
+
+// A table that is not there will not appear between two polls. Asking for it
+// again every fifteen seconds, to write and then to read, is only noise.
+const NO_TABLE_TTL_MS = 10 * 60_000;
+const noTable = new Map<string, { at: number; message: string }>();
+const isNoTable = (e: any): boolean => e?.code === "PGRST205" || e?.code === "42P01";
+const knownMissing = (table: string): string | null => {
+  const m = noTable.get(table);
+  if (!m) return null;
+  if (Date.now() - m.at > NO_TABLE_TTL_MS) {
+    noTable.delete(table);
+    return null;
+  }
+  return m.message;
+};
 
 /**
  * One named broker's full history, regardless of which broker is on screen.
@@ -226,24 +252,39 @@ export interface BrokerHistory {
  * A combined total built from one broker because the other had no session is
  * not a smaller total — it is a wrong one, and the page needs to be able to
  * say so.
+ *
+ * It reports only what actually takes something off the page, though. Three
+ * things used to be one flag: the saved history could not be read, the fills
+ * just read could not be saved, and the saved history does not exist. Only the
+ * first leaves a hole, and only where the broker's own answer does not already
+ * reach back to the first fill. E*TRADE's does (two years of orders), so for
+ * that desk a missing table is not a missing fill — and a warning that says
+ * "this total is not complete" every day, over a total that is complete,
+ * teaches the reader to ignore the day it is true.
  */
 export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory> {
   const api = broker === "etrade" ? etradeApi : ibkrApi;
+  const table = tableFor(broker);
   let liveOk = true;
-  let archiveOk = true;
-  let error: string | null = null;
+  let liveError: string | null = null;
+  let archiveError: string | null = knownMissing(table);
+  let saveError: string | null = null;
 
   let recent: Trade[] = [];
   try {
     recent = await api.getTrades(FULL_HISTORY_DAYS);
   } catch (e: any) {
     liveOk = false;
-    error = e?.message ?? "the broker could not be reached";
+    liveError = e?.message ?? "the broker could not be reached";
   }
 
-  if (recent.length) {
+  if (recent.length && !archiveError) {
     const rows = recent
-      .filter((t) => t.executionId && t.time > 0 && t.symbol && t.quantity > 0 && t.price > 0)
+      // A row is saved once and never corrected, so only a finished one is
+      // saved. An E*TRADE order caught mid-fill would stand in the archive at
+      // the quantity it had that second — and be all there is to go on the
+      // next morning, before the day's sign-in, when the broker cannot be asked.
+      .filter((t) => !t.working && t.executionId && t.time > 0 && t.symbol && t.quantity > 0 && t.price > 0)
       .map((t) => ({
         execution_id: t.executionId,
         symbol: t.symbol,
@@ -257,21 +298,35 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
       }));
     if (rows.length) {
       const { error: upsertError } = await (supabase as any)
-        .from(tableFor(broker))
+        .from(table)
         .upsert(rows, { onConflict: "execution_id", ignoreDuplicates: true });
-      if (upsertError) archiveOk = false;
+      if (upsertError) {
+        const message = upsertError.message ?? "the saved history refused the write";
+        if (isNoTable(upsertError)) {
+          archiveError = message;
+          noTable.set(table, { at: Date.now(), message });
+        } else {
+          saveError = message;
+        }
+      }
     }
   }
 
   let archived: Trade[] = [];
-  try {
-    archived = await archivedFor(broker);
-  } catch (e: any) {
-    archiveOk = false;
-    if (!error) error = e?.message ?? "the archive could not be read";
+  if (!archiveError) {
+    try {
+      archived = await archivedFor(broker);
+    } catch (e: any) {
+      const message: string = e?.message ?? "the saved history could not be read";
+      archiveError = message;
+      if (isNoTable(e)) noTable.set(table, { at: Date.now(), message });
+    }
   }
 
-  if (!archiveOk && !error) error = "the archive could not be read";
+  // What a saved history adds is what the broker no longer returns.
+  const liveIsWhole = liveOk && broker === "etrade" && etradeApi.historyBookIsWhole();
+  const archiveOk = !archiveError || liveIsWhole;
+  if (liveIsWhole) saveError = null; // nothing to lose: the broker keeps it
 
   return {
     broker,
@@ -280,7 +335,8 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
     trades: mergeHistory(archived, recent),
     liveOk,
     archiveOk,
-    error,
+    saveError,
+    error: liveError ?? (archiveOk ? null : archiveError),
   };
 }
 
@@ -315,6 +371,11 @@ export async function getBrokerPositions(broker: BrokerId, fresh = false) {
   }
 }
 
+/** How long after a fill the gateway's copy of the positions is not to be trusted. */
+const RECENT_FILL_MS = 2 * 60_000;
+/** How long to give the gateway before asking for positions a second time. */
+const POSITIONS_SETTLE_MS = 1500;
+
 /** One desk as the profit pages read it. */
 export interface DeskData {
   broker: BrokerId;
@@ -334,14 +395,24 @@ export interface DeskData {
  */
 export async function loadDesk(broker: BrokerId): Promise<DeskData> {
   const history = await getBrokerHistoryLive(broker);
-  // A fill that is known from the order list alone is seconds old: newer than
-  // anything the gateway has cached about what is open.
-  const justFilled = history.trades.some((t) => t.orderRef === "provisional");
-  const [positions, ownRealized] = await Promise.all([
+  // A fill known from the order list alone is seconds old, and one IBKR has
+  // only just listed is not much older: both are newer than anything the
+  // gateway may still have cached about what is open.
+  const now = Date.now();
+  const justFilled = history.trades.some((t) => t.orderRef === "provisional" || now - t.time < RECENT_FILL_MS);
+  const [first, ownRealized] = await Promise.all([
     getBrokerPositions(broker, justFilled),
     // IBKR's own figure, to stand beside ours. E*TRADE's API publishes none.
     broker === "ibkr" ? ibkrApi.getRealizedToday().catch(() => null) : Promise.resolve(null),
   ]);
+  let positions = first;
+  // Straight after a fill, a list that does not square with the fills is more
+  // likely a list the gateway has not finished rebuilding than a hole in the
+  // history. Ask once more before the page calls its own figures unreliable.
+  if (justFilled && broker === "ibkr" && positions && summarizeDesk(history.trades, positions, "").mismatched.length > 0) {
+    await new Promise((r) => setTimeout(r, POSITIONS_SETTLE_MS));
+    positions = (await getBrokerPositions(broker, true)) ?? positions;
+  }
   return { broker, history, positions, ownRealized };
 }
 
