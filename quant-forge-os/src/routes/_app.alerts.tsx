@@ -9,7 +9,7 @@ import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
 import {
   getTsAlerts, getTsQuotes, getTsBacktest, getTsSymbolQuotes, bracketStop,
-  alertSide, isWorking, alertProgress,
+  alertSide, isWorking, alertProgress, issueWindowText, sessionState,
   type TsAlert, type TsBacktest, type AlertSide,
 } from "@/lib/api/alerts";
 import { getQuotes, type Position } from "@/lib/api/broker";
@@ -341,15 +341,27 @@ function Alerts() {
           </h1>
           <p className="text-sm text-muted-foreground">
             Swing setups, long and short — up to {data?.maxPerSide ?? 3} of each, held up to {data?.holdSessions ?? 12} sessions, with entry, target and stop.
-            BUY only while SPY is in an uptrend, SELL only in a downtrend. New setups 9:45 AM – 3:45 PM ET.
+            BUY only while SPY is in an uptrend, SELL only in a downtrend. New setups {issueWindowText(data?.issueWindow)},
+            pre-market and after-hours included.
           </p>
         </div>
         {data && (
           <div className="flex items-center gap-2 text-[11px]">
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${data.marketOpen ? "bg-bull/15 text-bull" : "bg-surface-2 text-muted-foreground"}`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${data.marketOpen ? "bg-bull animate-pulse" : "bg-muted-foreground"}`} />
-              {data.marketOpen ? "Market Open" : "Market Closed"}
-            </span>
+            {(() => {
+              // Pre-market and after-hours are trading sessions here, so the badge
+              // names the one that is live instead of calling them both "closed".
+              const ss = sessionState(data);
+              const tint = ss.tone === "bull" ? "bg-bull/15 text-bull"
+                : ss.tone === "info" ? "bg-info/15 text-info"
+                  : "bg-surface-2 text-muted-foreground";
+              const dot = ss.tone === "bull" ? "bg-bull" : ss.tone === "info" ? "bg-info" : "bg-muted-foreground";
+              return (
+                <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${tint}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${dot} ${ss.live ? "animate-pulse" : ""}`} />
+                  {ss.label}
+                </span>
+              );
+            })()}
             {/* Hidden until the engine has measured SPY (checkedAt null right after a restart). */}
             {data.regime && data.regime.checkedAt !== null && (
               <span
@@ -360,8 +372,8 @@ function Alerts() {
               </span>
             )}
             {data.issuing === false && (
-              <span className="rounded-full px-2.5 py-1 font-medium bg-surface-2 text-muted-foreground" title="Open alerts keep being tracked; new ones are only issued inside this window.">
-                New alerts {data.issueWindow === "09:45-15:45 ET" || !data.issueWindow ? "9:45 AM – 3:45 PM ET" : data.issueWindow}
+              <span className="rounded-full px-2.5 py-1 font-medium bg-surface-2 text-muted-foreground" title="Open alerts keep being tracked; new ones are only issued inside this window, on US market days.">
+                New alerts {issueWindowText(data.issueWindow)}
               </span>
             )}
             <span className="text-muted-foreground inline-flex items-center gap-1">
@@ -482,7 +494,7 @@ function Alerts() {
             {alerts.length === 0 && heldClosed.length === 0 && bareHoldings.length === 0 ? (
               <div className="rounded-2xl glass p-8 text-center text-muted-foreground text-sm">
                 {data?.issuing === false
-                  ? "No open setups. New long and short setups are issued 9:45 AM – 3:45 PM ET, US market days."
+                  ? `No open setups. New long and short setups are issued ${issueWindowText(data?.issueWindow)}, US market days — pre-market and after-hours included.`
                   : data?.regime && data.regime.checkedAt && data.mode === "daily-swing" && !data.regime.strong && !data.regime.strongDown
                     ? "SPY is mixed (neither a clear uptrend nor downtrend), so no new BUY or SELL setups are issued until it trends. This is the rule the 12-year backtest chose — not a fault."
                     : "No strong setups right now. Quality over quantity — new long and short setups appear as soon as they qualify."}

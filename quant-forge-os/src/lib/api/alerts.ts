@@ -85,9 +85,17 @@ export interface TsAlertsResponse {
   holdSessions?: number;
   regimeGate?: { long: string; short: string };
   /**
+   * Which session the live prices belong to: pre-market, regular hours,
+   * after-hours, or null when the market is shut. Absent on engines older than
+   * 2026-12-23 — fall back to `marketOpen`, which only knows regular hours.
+   */
+  session?: "pre" | "rth" | "post" | null;
+  /**
    * Whether the engine is issuing NEW alerts right now. It issues only inside
-   * `issueWindow` ("09:45-15:45 ET"); open alerts are managed all session.
-   * Absent on engines older than 2026-12-03 (treat as unknown, not false).
+   * `issueWindow` — "04:00-20:00 ET" since 2026-12-23 (every session the market
+   * trades in), "09:45-15:45 ET" on older builds. Open alerts are managed
+   * whenever a session is open. Absent on engines older than 2026-12-03 (treat
+   * as unknown, not false).
    */
   issuing?: boolean;
   issueWindow?: string;
@@ -193,3 +201,22 @@ export function isWorking(a: TsAlert, now?: number | null): boolean {
 /** Signed progress of the live price in the trade's favour, as a fraction of entry. Used to rank cards. */
 export const alertProgress = (a: TsAlert, now?: number | null): number =>
   (alertDir(a) * ((now ?? a.entry) - a.entry)) / a.entry;
+
+/** The issue window as a person reads it. Unknown strings are shown as sent. */
+export const issueWindowText = (w?: string): string =>
+  !w || w === "09:45-15:45 ET" ? "9:45 AM – 3:45 PM ET"
+    : w === "04:00-20:00 ET" ? "4:00 AM – 8:00 PM ET"
+      : w;
+
+/** Which session is live, for a badge. Older engines only report regular hours. */
+export function sessionState(d: Pick<TsAlertsResponse, "session" | "marketOpen">):
+  { label: string; live: boolean; tone: "bull" | "info" | "off" } {
+  const s = d.session;
+  if (s === "pre") return { label: "Pre-market", live: true, tone: "info" };
+  if (s === "post") return { label: "After-hours", live: true, tone: "info" };
+  if (s === "rth") return { label: "Market Open", live: true, tone: "bull" };
+  if (s === null) return { label: "Market Closed", live: false, tone: "off" };
+  return d.marketOpen
+    ? { label: "Market Open", live: true, tone: "bull" }
+    : { label: "Market Closed", live: false, tone: "off" };
+}
