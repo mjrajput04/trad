@@ -47,6 +47,12 @@ class Position {
   final String sector;
   final String assetClass;
 
+  /// Which desk holds it: "ibkr" or "etrade". A row that does not know its own
+  /// broker is a row whose Close button cannot be aimed, so this travels with
+  /// the position rather than with the screen. Defaults to IBKR, which is what
+  /// every caller written before both desks existed meant.
+  final String broker;
+
   const Position({
     required this.conid,
     required this.symbol,
@@ -60,7 +66,10 @@ class Position {
     required this.side,
     required this.sector,
     required this.assetClass,
+    this.broker = 'ibkr',
   });
+
+  bool get isEtrade => broker == 'etrade';
 
   factory Position.fromIbkr(Map<String, dynamic> p) {
     final avgCost = parseNum(p['avgCost']);
@@ -83,6 +92,7 @@ class Position {
       side: isLong ? 'LONG' : 'SHORT',
       sector: (p['sector'] ?? '').toString(),
       assetClass: (p['assetClass'] ?? 'STK').toString(),
+      broker: 'ibkr',
     );
   }
 
@@ -112,6 +122,7 @@ class Position {
       side: isLong ? 'LONG' : 'SHORT',
       sector: '',
       assetClass: isOption ? 'OPT' : 'STK',
+      broker: 'etrade',
     );
   }
 
@@ -139,6 +150,7 @@ class Position {
       side: side,
       sector: sector,
       assetClass: assetClass,
+      broker: broker,
     );
   }
 }

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' hide Snapshot;
 
 import '../api/config.dart';
+import '../api/etrade.dart';
 import '../api/ibkr.dart';
 import '../api/ts_api.dart';
 import '../models/alerts.dart';
@@ -233,6 +234,39 @@ final positionsProvider = pollerProvider<List<Position>>(
   retries: 0,
 );
 
+/// Both desks at once, each row tagged with the broker that answered.
+///
+/// `positionsProvider` reads IBKR alone. That was fine when one firm held
+/// everything; with money at both it hid whole positions — on 23 Dec the phone
+/// could not show NUAI at all, which was 89% of the account. The Positions
+/// screen is a REPORT, and a report that silently omits most of the money is
+/// worse than no report.
+///
+/// One desk failing must not blank the other: an E*TRADE token that expired
+/// overnight cannot be allowed to hide the IBKR rows too. So each desk is
+/// caught on its own and a failure contributes nothing instead of throwing.
+/// Both failing is still a real error, and is reported as one.
+final allPositionsProvider = pollerProvider<List<Position>>(
+  (ref) async {
+    final results = await Future.wait([
+      Ibkr.positions().then<(List<Position>, Object?)>(
+        (r) => (r, null),
+        onError: (Object e) => (const <Position>[], e),
+      ),
+      Etrade.positions().then<(List<Position>, Object?)>(
+        (r) => (r, null),
+        onError: (Object e) => (const <Position>[], e),
+      ),
+    ]);
+    if (results.every((r) => r.$2 != null)) throw results.first.$2!;
+    final rows = [for (final r in results) ...r.$1]
+      ..sort((a, b) => b.marketValue.abs().compareTo(a.marketValue.abs()));
+    return rows;
+  },
+  interval: Poll.positions,
+  retries: 0,
+);
+
 final ordersProvider = pollerProvider<List<BrokerOrder>>(
   (ref) => Ibkr.orders(),
   interval: Poll.orders,
@@ -349,7 +383,17 @@ final adhocQuotesProvider =
     >((ref) {
       final p = Poller<List<TsAdhocQuote>>(
         fetch: () async {
-          final held = ref.read(positionBySymbolProvider).keys.toList()..sort();
+          // Held at EITHER desk. Reading the IBKR-only list meant an E*TRADE
+          // holding never got a pre/post quote, so it kept the broker's stale
+          // mark exactly when that mark is least trustworthy.
+          final held = <String>{
+            ...ref.read(positionBySymbolProvider).keys,
+            ...?ref
+                .read(allPositionsProvider)
+                .data
+                ?.where((p) => p.quantity != 0)
+                .map((p) => p.symbol),
+          }.toList()..sort();
           if (held.isEmpty) return const <TsAdhocQuote>[];
           final extended = ref.read(extendedHoursProvider);
           final session = ref.read(feedSessionProvider);
