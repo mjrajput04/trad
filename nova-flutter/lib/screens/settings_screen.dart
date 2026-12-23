@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../api/config.dart';
+import '../api/engine.dart';
 import '../api/ibkr.dart';
 import '../push/notify_prefs.dart';
 import '../push/push.dart';
@@ -157,6 +158,9 @@ class _NotificationSettingsState extends ConsumerState<_NotificationSettings> {
   bool _loading = true;
   bool _saving = false;
   bool _allowed = false;
+  bool _testing = false;
+  PushTestResult? _test;
+  String? _testError;
 
   @override
   void initState() {
@@ -191,6 +195,35 @@ class _NotificationSettingsState extends ConsumerState<_NotificationSettings> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Could not save — check your connection')),
       );
+    }
+  }
+
+  /// Ring this phone from the server, the same way a real alert would.
+  ///
+  /// Server-side on purpose. A locally drawn banner proves only that the phone
+  /// can draw banners; it says nothing about the four things that actually
+  /// break — the service account on the box, the token in the database, the
+  /// OAuth exchange, and FCM's verdict. This goes the whole way round, so a
+  /// green result means a real alert would arrive too.
+  Future<void> _sendTest() async {
+    setState(() {
+      _testing = true;
+      _test = null;
+      _testError = null;
+    });
+    try {
+      final r = await EngineApi.testPush();
+      if (!mounted) return;
+      setState(() {
+        _test = r;
+        _testing = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _testError = e is EngineException ? e.message : e.toString();
+        _testing = false;
+      });
     }
   }
 
@@ -326,6 +359,18 @@ class _NotificationSettingsState extends ConsumerState<_NotificationSettings> {
             busy: _saving,
             onChanged: (v) => _set(_p.copyWith(dailyEmail: v)),
           ),
+          if (Push.available) ...[
+            const SizedBox(height: 16),
+            Divider(height: 1, color: c.border),
+            const SizedBox(height: 14),
+            _PushTest(
+              allowed: _allowed,
+              busy: _testing,
+              result: _test,
+              error: _testError,
+              onSend: _sendTest,
+            ),
+          ],
         ],
       ),
     );
@@ -642,6 +687,157 @@ class _Toggle extends StatelessWidget {
             ),
           ),
         ),
+      ],
+    );
+  }
+}
+
+/// The test-push row: a button, and an honest verdict.
+///
+/// Two things here are deliberate and easy to get wrong.
+///
+/// First, the button is dead while Android has not granted permission. FCM
+/// will happily accept a message for a phone whose notifications are switched
+/// off and report it as sent, so a test run in that state comes back green
+/// while nothing appears on screen — the single most misleading answer this
+/// feature could give. Better to refuse and point at the real problem.
+///
+/// Second, a success still shows whatever the server had to say. A send that
+/// reached two phones and dropped a third stale token worked, and you still
+/// want to know about the third.
+class _PushTest extends StatelessWidget {
+  const _PushTest({
+    required this.allowed,
+    required this.busy,
+    required this.result,
+    required this.error,
+    required this.onSend,
+  });
+
+  final bool allowed;
+  final bool busy;
+  final PushTestResult? result;
+  final String? error;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    final r = result;
+
+    final Color? tone = error != null
+        ? c.destructive
+        : r == null
+            ? null
+            : r.ok
+                ? c.bull
+                : c.destructive;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Test notification',
+                    style: NovaText.display(size: 12.5, color: c.foreground),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    allowed
+                        ? 'Asks the server to push to this phone now, the same '
+                            'route a real alert takes.'
+                        : 'Allow notifications first — Android discards a push '
+                            'it has no permission to show, so a test would '
+                            'report success and show nothing.',
+                    style: NovaText.display(
+                      size: 11,
+                      color: allowed ? c.mutedFg : c.warn,
+                      height: 1.45,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            SizedBox(
+              height: 32,
+              child: TextButton(
+                onPressed: allowed && !busy ? onSend : null,
+                style: TextButton.styleFrom(
+                  backgroundColor: c.muted,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                    side: BorderSide(color: c.border),
+                  ),
+                ),
+                child: busy
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.primary,
+                        ),
+                      )
+                    : Text(
+                        'Send',
+                        style: NovaText.display(
+                          size: 11.5,
+                          color: allowed ? c.primary : c.mutedFg,
+                        ),
+                      ),
+              ),
+            ),
+          ],
+        ),
+        if (error != null || r != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            decoration: BoxDecoration(
+              color: c.muted,
+              borderRadius: BorderRadius.circular(7),
+              border: Border(left: BorderSide(color: tone ?? c.border, width: 2)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  error ?? r!.summary,
+                  style: NovaText.display(size: 11.5, color: tone ?? c.foreground, height: 1.45),
+                ),
+                if (r != null && r.devices > 0) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '${r.devices} phone(s) registered to this account'
+                    '${r.dead > 0 ? ' · ${r.dead} stale token(s) removed' : ''}',
+                    style: NovaText.mono(size: 10.5, color: c.mutedFg),
+                  ),
+                ],
+                // On success the first line is already the summary, so skip it
+                // and show only the extra notes underneath.
+                if (r != null && r.why.isNotEmpty)
+                  ...r.why.skip(r.ok ? 0 : 1).map(
+                        (w) => Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Text(
+                            w,
+                            style: NovaText.display(
+                                size: 11, color: c.mutedFg, height: 1.45),
+                          ),
+                        ),
+                      ),
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }

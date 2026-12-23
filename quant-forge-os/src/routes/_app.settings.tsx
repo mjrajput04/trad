@@ -1,6 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
-import { ExternalLink } from "lucide-react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { BellRing, ExternalLink, Loader2 } from "lucide-react";
+import { isControlAccount } from "@/lib/app-flags";
+import { testEnginePush, type PushTestResult } from "@/lib/api/engine";
 import { useAuth } from "@/lib/auth-context";
 import { useTrading } from "@/lib/trading-context";
 import { getAuthStatus, gatewayLoginUrl } from "@/lib/api/broker";
@@ -88,12 +91,89 @@ function Settings() {
         </div>
       </section>
 
+      {isControlAccount(user?.email) && <PushTest />}
+
       {isNasscordAdmin(user?.email) && <TradingControl />}
 
       {isNasscordAdmin(user?.email) && <NasscordToggle />}
 
       {user?.email?.toLowerCase() === ADMIN_EMAIL && <AdminUsers adminEmail={ADMIN_EMAIL} />}
     </div>
+  );
+}
+
+/**
+ * Ring the phone from the desktop.
+ *
+ * Push itself is Android-only here — there is no web-push registration, so
+ * this page can never receive a notification. What it CAN do is prove the
+ * server half works, which is the half that breaks: the service account, the
+ * token lookup, the OAuth exchange and FCM's verdict all live on the box, and
+ * the phone's own copy of this button is no use when the complaint is that the
+ * phone has gone quiet.
+ *
+ * Owner-only, because it reaches a real handset.
+ */
+function PushTest() {
+  const [result, setResult] = useState<PushTestResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const send = useMutation({
+    mutationFn: testEnginePush,
+    onMutate: () => {
+      setResult(null);
+      setError(null);
+    },
+    onSuccess: setResult,
+    onError: (e: Error) => setError(e.message),
+  });
+
+  const tone = error || (result && !result.ok) ? "text-bear" : result?.ok ? "text-bull" : "";
+  const headline = error
+    ? error
+    : !result
+      ? null
+      : result.ok
+        ? `Sent to ${result.sent} phone${result.sent === 1 ? "" : "s"} — it should arrive in a second or two.`
+        : (result.why[0] ?? "Nothing was sent, and the server gave no reason.");
+
+  return (
+    <section className="rounded-2xl glass overflow-hidden">
+      <div className="px-5 py-3 hairline-b text-sm font-semibold">Notifications</div>
+      <div className="px-5 py-4 space-y-3">
+        <div className="flex items-start justify-between gap-4">
+          <p className="text-[11px] text-muted-foreground leading-relaxed max-w-md">
+            Sends one push to the phones signed in to this account, by the same route a real
+            alert takes. Notifications are delivered to the Android app only — this page cannot
+            receive one, it can only prove the server can send it.
+          </p>
+          <button
+            onClick={() => send.mutate()}
+            disabled={send.isPending}
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-[11px] text-info hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {send.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <BellRing className="h-3 w-3" />}
+            Send test
+          </button>
+        </div>
+
+        {headline && (
+          <div className={`rounded-lg bg-muted/60 border-l-2 ${result?.ok ? "border-bull" : "border-bear"} px-3 py-2.5 space-y-1`}>
+            <p className={`text-[11.5px] leading-relaxed ${tone}`}>{headline}</p>
+            {result && result.devices > 0 && (
+              <p className="text-[10.5px] num text-muted-foreground">
+                {result.devices} phone(s) registered
+                {result.dead > 0 && ` · ${result.dead} stale token(s) removed`}
+              </p>
+            )}
+            {/* On a failure the first line is already the headline. */}
+            {result?.why.slice(result.ok ? 0 : 1).map((w) => (
+              <p key={w} className="text-[11px] text-muted-foreground leading-relaxed">{w}</p>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 

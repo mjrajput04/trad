@@ -63,17 +63,21 @@ const signed = (n) => `${Number(n) >= 0 ? "+" : "−"}${money(n)}`;
 // The control account's phones. Looked up every time rather than cached: a
 // reinstall issues a new token, and a trade notice is exactly the one you do
 // not want going to a dead handset.
+async function queryControlTokens() {
+  const { rows } = await pool.query(
+    `select t.token
+       from public.device_tokens t
+       join auth.users u on u.id = t.user_id
+      where lower(u.email) = $1`,
+    [CONTROL_EMAIL]
+  );
+  return rows.map((r) => r.token);
+}
+
 async function controlTokens() {
   if (!pool || !push || !push.enabled()) return [];
   try {
-    const { rows } = await pool.query(
-      `select t.token
-         from public.device_tokens t
-         join auth.users u on u.id = t.user_id
-        where lower(u.email) = $1`,
-      [CONTROL_EMAIL]
-    );
-    return rows.map((r) => r.token);
+    return await queryControlTokens();
   } catch (e) {
     console.error("[notify] tokens:", e.message);
     return [];
@@ -220,4 +224,89 @@ function fire(title, body, html, data) {
   sendPush(title, body, data).catch(() => {});
 }
 
-module.exports = { entered, exited, underwater, closeFailed, CONTROL_EMAIL };
+// ---- the test push --------------------------------------------------------
+
+/**
+ * Send one push to the owner's phones and report, in detail, what happened.
+ *
+ * The point of this is the detail. A push that does not arrive has at least
+ * six separate causes — no service account on the box, no database to look
+ * tokens up in, no token because nobody allowed notifications, a token that
+ * went stale at the last reinstall, a rejected OAuth exchange, or FCM itself
+ * refusing the message — and "it didn't work" distinguishes none of them. The
+ * trading path cannot afford to care, but someone standing in front of a phone
+ * wondering why it is silent very much can.
+ *
+ * Unlike fire(), this one is awaited and returns its result, because the whole
+ * value is in the answer.
+ */
+async function testPush() {
+  const out = { ok: false, sent: 0, devices: 0, dead: 0, why: [] };
+
+  if (!push) out.why.push(`no push module loaded (looked at ${PUSH_PATH})`);
+  else if (!push.enabled()) out.why.push(`no usable FCM service account at ${push.KEY_PATH}`);
+  if (!pool) {
+    out.why.push(
+      Pool
+        ? "no database connection — PGHOST is not set in the engine's environment"
+        : "the pg module is missing, so device tokens cannot be looked up"
+    );
+  }
+  if (out.why.length) return out;
+
+  // Deliberately NOT controlTokens(): that returns [] when the query fails,
+  // which would report "no phone registered" to someone whose phone is
+  // registered perfectly well and whose database is simply unreachable.
+  let tokens;
+  try {
+    tokens = await queryControlTokens();
+  } catch (e) {
+    out.why.push(`device_tokens lookup failed: ${e.message}`);
+    return out;
+  }
+
+  out.devices = tokens.length;
+  if (!tokens.length) {
+    out.why.push(
+      `no device registered for ${CONTROL_EMAIL} — sign in on the phone and allow notifications, ` +
+      `then try again`
+    );
+    return out;
+  }
+
+  let sent = 0;
+  let dead = [];
+  try {
+    ({ sent, dead } = await push.sendToTokens(tokens, {
+      title: "NOVA test push",
+      body: "Push is working. A real alert will arrive like this.",
+      channel: "nova_alerts",
+      data: { type: "test", route: "/settings" },
+    }));
+  } catch (e) {
+    out.why.push(`FCM send failed: ${e.message}`);
+    return out;
+  }
+
+  out.sent = sent;
+  out.dead = dead.length;
+  if (dead.length) {
+    // Same pruning the real path does: a token FCM has disowned will fail on
+    // every future alert, so leaving it behind turns one dead handset into a
+    // permanent error in the log.
+    await pool
+      .query(`delete from public.device_tokens where token = any($1::text[])`, [dead])
+      .catch((e) => console.error("[notify] prune:", e.message));
+    out.why.push(
+      `${dead.length} of ${tokens.length} registered token(s) were dead and have been removed — ` +
+      `that is a reinstall or an uninstall, not a misconfiguration`
+    );
+  }
+  if (!sent) out.why.push("FCM accepted no message for any registered device");
+
+  out.ok = sent > 0;
+  console.log(`[notify] test push: ${sent}/${tokens.length} sent, ${dead.length} dead`);
+  return out;
+}
+
+module.exports = { entered, exited, underwater, closeFailed, testPush, CONTROL_EMAIL };

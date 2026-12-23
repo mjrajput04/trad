@@ -1201,7 +1201,15 @@ try {
   notify = require("./engine-notify.cjs");
 } catch (e) {
   console.error("[engine] engine-notify failed to load — trading WITHOUT notifications:", e.message);
-  notify = { entered() {}, exited() {}, underwater() {}, closeFailed() {} };
+  notify = {
+    entered() {}, exited() {}, underwater() {}, closeFailed() {},
+    // The test must answer even here. Silence from the stub would look exactly
+    // like a push that was sent and never arrived, when in fact the notifier
+    // never loaded at all — which is the single most useful thing to know.
+    async testPush() {
+      return { ok: false, sent: 0, devices: 0, dead: 0, why: [`engine-notify failed to load: ${e.message}`] };
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2818,6 +2826,17 @@ const server = http.createServer(async (req, res) => {
     if (!email) return send(401, { error: "Sign in required" });
     if (email !== CONTROL_EMAIL) return send(403, { error: "Not available for this account" });
 
+    // Send one push to this account's phones and say what happened.
+    //
+    // POST, not GET, because it has an effect out in the world: a browser or
+    // proxy that prefetches a GET would ring the owner's phone unasked. It
+    // reaches real handsets, so it sits behind the same owner-only check as
+    // everything else below, and it answers 200 only when FCM actually took
+    // the message — a failure here must not read as a success on the page.
+    if (req.method === "POST" && p === "/push/test") {
+      const r = await notify.testPush();
+      return send(r.ok ? 200 : 503, r);
+    }
     if (req.method === "GET" && p === "/status") return send(200, status());
     if (req.method === "GET" && p === "/history") return send(200, history());
     if (req.method === "POST" && p === "/config") {

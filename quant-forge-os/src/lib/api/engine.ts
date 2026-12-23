@@ -324,3 +324,44 @@ export const setEngineAutoDesk = (broker: "ibkr" | "etrade", enabled: boolean) =
 export const closeEngineAuto = (broker?: "ibkr" | "etrade") =>
   engineFetch<EngineStatus>("/auto/close", broker ? { broker } : {});
 export const closeEnginePosition = (id: string) => engineFetch<EngineStatus>("/close", { id });
+
+/** What a test push did, and when it did nothing, why. */
+export type PushTestResult = {
+  ok: boolean;
+  sent: number;
+  devices: number;
+  dead: number;
+  why: string[];
+};
+
+/**
+ * Ring the owner's phones from here, by the same route a real alert takes.
+ *
+ * Not engineFetch: the engine answers 503 with the diagnosis in the body when
+ * nothing was sent, and engineFetch turns every non-2xx into an Error holding
+ * only `error`. The diagnosis is the entire point of the call, so throwing it
+ * away would leave the button no more useful than no button.
+ */
+export async function testEnginePush(): Promise<PushTestResult> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error("Not signed in");
+  const res = await fetch("/engine-api/push/test", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const json = (await res.json().catch(() => ({}))) as Partial<PushTestResult> & { error?: string };
+  // 401/403 carry `error` and no `why`: the session lapsed, or this is not the
+  // control account. Either is worth saying in those words.
+  if (!json.why && json.error) {
+    return { ok: false, sent: 0, devices: 0, dead: 0, why: [json.error] };
+  }
+  return {
+    ok: json.ok === true,
+    sent: Number(json.sent) || 0,
+    devices: Number(json.devices) || 0,
+    dead: Number(json.dead) || 0,
+    why: Array.isArray(json.why) ? json.why.map(String) : [],
+  };
+}

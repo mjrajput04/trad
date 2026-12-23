@@ -61,6 +61,35 @@ class EngineApi {
   static Future<EngineStatus> setConfig(Map<String, dynamic> cfg) async =>
       EngineStatus.fromJson(await _call('/config', cfg));
 
+  /// Ask the server to push one notification to this account's phones.
+  ///
+  /// Deliberately not routed through [_call]: the engine answers 503 with the
+  /// reason in the body when nothing was sent, and _call turns any 4xx/5xx
+  /// into an exception carrying only `error` — which would throw away the one
+  /// thing worth having. A failed test that cannot say why it failed is no
+  /// better than no test.
+  static Future<PushTestResult> testPush() async {
+    final token = Supabase.instance.client.auth.currentSession?.accessToken;
+    if (token == null) throw EngineException('Not signed in');
+    final res = await _dio.request<dynamic>(
+      '/push/test',
+      data: const <String, dynamic>{},
+      options: Options(
+        method: 'POST',
+        headers: {'Authorization': 'Bearer $token'},
+      ),
+    );
+    final data = res.data;
+    final map = data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
+    // 401/403 carry `error`, not `why` — the account is not the control
+    // account, or the session expired. Say that rather than "0 devices".
+    if (map['why'] == null && map['error'] != null) {
+      return PushTestResult(ok: false, sent: 0, devices: 0, dead: 0,
+          why: [map['error'].toString()]);
+    }
+    return PushTestResult.fromJson(map);
+  }
+
   static Future<EngineStatus> kill() async =>
       EngineStatus.fromJson(await _call('/kill', const {}));
 }
@@ -311,4 +340,50 @@ class EngineStatus {
   }
 
   bool get isLive => mode == 'live';
+}
+
+/// What came back from a test push: whether a phone was reached, and when not,
+/// every reason the server could name.
+class PushTestResult {
+  const PushTestResult({
+    required this.ok,
+    required this.sent,
+    required this.devices,
+    required this.dead,
+    required this.why,
+  });
+
+  /// True only when FCM accepted the message for at least one phone.
+  final bool ok;
+
+  /// Phones FCM took the message for.
+  final int sent;
+
+  /// Phones registered to this account before the send.
+  final int devices;
+
+  /// Registered tokens FCM has disowned; the server deletes these.
+  final int dead;
+
+  /// Why it did not work, in plain words. Can be non-empty on success too —
+  /// a send that reached two phones and dropped a third stale one is worth
+  /// saying out loud.
+  final List<String> why;
+
+  factory PushTestResult.fromJson(Map<String, dynamic> j) => PushTestResult(
+        ok: j['ok'] == true,
+        sent: (j['sent'] as num?)?.toInt() ?? 0,
+        devices: (j['devices'] as num?)?.toInt() ?? 0,
+        dead: (j['dead'] as num?)?.toInt() ?? 0,
+        why: (j['why'] as List?)?.map((e) => e.toString()).toList() ?? const [],
+      );
+
+  String get summary {
+    if (ok) {
+      final s = sent == 1 ? '1 phone' : '$sent phones';
+      return 'Sent to $s — it should arrive in a second or two.';
+    }
+    if (why.isNotEmpty) return why.first;
+    return 'Nothing was sent, and the server gave no reason.';
+  }
 }
