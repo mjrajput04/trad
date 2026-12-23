@@ -16,6 +16,16 @@ export const dayKey = (t: number): string =>
 export const dayLabel = (t: number): string =>
   new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" });
 
+/** The New York time of day, to the second: "09:34:12". */
+export const clockET = (t: number): string =>
+  new Date(t).toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZone: "America/New_York",
+  });
+
 export interface SymbolPnl {
   symbol: string;
   /**
@@ -323,6 +333,13 @@ export interface DeskSummary {
    * because then there is nothing to check against.
    */
   mismatched: string[];
+  /**
+   * Symbols the broker holds that the history has no fill for at all: bought
+   * before the history begins, or moved in without a trade. No figure here is
+   * wrong because of them — nothing is realized on a symbol that has never
+   * traded here — so they are named apart, and not as a mismatch.
+   */
+  untracked: string[];
 }
 
 /**
@@ -349,10 +366,12 @@ export function summarizeDesk(
   const realized = computeRealized(trades);
   const first = trades.reduce((a, t) => (t.time > 0 && t.time < a ? t.time : a), Infinity);
   const mismatched: string[] = [];
+  const untracked: string[] = [];
   if (positions) {
     const held = new Map(positions.map((p) => [p.symbol, p.quantity]));
     for (const sym of new Set([...realized.leftovers.keys(), ...held.keys()])) {
-      if (Math.round((realized.leftovers.get(sym) ?? 0) - (held.get(sym) ?? 0)) !== 0) mismatched.push(sym);
+      if (Math.round((realized.leftovers.get(sym) ?? 0) - (held.get(sym) ?? 0)) === 0) continue;
+      (realized.leftovers.has(sym) ? mismatched : untracked).push(sym);
     }
   }
   return {
@@ -360,5 +379,6 @@ export function summarizeDesk(
     today: realized.byDayKey.get(todayKey) ?? 0,
     firstMs: Number.isFinite(first) ? first : null,
     mismatched,
+    untracked,
   };
 }

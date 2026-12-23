@@ -42,12 +42,19 @@ export interface ArchiveRowLike {
  * rendering of the same order ("etrade:<orderId>": the time it was PLACED, no
  * fees) would count every order a second time, and so would anything left
  * over from when fills were read off the transactions feed.
+ *
+ * Those leftovers have a shape of their own: a bare number, E*TRADE's
+ * transaction id. For one day in November both desks' rows went into
+ * ibkr_trades under whatever id the broker gave, and the column that came
+ * later calls every such row IBKR's. It is not: an IBKR execution id is
+ * dotted hex ("0000e0d5.6767a8e2.01.01") and never a bare number.
  */
 export function keepArchivedRow(row: ArchiveRowLike, desk: BrokerId): boolean {
   const id = String(row.execution_id ?? "");
   if (/^etord-/i.test(id)) return desk === "etrade";
   if (desk === "etrade") return false;
   if (/^etrade:/i.test(id)) return false;
+  if (/^\d+$/.test(id)) return false;
   const said = typeof row.broker === "string" ? row.broker.trim().toLowerCase() : "";
   return said ? said === desk : true;
 }
@@ -71,21 +78,186 @@ export function keepArchivedRow(row: ArchiveRowLike, desk: BrokerId): boolean {
  * each day's costs would have gone the same way a day later. So where the live
  * row does not say what it cost, the saved row does. A commission the broker
  * DOES list stands as before, a zero included.
+ *
+ * A saved row that says nothing is another matter, because a saved zero has
+ * two meanings. IBKR charges an order on one or two of its executions and
+ * lists the rest at "0.0": saved while listed, that zero is the truth. But a
+ * fill first saved after IBKR had dropped the field is saved at zero as well
+ * (the page was closed that day, the mailer missed it), and that zero is
+ * nobody's knowledge of anything. They are told apart by the order: beside an
+ * execution of the same order that was charged — by IBKR's own listing or by
+ * its saved copy — a zero is a zero. With no charge anywhere on the order,
+ * the row goes on saying its commission is unknown, so the page can say so
+ * (fillsWithoutCost) rather than print a profit nothing was taken off.
  */
 export function mergeHistory(archived: Trade[], live: Trade[]): Trade[] {
   const saved = new Map(archived.map((t) => [t.executionId, t]));
   const fresh = new Set(live.map((t) => t.executionId));
+  const twinOf = (t: Trade) => (t.commissionUnknown ? saved.get(t.executionId) : undefined);
+  /** Orders with an execution that is known to have been charged. */
+  const charged = new Set<string>();
+  for (const t of live) {
+    const cost = t.commissionUnknown ? twinOf(t)?.commission : t.commission;
+    if (t.orderId && Math.abs(cost ?? 0) > 0) charged.add(t.orderId);
+  }
   const stand = live.map((t) => {
-    const twin = t.commissionUnknown ? saved.get(t.executionId) : undefined;
+    const twin = twinOf(t);
     if (!twin) return t;
-    const { commissionUnknown: _nowKnown, ...row } = t;
-    return { ...row, commission: twin.commission };
+    const row = { ...t, commission: twin.commission };
+    const known = Math.abs(twin.commission) > 0 || (t.orderId !== undefined && charged.has(t.orderId));
+    if (!known) return row;
+    const { commissionUnknown: _nowKnown, ...settled } = row;
+    return settled;
   });
   return [...stand, ...archived.filter((t) => !fresh.has(t.executionId))].sort((a, b) => b.time - a.time);
 }
 
+/**
+ * Fills that are counted with no commission because nobody knows what they
+ * cost: the broker no longer lists it, and no saved copy has it (see
+ * mergeHistory). Not a fill still in its first minutes, whose commission is on
+ * its way. And only on a desk that is charged commissions at all: where the
+ * fills whose cost IS known all cost nothing, a fill without one is just a
+ * fill. Only a known cost says that, though. The zero an unknown commission
+ * is counted at is not one, nor is a fill known from the order list alone —
+ * so a desk with no known cost anywhere is not taken for a free one, and its
+ * fills are named.
+ */
+export function fillsWithoutCost(trades: Trade[], now: number): Trade[] {
+  const known = trades.filter((t) => !t.commissionUnknown && t.orderRef !== "provisional");
+  if (known.length > 0 && !known.some((t) => Math.abs(t.commission) > 0)) return [];
+  return trades.filter((t) => t.commissionUnknown === true && now - t.time >= COMMISSION_WAIT_MS);
+}
+
 /** How long a fill is given for the broker to put a commission on it. */
 export const COMMISSION_WAIT_MS = 10 * 60_000;
+
+/**
+ * In words: what a page is standing on for a desk whose list of fills could
+ * not be read. Which of the other reads did answer decides what is left, and
+ * "not connected — reconnect it" is only one of the cases:
+ *
+ *  - nothing to go on, the saved history included: nothing from it is counted
+ *    — except what it holds, when its positions did answer, and then there
+ *    is nothing to reconnect either;
+ *  - the order list answered (IBKR): everything that filled today is there,
+ *    and there is nothing to reconnect;
+ *  - the positions answered: the desk has its session, so again nothing to
+ *    reconnect — but with no order list, today's fills are missing.
+ */
+export function fillsUnreadNote(d: {
+  short: string;
+  reason: string | null;
+  /** No saved history either: see nothingRead. */
+  unread: boolean;
+  ordersOk: boolean;
+  positionsRead: boolean;
+}): string {
+  const reason = (d.reason ?? "no session").replace(/\.+$/, "");
+  if (d.unread)
+    return d.positionsRead
+      ? `${d.short} — ${reason}, and its saved history has nothing to stand in. None of its fills are counted; its open positions were read and are counted.`
+      : `${d.short} — ${reason}, and its saved history has nothing to stand in. Nothing from it is counted. Reconnect it and this page will add it in.`;
+  if (d.ordersOk)
+    return d.positionsRead
+      ? `${d.short} — its fills could not be read (${reason}). The saved history and the order list stand in for them, and its open positions were read.`
+      : `${d.short} — its fills and its open positions could not be read (${reason}). The saved history and the order list stand in for the fills; what is open is not counted.`;
+  return d.positionsRead
+    ? `${d.short} — its fills could not be read (${reason}). Only the saved history stands in for them, so anything traded since it was last saved is missing. Its open positions were read.`
+    : `${d.short} — ${reason}. Its saved history is counted; anything traded since it was last saved, and what is open, is not. Reconnect it and this page will add them in.`;
+}
+
+/**
+ * A desk nothing is known about: the broker could not be asked, and the saved
+ * history did not answer or holds nothing. Its figures are unknown, not zero —
+ * an empty answer about a desk that cannot be asked says nothing about it.
+ */
+export const nothingRead = (h: { liveOk: boolean; archiveOk: boolean; trades: ReadonlyArray<unknown> }): boolean =>
+  !h.liveOk && (!h.archiveOk || h.trades.length === 0);
+
+/**
+ * May the fills known from the order list alone be laid on this desk? Not
+ * when neither its list of fills nor its saved history was read. The order
+ * list holds today's orders only, at their average price and with no
+ * commission: on its own it is part of one day, before costs, put forward as
+ * the desk. The pages call such a desk unread (nothingRead) and print no
+ * figure for it — so nothing of it may be inside a total either.
+ */
+export const orderListCounts = (h: { liveOk: boolean; archiveOk: boolean }): boolean => h.liveOk || h.archiveOk;
+
+/**
+ * Whether a desk's figure for today is known at all. It is not when the
+ * broker could not be asked and nothing of today is in what was read
+ * instead: that is not a day without trades, it is a day nobody could ask
+ * about. (A saved history that holds some of today's fills gives a figure —
+ * short of anything traded since, which the page says.)
+ */
+export const todayIsKnown = (
+  h: { liveOk: boolean; ordersOk?: boolean; trades: ReadonlyArray<{ time: number }> },
+  todayKey: string,
+  dayOf: (ms: number) => string,
+): boolean => fillsAreCurrent(h) || h.trades.some((t) => dayOf(t.time) === todayKey);
+
+/**
+ * Do the fills in hand run up to now? They do when the broker's own list
+ * answered, or (IBKR) its order list did, which holds everything that filled
+ * today. Fills read from the saved history alone stop where the saving
+ * stopped — so they are not expected to end where the broker's positions are,
+ * and checking them against those positions proves nothing. The page already
+ * says, for such a desk, that whatever was traded since is missing; a second
+ * warning that "the history does not reach back" would give the wrong reason.
+ */
+export const fillsAreCurrent = (h: { liveOk: boolean; ordersOk?: boolean }): boolean => h.liveOk || h.ordersOk === true;
+
+/**
+ * The fills were read but the order list was not (IBKR). The order list is
+ * where a fill shows in the minutes before the broker lists its execution,
+ * so without it the newest fills may be missing from today's figure — and
+ * nothing else on the page would say so. (With the fills unread as well,
+ * fillsUnreadNote covers it.)
+ */
+export const orderListUnread = (h: { liveOk: boolean; ordersOk?: boolean }): boolean => h.liveOk && h.ordersOk === false;
+
+/**
+ * In words: fills known from the order list alone (see provisionalFills).
+ * Why they are known from there only decides the sentence. The broker has
+ * not listed them yet — or it has, price, time and commission, and it was
+ * this page that could not read its list of fills (`fillsRead` false).
+ * `figure` is what the page calls the number that can still move.
+ */
+export function orderListOnlyNote(count: number, fillsRead: boolean, figure: string): string {
+  const head = count === 1 ? "One of today's fills is" : `${count} of today's fills are`;
+  const its = count === 1 ? "its" : "their";
+  return fillsRead
+    ? `${head} known from the order list only — the broker has not reported ${its} exact price, time and commission yet, so ${figure} can change once it does, usually within a few minutes.`
+    : `${head} known from the order list only — ${its} exact price, time and commission could not be read, so ${figure} can change once they are.`;
+}
+
+/**
+ * In words: the saved fills of a desk whose fills were NOT read from the
+ * broker do not end on what it holds (which may be nothing at all). Fills
+ * are missing from the saved history.
+ * The newest ones, most likely, and then its figures are short; but one
+ * missing from the middle makes them wrong, and nothing here can tell the two
+ * apart. Said beside the note that the fills could not be read — not as the
+ * warning a desk with all its fills in hand gets, whose reason ("the history
+ * does not reach back") would be the wrong one.
+ */
+export function savedFillsOffNote(short: string, symbols: string[]): string {
+  const these = symbols.length === 1 ? "that symbol" : "those symbols";
+  return `${short}'s saved fills for ${symbols.join(", ")} do not end on what it holds: fills are missing from the saved history, so realized for ${these} may be wrong as well as short.`;
+}
+
+/** How long a page's figures may go without a fresh read before it says so. Reads are 15 s apart. */
+export const READ_STALE_MS = 90_000;
+
+/**
+ * Has a page gone too long without a fresh read? A read that hangs, or a
+ * browser that has gone offline, leaves the last figures on screen with
+ * nothing to say they are old. `readAt` is when the last read came in (0:
+ * none yet).
+ */
+export const readIsStale = (readAt: number, now: number): boolean => readAt > 0 && now - readAt > READ_STALE_MS;
 
 /**
  * Is this row ready to be saved? A row is saved once and never corrected, so
@@ -145,6 +317,45 @@ export async function readAllRows<T extends ArchiveRowLike>(
   return out;
 }
 
+/**
+ * The whole saved history, or an error — never a part of it passed off as all.
+ *
+ * `page` reads one page; `single` is the plain read, which the database cuts
+ * at its own limit (a thousand rows, here) whatever limit it is given. A page
+ * that fails is asked for once more, since one dropped request is not a
+ * history that cannot be read. If the paged read still fails, the plain read
+ * stands in only when it is known to be everything: as many rows as the
+ * database says the table has or, where it does not say, fewer than a full
+ * page. A cut answer says nothing about what lies beyond it, and a walk begun
+ * at the newest thousand rows starts in the middle of positions: a wrong
+ * total, for as long as that poll is on screen, with the desk still marked as
+ * read.
+ */
+export async function readWholeArchive<T extends ArchiveRowLike>(
+  page: (from: number, to: number) => Promise<{ rows: T[]; total: number | null }>,
+  single: (limit: number) => Promise<{ rows: T[]; total: number | null }>,
+  isMissing: (e: unknown) => boolean,
+  pageSize = 1000,
+): Promise<T[]> {
+  const twice = async (from: number, to: number) => {
+    try {
+      return await page(from, to);
+    } catch (e) {
+      // A table that is not there will not be there the second time either.
+      if (isMissing(e)) throw e;
+      return page(from, to);
+    }
+  };
+  try {
+    return await readAllRows(twice, pageSize);
+  } catch (e) {
+    if (isMissing(e)) throw e;
+    const { rows, total } = await single(pageSize);
+    if (total === null ? rows.length >= pageSize : rows.length < total) throw e;
+    return rows;
+  }
+}
+
 /** An order as the provisional layer needs it. */
 export interface FilledOrderLike {
   orderId: string | number;
@@ -162,6 +373,8 @@ export interface FilledOrderLike {
 
 /** How far before its order's stamp an execution's whole-second time may fall. */
 const SENT_SLACK_MS = 5000;
+/** How far from its order's average the unreported rest of it may be priced. */
+const REST_PRICE_BAND = 0.2;
 
 /**
  * Filled orders the broker has not yet reported as executions, as provisional
@@ -230,7 +443,14 @@ export function provisionalFills(
       id: String(o.orderId),
       t: Number(o.timeMs) || 0,
       px: Number(o.avgPrice) > 0 ? Number(o.avgPrice) : Number(o.price) || 0,
+      /** `px` is what the order filled at, and not the limit it was given. */
+      avg: Number(o.avgPrice) > 0,
+      filled: Number(o.filled) || 0,
       left: Number(o.filled) || 0,
+      /** What the executions known to be this order's came to. */
+      paid: 0,
+      /** An execution was given to this order on a guess (step 3). */
+      guessed: false,
     }))
     .filter((c) => c.left > 0 && c.t > 0 && c.px > 0 && (c.o.side === "BUY" || c.o.side === "SELL"))
     .sort((a, b) => a.t - b.t);
@@ -246,13 +466,17 @@ export function provisionalFills(
     const k = book(r.symbol, r.side);
     if (r.orderId) {
       const named = byId.get(String(r.orderId));
-      if (named && book(named.o.symbol, named.o.side) === k) named.left -= r.quantity;
+      if (named && book(named.o.symbol, named.o.side) === k) {
+        named.left -= r.quantity;
+        named.paid += r.quantity * r.price;
+      }
       continue;
     }
     if (r.orderRef) {
       const sameRef = cand.filter((c) => c.o.orderRef === r.orderRef && book(c.o.symbol, c.o.side) === k);
       if (sameRef.length === 1) {
         sameRef[0].left -= r.quantity;
+        sameRef[0].paid += r.quantity * r.price;
         continue;
       }
       if (sameRef.length === 0) continue;
@@ -273,6 +497,7 @@ export function provisionalFills(
       const used = Math.min(r.left, c.left);
       r.left -= used;
       c.left -= used;
+      c.guessed = true;
     }
   }
 
@@ -281,16 +506,26 @@ export function provisionalFills(
   for (const c of cand) {
     // a hair of floating-point residue is not a fill
     if (!(c.left > 1e-6)) continue;
+    // The order's price is the average over everything it has filled. Where
+    // part of it is already reported, what is left traded at whatever makes
+    // that average come out: 100 of 200 reported at 10.00 under an average of
+    // 10.25 leaves 100 at 10.50, not at 10.25. Only where the reported part is
+    // known to be this order's, only a price an order could have filled at
+    // beside its own average — and only where the order says what it filled
+    // at: worked back from a limit, the rest comes out at a price nothing
+    // traded at (50 of 100 reported at 43.65 on a 44 limit would leave 44.35).
+    const rest = c.avg && c.paid > 0 && !c.guessed ? (c.px * c.filled - c.paid) / c.left : 0;
+    const price = rest > 0 && Math.abs(rest - c.px) <= c.px * REST_PRICE_BAND ? rest : c.px;
     out.push({
       executionId: `ord-${c.id}`,
       symbol: c.o.symbol,
       side: c.o.side as Trade["side"],
       quantity: c.left,
-      price: c.px,
+      price,
       time: dayOf(c.t) === today ? c.t : now,
       // Not known until the execution itself arrives. The page says so.
       commission: 0,
-      netAmount: c.px * c.left,
+      netAmount: price * c.left,
       orderRef: "provisional",
     });
   }
@@ -318,4 +553,54 @@ export function feesForFilled(fees: number, filled: number, ordered: number): nu
   if (!(fees > 0)) return 0;
   if (!(ordered > 0)) return fees;
   return fees * Math.min(1, Math.max(0, filled / ordered));
+}
+
+/**
+ * Which order book stands once the whole book has been asked for again.
+ *
+ * `answer` is null when the read failed. An order does not leave the book, so
+ * a book that had orders is not replaced by a failure, nor by an empty answer
+ * — E*TRADE says "no orders" with an empty reply, and that is also all it can
+ * say when it has lost its place. The kept book stands and the question is put
+ * again. Null: there is nothing to stand on.
+ */
+export function standingBook<O>(kept: O[] | null, answer: O[] | null): { orders: O[]; fresh: boolean } | null {
+  if (answer && (answer.length > 0 || !kept || kept.length === 0)) return { orders: answer, fresh: true };
+  return kept ? { orders: kept, fresh: false } : null;
+}
+
+/**
+ * The order list kept from an earlier read, if it may stand in for a read
+ * that failed or came back empty (IBKR, see getOrdersForFills): one that had
+ * orders in it, of this account, and younger than `maxAgeMs`. An EMPTY kept
+ * list is nothing to stand on. Standing on it reports "the order list was
+ * read" for a desk nothing at all was read from, and the page then prints a
+ * figure for a day it knows nothing about.
+ */
+export function keptOrderList<O>(
+  last: { at: number; account: string; rows: O[] } | null,
+  account: string,
+  now: number,
+  maxAgeMs: number,
+): O[] | null {
+  return last && last.rows.length > 0 && last.account === account && now - last.at < maxAgeMs ? last.rows : null;
+}
+
+/**
+ * Has the two-year book come back short?
+ *
+ * It is read with dates and holds everything the plain read holds, which only
+ * reaches back a month. So an order the plain read shows, old enough to have
+ * been there when the book was read, and not in it, means the book stopped
+ * early — and a history built on it starts partway through. (`settleMs`: an
+ * order placed in the book's last moments may not have been listed yet.)
+ */
+export function bookIsShort<O extends { orderId: string | number; timeMs: number }>(
+  whole: O[],
+  recent: O[],
+  wholeReadAt: number,
+  settleMs = 60_000,
+): boolean {
+  const have = new Set(whole.map((o) => String(o.orderId)));
+  return recent.some((o) => o.timeMs > 0 && o.timeMs < wholeReadAt - settleMs && !have.has(String(o.orderId)));
 }

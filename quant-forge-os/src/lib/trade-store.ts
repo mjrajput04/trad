@@ -5,8 +5,8 @@
 
 import { supabase } from "@/integrations/supabase/client";
 import { activeBroker, BROKERS, type BrokerId } from "./broker";
-import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows, readyToSave } from "./trade-merge";
-import { summarizeDesk } from "./pnl";
+import { keepArchivedRow, mergeHistory, nothingRead, orderListCounts, provisionalFills, readWholeArchive, readyToSave, todayIsKnown } from "./trade-merge";
+import { dayKey, summarizeDesk } from "./pnl";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
 import { getTrades, type Position, type Trade } from "./api/broker";
@@ -97,13 +97,13 @@ const rowToTrade = (r: any): Trade => ({
  * table can hold rows that are not this desk's). Whole means paged: the
  * database hands back a thousand rows a request however many are asked for,
  * so a single read would stop at the newest thousand and the walk would start
- * mid-position without anything on the page saying so.
+ * mid-position without anything on the page saying so. Whole, or an error:
+ * see readWholeArchive for what happens when a page of it cannot be read.
  */
 async function archivedFor(broker: BrokerId): Promise<Trade[]> {
   const table = tableFor(broker);
-  let rows: any[];
-  try {
-    rows = await readAllRows(async (from, to) => {
+  const rows = await readWholeArchive<any>(
+    async (from, to) => {
       const { data, error, count } = await (supabase as any)
         .from(table)
         .select("*", { count: "exact" })
@@ -112,20 +112,18 @@ async function archivedFor(broker: BrokerId): Promise<Trade[]> {
         .range(from, to);
       if (error) throw error;
       return { rows: data ?? [], total: typeof count === "number" ? count : null };
-    });
-  } catch (e: any) {
-    // A table that is not there will not be there for a simpler question either.
-    if (e?.code === "PGRST205" || e?.code === "42P01") throw e;
-    // Anything else: the read as it always was. If that fails too, the caller
-    // hears about it.
-    const { data, error } = await (supabase as any)
-      .from(table)
-      .select("*")
-      .order("traded_at", { ascending: false })
-      .limit(10000);
-    if (error) throw error;
-    rows = data ?? [];
-  }
+    },
+    async (limit) => {
+      const { data, error, count } = await (supabase as any)
+        .from(table)
+        .select("*", { count: "exact" })
+        .order("traded_at", { ascending: false })
+        .limit(limit);
+      if (error) throw error;
+      return { rows: data ?? [], total: typeof count === "number" ? count : null };
+    },
+    isNoTable,
+  );
   return rows.filter((r) => keepArchivedRow(r, broker)).map(rowToTrade);
 }
 
@@ -143,14 +141,25 @@ export async function getArchivedTrades(): Promise<Trade[]> {
 const etDay = (t: number) =>
   new Date(t).toLocaleDateString("en-CA", { timeZone: "America/New_York" });
 
-async function getProvisionalFills(real: Trade[], broker: BrokerId = activeBroker()): Promise<Trade[]> {
+async function provisionalLayer(real: Trade[], broker: BrokerId): Promise<{ rows: Trade[]; ordersOk?: boolean }> {
   // E*TRADE needs none of this: its executions are BUILT from the order book
   // (see getTrades there), so an order can never be ahead of its own trade.
   // Running it anyway only risks counting the same fill twice.
-  if (broker === "etrade") return [];
-  const orders = await ibkrApi.getOrders().catch(() => []);
+  if (broker === "etrade") return { rows: [] };
+  let orders: Awaited<ReturnType<typeof ibkrApi.getOrders>>;
+  try {
+    // The last list that had orders in it stands in for a read that failed
+    // or came back empty, for a couple of minutes: see getOrdersForFills.
+    orders = await ibkrApi.getOrdersForFills();
+  } catch {
+    return { rows: [], ordersOk: false };
+  }
   // Which order each known execution belongs to is worked out in trade-merge.
-  return provisionalFills(orders, real, Date.now(), etDay);
+  return { rows: provisionalFills(orders, real, Date.now(), etDay), ordersOk: true };
+}
+
+async function getProvisionalFills(real: Trade[], broker: BrokerId = activeBroker()): Promise<Trade[]> {
+  return (await provisionalLayer(real, broker)).rows;
 }
 
 /**
@@ -227,6 +236,12 @@ export interface BrokerHistory {
   saveError: string | null;
   /** Whichever side failed, in words, for a page that must not imply a total is whole. */
   error: string | null;
+  /**
+   * IBKR, read through getBrokerHistoryLive: the order list answered, so what
+   * filled today is in `trades` even where the list of fills is not. Absent
+   * where there is no such layer.
+   */
+  ordersOk?: boolean;
 }
 
 // A table that is not there will not appear between two polls. Asking for it
@@ -303,15 +318,12 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
       const { error: upsertError } = await (supabase as any)
         .from(table)
         .upsert(rows, { onConflict: "execution_id", ignoreDuplicates: true });
-      if (upsertError) {
-        const message = upsertError.message ?? "the saved history refused the write";
-        if (isNoTable(upsertError)) {
-          archiveError = message;
-          noTable.set(table, { at: Date.now(), message });
-        } else {
-          saveError = message;
-        }
-      }
+      // A refused write is fills not saved, whatever reason it gives. Whether
+      // there is a saved history to READ is for the read below to say: a write
+      // can be turned away (by a rule, by a trigger) from a table that reads
+      // perfectly well, and taking its word for "no table" left that table
+      // unread for as long as the page stayed open.
+      if (upsertError) saveError = upsertError.message ?? "the saved history refused the write";
     }
   }
 
@@ -322,7 +334,11 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
     } catch (e: any) {
       const message: string = e?.message ?? "the saved history could not be read";
       archiveError = message;
-      if (isNoTable(e)) noTable.set(table, { at: Date.now(), message });
+      if (isNoTable(e)) {
+        noTable.set(table, { at: Date.now(), message });
+        // No table: that is why the write failed too. One fact, said once.
+        saveError = null;
+      }
     }
   }
 
@@ -351,9 +367,18 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
  */
 export async function getBrokerHistoryLive(broker: BrokerId): Promise<BrokerHistory> {
   const h = await getBrokerHistory(broker);
-  if (!h.liveOk) return h;
-  const provisional = await getProvisionalFills(h.trades, broker).catch(() => [] as Trade[]);
-  return provisional.length ? { ...h, trades: [...provisional, ...h.trades].sort((a, b) => b.time - a.time) } : h;
+  // Not on a desk whose fills and saved history both went unread: the page
+  // prints no figure for it, so nothing of it may be in a total either (see
+  // orderListCounts).
+  if (!orderListCounts(h)) return h;
+  // Also when the list of fills could not be read. The order list is another
+  // question to the gateway, and when only the first one fails (the fills
+  // endpoint is paced, and refuses for minutes at a time) the second still
+  // holds everything that filled today. With no session it fails as well, and
+  // adds nothing.
+  const layer = await provisionalLayer(h.trades, broker).catch(() => ({ rows: [] as Trade[], ordersOk: false }));
+  const trades = layer.rows.length ? [...layer.rows, ...h.trades].sort((a, b) => b.time - a.time) : h.trades;
+  return { ...h, trades, ordersOk: layer.ordersOk };
 }
 
 /**
@@ -419,8 +444,11 @@ export async function loadDesk(broker: BrokerId): Promise<DeskData> {
   return { broker, history, positions, ownRealized };
 }
 
-/** A desk nothing could be read from: no broker session and no saved history. */
-export const deskUnread = (d: DeskData): boolean => !d.history.liveOk && !d.history.archiveOk;
+/** A desk nothing could be read from: no broker session and nothing saved to stand in. */
+export const deskUnread = (d: DeskData): boolean => nothingRead(d.history);
+
+/** Whether this desk's figure for the day `todayKey` names is known at all: see todayIsKnown. */
+export const deskTodayKnown = (d: DeskData, todayKey: string): boolean => todayIsKnown(d.history, todayKey, dayKey);
 
 /**
  * Every desk, for the profit pages.

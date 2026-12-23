@@ -23,12 +23,22 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Building2, Layers, Loader2, Scale, TrendingUp } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { deskUnread, loadDesks } from "@/lib/trade-store";
-import { dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
+import { deskTodayKnown, deskUnread, loadDesks } from "@/lib/trade-store";
+import {
+  fillsAreCurrent,
+  fillsUnreadNote,
+  fillsWithoutCost,
+  orderListOnlyNote,
+  orderListUnread,
+  readIsStale,
+  savedFillsOffNote,
+} from "@/lib/trade-merge";
+import { clockET, dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
 import { brokerInfo, type BrokerId } from "@/lib/broker";
 import { fmtMoney } from "@/lib/market-data";
 import { etClock } from "@/lib/session";
 import { useLivePrices, repriced } from "@/hooks/use-live-prices";
+import { useNow } from "@/hooks/use-now";
 
 export const Route = createFileRoute("/_app/combined")({
   head: () => ({
@@ -71,12 +81,20 @@ interface Side {
   dayStamp: Map<string, number>;
   /** Symbols whose fills do not add up to what the broker says is open. */
   mismatched: string[];
+  /** Symbols held with no fill for them in the history at all. */
+  untracked: string[];
+  /** False when the desk could not be asked about today and nothing of today was saved. */
+  todayKnown: boolean;
   /** Today's fills known from the order list only: their commission is still to come. */
   pending: number;
   /** What the broker itself says it realized today, where it says. */
   own: number | null;
   liveOk: boolean;
   archiveOk: boolean;
+  /** The order list answered: today's fills are here even if the list of fills is not. */
+  ordersOk: boolean;
+  /** The fills in hand run up to now (see fillsAreCurrent): a mismatch then means what the warning says. */
+  current: boolean;
   /** Nothing could be read from this desk at all: its figures are unknown, not zero. */
   unread: boolean;
   error: string | null;
@@ -98,20 +116,24 @@ function Tile({
   return (
     <div className={`rounded-2xl glass hairline p-4 ${className ?? ""}`}>
       <div className="text-[10px] uppercase tracking-wider text-muted-foreground">{label}</div>
-      <div className={`mt-1 text-xl font-semibold num ${valueTone ?? ""}`}>{value}</div>
+      <div className={`mt-1 text-base min-[360px]:text-lg sm:text-xl font-semibold num whitespace-nowrap ${valueTone ?? ""}`}>{value}</div>
       {sub ? <div className="mt-0.5 text-[11px] text-muted-foreground">{sub}</div> : null}
     </div>
   );
 }
 
 function Combined() {
-  const { data, isLoading, isError, error } = useQuery({
+  const { data, isLoading, isError, error, dataUpdatedAt } = useQuery({
     // The Analysis page reads through the same query, so the two always agree.
     queryKey: ["desks-pnl"],
     queryFn: loadDesks,
     refetchInterval: 15_000,
   });
   const desks = data ?? [];
+  // A read that hangs, or a browser that goes offline, leaves the last
+  // figures standing with nothing to say they are old — and nothing redraws
+  // the page then, either. So the clock is read on a timer of its own.
+  const stale = readIsStale(dataUpdatedAt, useNow(5_000));
 
   // What is open is priced the way the Positions page prices it: from the live
   // price, not from the broker's own mark, which is cached for up to a minute
@@ -122,6 +144,10 @@ function Combined() {
     [...new Set(held.filter((p) => p.quantity !== 0 && p.assetClass === "STK").map((p) => p.symbol))],
     "combined",
   );
+  // A share no source has a live price for, and anything that is not a share,
+  // stands at the broker's own mark (see repriced) — and is not called live.
+  const openRows = held.filter((p) => p.quantity !== 0);
+  const atMark = openRows.filter((p) => p.assetClass !== "STK" || livePrice(p.symbol) === undefined).length;
 
   if (isLoading) {
     return (
@@ -194,10 +220,14 @@ function Combined() {
       byDay: r.byDayKey,
       dayStamp,
       mismatched: desk.mismatched,
+      untracked: desk.untracked,
+      todayKnown: deskTodayKnown(d, todayKey),
       pending: d.history.trades.filter((t) => t.orderRef === "provisional" && dayKey(t.time) === todayKey).length,
       own: info.reportsRealizedPnl && ownComparable ? d.ownRealized : null,
       liveOk: d.history.liveOk,
       archiveOk: d.history.archiveOk,
+      ordersOk: d.history.ordersOk === true,
+      current: fillsAreCurrent(d.history),
       unread: deskUnread(d),
       error: d.history.error,
     };
@@ -205,12 +235,18 @@ function Combined() {
 
   const realized = sides.reduce((a, s) => a + s.realized, 0);
   const today = sides.reduce((a, s) => a + s.today, 0);
+  // A desk that could not be asked about today has not had a day without
+  // trades: its figure for today is not known, and is printed as that.
+  const todayOf = (s: Side) => (s.unread || !s.todayKnown ? null : s.today);
+  const todayKnown = sides.some((s) => todayOf(s) !== null);
   const unrealizedKnown = sides.filter((s) => s.unrealized !== null);
   const unrealized = unrealizedKnown.reduce((a, s) => a + (s.unrealized ?? 0), 0);
   const trips = sides.reduce((a, s) => a + s.trips, 0);
   const wins = sides.reduce((a, s) => a + s.wins, 0);
   const winRate = trips > 0 ? (wins / trips) * 100 : null;
   const pending = sides.reduce((a, s) => a + s.pending, 0);
+  // Known from the order list because the list of fills itself was not read.
+  const pendingUnread = sides.some((s) => s.pending > 0 && !s.liveOk);
   // Fills that were read but could not be saved take nothing off this page
   // today. They will, once the broker stops returning them.
   const unsaved = desks.flatMap((d) =>
@@ -219,11 +255,49 @@ function Combined() {
       : [],
   );
 
+  // The order list is where a fill shows before the broker lists its
+  // execution. Unread, the newest fills may be missing with nothing to say so.
+  const noOrders = desks.flatMap((d) =>
+    orderListUnread(d.history)
+      ? [`${brokerInfo(d.broker).short}'s order list could not be read, so a fill made in the last few minutes may not be counted yet.`]
+      : [],
+  );
+  // A desk that answered for its fills but not for what it holds: its open
+  // P&L is in no total here, and its fills cannot be checked against it.
+  const noPositions = sides
+    .filter((s) => s.liveOk && s.unrealized === null)
+    .map((s) => `${s.short}'s open positions could not be read: what is open there is not counted, and its fills could not be checked against it.`);
+
+  // Fills counted with no commission because nobody knows what they cost:
+  // the broker has stopped listing it and no saved copy has it.
+  const nowMs = Date.now();
+  const noCost = desks.flatMap((d) => {
+    const rows = fillsWithoutCost(d.history.trades, nowMs);
+    if (!rows.length) return [];
+    const days = [...new Set(rows.map((t) => shortDate(t.time)))].reverse();
+    return [
+      `${brokerInfo(d.broker).short} no longer lists what ${rows.length === 1 ? "one of its fills" : `${rows.length} of its fills`} cost (${days.length > 3 ? `${days.length} days` : days.join(", ")}), and the saved history has no copy of it either.`,
+    ];
+  });
+
+  // Held, with no fill for it anywhere in the history. Nothing is wrong
+  // because of it, so it is a note and not the warning. (Not for a desk
+  // whose history was not read: the note that says so covers what it holds.)
+  const untracked = sides.flatMap((s) =>
+    s.untracked.length && !s.unread
+      ? [
+          `${s.short} holds ${s.untracked.join(", ")} and this history has no fill for ${s.untracked.length === 1 ? "it" : "them"}.`,
+        ]
+      : [],
+  );
+
   // A side that could not be read at all contributes nothing and makes the
   // total a guess. Name those plainly rather than letting the number stand.
   const incomplete = sides.filter((s) => !s.liveOk || !s.archiveOk);
   // And a side whose fills do not add up to what it holds: see summarizeDesk.
-  const mismatched = sides.flatMap((s) => s.mismatched.map((sym) => `${sym} (${s.short})`));
+  // (Where the fills were not read from the broker, the note that says so
+  // carries it, with the reason that applies there: see savedFillsOffNote.)
+  const mismatched = sides.filter((s) => s.current).flatMap((s) => s.mismatched.map((sym) => `${sym} (${s.short})`));
 
   // Combined daily P&L: add the brokers together day by day.
   const dayTotals = new Map<string, number>();
@@ -264,6 +338,11 @@ function Combined() {
         <p className="text-sm text-muted-foreground">
           Every broker added together — today, since the history began, and what is still open.
         </p>
+        <p className={`text-[11px] mt-0.5 ${stale ? "text-warn" : "text-muted-foreground"}`}>
+          {stale
+            ? `Last read at ${clockET(dataUpdatedAt)} New York time and not refreshed since: the figures below are as they stood then.`
+            : `As of ${clockET(dataUpdatedAt)} New York time`}
+        </p>
       </div>
 
       {mismatched.length > 0 && (
@@ -273,11 +352,12 @@ function Combined() {
             <span className="font-semibold">These figures are not reliable right now.</span>{" "}
             <span className="text-muted-foreground">
               Walking the fills for{" "}
-              <span className="font-semibold text-foreground">{mismatched.join(", ")}</span> ends on a
-              position the broker does not report holding, which means the history here does not reach
-              back to where those positions were opened. Without the opening fills there is no cost
-              basis, so the realized numbers for those symbols are wrong rather than merely incomplete —
-              and so is every total here that includes them.
+              <span className="font-semibold text-foreground">{mismatched.join(", ")}</span> does not end
+              where the broker says the position is. If this clears on the next read, the broker's list
+              of positions was a moment behind its fills. If it stays, the history here does not reach
+              back to where the position was opened: without the opening fills there is no cost basis,
+              so the realized numbers for those symbols are wrong rather than merely incomplete — and so
+              is every total here that includes them.
             </span>
           </div>
         </div>
@@ -293,7 +373,13 @@ function Combined() {
                 .map((s) =>
                   s.liveOk
                     ? `${s.short} — its saved history could not be read (${s.error ?? "archive unavailable"}). What ${s.short} itself still reports is counted; anything older than that is not.`
-                    : `${s.short} — ${s.error ?? "no session"}. Reconnect it and this page will add it in.`,
+                    : fillsUnreadNote({
+                        short: s.short,
+                        reason: s.error,
+                        unread: s.unread,
+                        ordersOk: s.ordersOk,
+                        positionsRead: s.unrealized !== null,
+                      }) + (!s.current && s.mismatched.length ? ` ${savedFillsOffNote(s.short, s.mismatched)}` : ""),
                 )
                 .join(" ")}
             </span>
@@ -305,9 +391,9 @@ function Combined() {
         <Tile
           className="col-span-2 lg:col-span-1"
           label={`Realized today · ${todayName}`}
-          value={signed(today)}
-          valueTone={tone(today)}
-          sub={`${sides.map((s) => `${s.short} ${s.unread ? "—" : signed(s.today)}`).join(" · ")} · after costs`}
+          value={todayKnown ? signed(today) : "—"}
+          valueTone={todayKnown ? tone(today) : undefined}
+          sub={`${sides.map((s) => `${s.short} ${todayOf(s) === null ? "—" : signed(s.today)}`).join(" · ")} · after costs`}
         />
         <Tile
           label="Realized to date"
@@ -321,7 +407,9 @@ function Combined() {
           valueTone={unrealizedKnown.length ? tone(unrealized) : undefined}
           sub={
             unrealizedKnown.length === sides.length
-              ? "at live prices, both brokers"
+              ? atMark > 0
+                ? `${atMark} of ${openRows.length} at the broker's own mark — no live price`
+                : "at live prices, both brokers"
               : unrealizedKnown.length
                 ? `${unrealizedKnown.map((s) => s.short).join(" + ")} only`
                 : "no broker could be asked"
@@ -348,16 +436,36 @@ function Combined() {
 
       {pending > 0 && (
         <p className="text-[11px] text-muted-foreground -mt-2">
-          {pending === 1 ? "One of today's fills is" : `${pending} of today's fills are`} known from the order
-          list only — the broker has not reported {pending === 1 ? "its" : "their"} commission yet, so today
-          reads a little high until it does, usually within a few minutes.
+          {orderListOnlyNote(pending, !pendingUnread, "today's figure")}
+        </p>
+      )}
+
+      {noOrders.length > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">{noOrders.join(" ")}</p>
+      )}
+
+      {noPositions.length > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">{noPositions.join(" ")}</p>
+      )}
+
+      {noCost.length > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">
+          {noCost.join(" ")} Those fills are counted with no commission, so realized reads high by what
+          they cost once their positions are closed.
+        </p>
+      )}
+
+      {untracked.length > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">
+          {untracked.join(" ")} Open P&amp;L counts what is held; no realized figure here includes it.
         </p>
       )}
 
       {unsaved.length > 0 && (
         <p className="text-[11px] text-muted-foreground -mt-2">
-          {unsaved.join(" ")} Nothing is missing from this page because of it — but a broker only keeps its
-          fills for so long, and what is not saved by then is gone from here too.
+          {unsaved.join(" ")} Nothing is missing from this page today because of it — but a broker lists a
+          fill, and what it cost, only for so long, and what has not been saved by then is counted without
+          its cost or not at all.
         </p>
       )}
 
@@ -372,7 +480,7 @@ function Combined() {
               </div>
               {!s.liveOk || !s.archiveOk ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-warn/15 text-warn font-semibold shrink-0">
-                  {s.liveOk ? "no saved history" : "not connected"}
+                  {s.liveOk ? "no saved history" : s.unrealized !== null || (!s.unread && s.ordersOk) ? "fills not read" : "not connected"}
                 </span>
               ) : (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-bull/15 text-bull font-semibold shrink-0">
@@ -384,7 +492,7 @@ function Combined() {
             <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-2 gap-y-3">
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Today</div>
-                <div className={`num text-base font-semibold whitespace-nowrap ${s.unread ? "" : tone(s.today)}`}>{s.unread ? "—" : signed(s.today)}</div>
+                <div className={`num text-base font-semibold whitespace-nowrap ${todayOf(s) === null ? "" : tone(s.today)}`}>{todayOf(s) === null ? "—" : signed(s.today)}</div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">To date</div>
@@ -406,7 +514,9 @@ function Combined() {
 
             <div className="mt-2 text-[10.5px] text-muted-foreground leading-snug">
               {s.unread
-                ? "Could not be read — nothing from it is counted in the totals above"
+                ? s.unrealized !== null
+                  ? "Its fills could not be read — none of them is counted in the totals above; its open positions are"
+                  : "Could not be read — nothing from it is counted in the totals above"
                 : s.firstMs !== null
                   ? `To date is since ${shortDate(s.firstMs)}`
                   : "No fills in the history yet"}
@@ -423,7 +533,9 @@ function Combined() {
             {s.error ? (
               <div className="mt-2 text-[10.5px] text-warn leading-snug">
                 {!s.liveOk && !s.unread
-                  ? "From the saved history only — anything traded since it was last saved is not here. "
+                  ? s.ordersOk
+                    ? "The saved history and the order list stand in for the list of fills, which could not be read. "
+                    : "From the saved history only — anything traded since it was last saved is not here. "
                   : ""}
                 {s.error}
               </div>
@@ -477,20 +589,20 @@ function Combined() {
             <span className="text-sm font-semibold">By symbol, to date — across every broker</span>
           </div>
           <div className="grid grid-cols-12 text-[10px] uppercase tracking-wider text-muted-foreground pb-2">
-            <div className="col-span-4">Symbol</div>
+            <div className="col-span-3">Symbol</div>
             <div className="col-span-3">Traded at</div>
             <div className="col-span-2 text-right">Trips</div>
-            <div className="col-span-3 text-right">Realized</div>
+            <div className="col-span-4 text-right">Realized</div>
           </div>
           <div className="space-y-1">
             {leaderboard.map((s) => (
               <div key={s.symbol} className="grid grid-cols-12 items-center text-[12px] py-1.5 border-t border-border/40">
-                <div className="col-span-4 font-semibold">{s.symbol}</div>
+                <div className="col-span-3 font-semibold">{s.symbol}</div>
                 <div className="col-span-3 text-[10.5px] text-muted-foreground">
                   {[...s.desks].join(" + ")}
                 </div>
                 <div className="col-span-2 text-right num text-muted-foreground">{s.trips}</div>
-                <div className={`col-span-3 text-right num font-semibold whitespace-nowrap ${tone(s.realized)}`}>
+                <div className={`col-span-4 text-right num font-semibold whitespace-nowrap ${tone(s.realized)}`}>
                   {signed(s.realized)}
                 </div>
               </div>
@@ -508,7 +620,7 @@ function Combined() {
         that begins partway through a position gives wrong figures for that stock — the warning
         above appears when what the fills leave over does not match what the broker holds. "Today"
         is the New York calendar day; "to date" is everything since each broker's history here
-        begins. What is open is valued at the live price.
+        begins. What is open is valued at the live price, or at the broker's own mark where there is none.
       </p>
     </div>
   );

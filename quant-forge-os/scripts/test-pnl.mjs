@@ -7,8 +7,31 @@
 // account itself reported as realized for PANW, MP and USAR that day. If this
 // file agrees with the broker to the cent, so does the page.
 
-import { computeRealized, dayKey, inWalkOrder, summarizeDesk } from "../src/lib/pnl.ts";
-import { COMMISSION_WAIT_MS, feesForFilled, keepArchivedRow, mergeHistory, provisionalFills, readAllRows, readyToSave } from "../src/lib/trade-merge.ts";
+import { clockET, computeRealized, dayKey, inWalkOrder, summarizeDesk } from "../src/lib/pnl.ts";
+import {
+  bookIsShort,
+  COMMISSION_WAIT_MS,
+  feesForFilled,
+  fillsAreCurrent,
+  fillsUnreadNote,
+  fillsWithoutCost,
+  keepArchivedRow,
+  keptOrderList,
+  mergeHistory,
+  nothingRead,
+  orderListCounts,
+  orderListOnlyNote,
+  orderListUnread,
+  provisionalFills,
+  READ_STALE_MS,
+  readAllRows,
+  readIsStale,
+  readWholeArchive,
+  readyToSave,
+  savedFillsOffNote,
+  standingBook,
+  todayIsKnown,
+} from "../src/lib/trade-merge.ts";
 
 let passed = 0;
 let failed = 0;
@@ -284,10 +307,18 @@ section("3. Each desk's archive holds only that desk");
   ok("mailer's E*TRADE row is not IBKR's", !keep({ execution_id: "etrade:199", broker: "etrade" }, "ibkr"));
   ok("…even where the column could not be added", !keep({ execution_id: "etrade:199" }, "ibkr"));
   ok("…even labelled IBKR by the column's default", !keep({ execution_id: "etrade:199", broker: "ibkr" }, "ibkr"));
-  ok("a row labelled E*TRADE is not IBKR's whatever its id", !keep({ execution_id: "12345", broker: "etrade" }, "ibkr"));
-  ok("the label is read loosely", !keep({ execution_id: "12345", broker: " ETrade " }, "ibkr") && keep({ execution_id: "12345", broker: " IBKR " }, "ibkr"));
-  ok("a desk nobody has heard of is not IBKR either", !keep({ execution_id: "12345", broker: "schwab" }, "ibkr"));
-  ok("an empty label says nothing", keep({ execution_id: "12345", broker: "" }, "ibkr") && keep({ execution_id: "12345", broker: null }, "ibkr"));
+  const IB2 = "0000e0d5.6769a1b2.01.02";
+  ok("a row labelled E*TRADE is not IBKR's whatever its id", !keep({ execution_id: IB2, broker: "etrade" }, "ibkr"));
+  ok("the label is read loosely", !keep({ execution_id: IB2, broker: " ETrade " }, "ibkr") && keep({ execution_id: IB2, broker: " IBKR " }, "ibkr"));
+  ok("a desk nobody has heard of is not IBKR either", !keep({ execution_id: IB2, broker: "schwab" }, "ibkr"));
+  ok("an empty label says nothing", keep({ execution_id: IB2, broker: "" }, "ibkr") && keep({ execution_id: IB2, broker: null }, "ibkr"));
+  // A bare number is E*TRADE's transaction id, left from the day both desks
+  // wrote to one table. The column that came later calls it IBKR's.
+  ok("a bare number is not an IBKR execution", !keep({ execution_id: "24345000012345" }, "ibkr"));
+  ok("…whatever the column's default calls it", !keep({ execution_id: "24345000012345", broker: "ibkr" }, "ibkr") && !keep({ execution_id: "7", broker: " IBKR " }, "ibkr"));
+  ok("…and it is not this app's E*TRADE fill either", !keep({ execution_id: "24345000012345", broker: "etrade" }, "etrade"));
+  ok("an id with digits in it is still an id", keep({ execution_id: "12345.01" }, "ibkr") && keep({ execution_id: "a12345" }, "ibkr") && keep({ execution_id: "12345a" }, "ibkr"));
+  ok("a row with no id at all goes by its label", keep({ broker: "ibkr" }, "ibkr") && keep({}, "ibkr") && !keep({ broker: "etrade" }, "ibkr"));
   ok("this app's E*TRADE fill is E*TRADE's", keep({ execution_id: "etord-199" }, "etrade"));
   ok("…and never IBKR's", !keep({ execution_id: "etord-199" }, "ibkr") && !keep({ execution_id: "etord-199", broker: "ibkr" }, "ibkr"));
   ok("the mailer's copy of an order is not read twice", !keep({ execution_id: "etrade:199", broker: "etrade" }, "etrade"));
@@ -344,6 +375,68 @@ section("4. Where the archive and the broker disagree, the broker stands");
   ok("a commission the broker lists stands over the saved one", mergeHistory([{ ...sale, commission: 9.99 }], [sale])[0].commission === 1.42);
   ok("and a listed commission of nothing is nothing", mergeHistory([{ ...sale, commission: 9.99 }], [{ ...sale, commission: 0 }])[0].commission === 0);
   ok("only the commission is taken: the live row's quantity stands", mergeHistory([{ ...sale, quantity: 1, commission: 1.42 }], [{ ...sale, commission: 0, commissionUnknown: true }])[0].quantity === 41);
+
+  // A saved zero has two meanings. Beside a charge on the same order it is
+  // the zero IBKR listed; with no charge anywhere on the order it was saved
+  // after IBKR had dropped the field, and is nobody's knowledge of anything.
+  const savedLate = DEC22.map((t, i) => (i === 0 ? t : { ...t, commission: 0 }));
+  const late = mergeHistory(savedLate, live22);
+  ok(
+    "saved a day late, at zero: those four fills go on saying their commission is unknown",
+    late.filter((x) => x.commissionUnknown).length === 4 && late.find((x) => x.orderId === "o-p0").commissionUnknown === undefined,
+    late.map((x) => `${x.orderId}:${x.commissionUnknown}`).join(),
+  );
+  near("…which is why they read 205.84", computeRealized(late).total, 205.84);
+  // The 14 and the 20 were listed at 0.0 and saved so; the 6 beside them was charged.
+  const only14and20 = DEC22.map((t, i) => (i === 1 || i === 3 ? { ...t, commission: 0, commissionUnknown: true } : t));
+  ok("a saved zero beside a charge IBKR still lists on the same order is a zero", mergeHistory(DEC22, only14and20).every((x) => !x.commissionUnknown));
+  ok("…and beside a charge that only the saved copy of that order's other fill has", m.filter((x) => x.orderId === "o-p1").every((x) => !x.commissionUnknown));
+  ok(
+    "a charge on some other order settles nothing",
+    mergeHistory(savedLate, live22).filter((x) => x.orderId === "o-p1").every((x) => x.commissionUnknown === true),
+  );
+  ok(
+    "a row that names no order has only its own saved copy to go by",
+    mergeHistory([{ ...sale, commission: 0 }, DEC22[0]], [{ ...sale, orderId: undefined, commission: 0, commissionUnknown: true }, DEC22[0]]).find((x) => x.executionId === sale.executionId).commissionUnknown === true,
+  );
+  const noOrder = mergeHistory([sale], [{ ...sale, orderId: undefined, commission: 0, commissionUnknown: true }])[0];
+  ok("…and a saved copy that was charged settles it", noOrder.commission === 1.42 && noOrder.commissionUnknown === undefined);
+  // However a saved copy writes a cost, it is a cost.
+  const minus = mergeHistory([{ ...sale, commission: -1.42 }], [{ ...sale, orderId: undefined, commission: 0, commissionUnknown: true }])[0];
+  ok("a saved cost written as a negative number is still a cost", minus.commission === -1.42 && minus.commissionUnknown === undefined);
+  const savedPair = (cost) => [
+    { ...DEC22[1], commission: cost },
+    { ...DEC22[3], commission: 0 },
+  ];
+  const unknownPair = [DEC22[1], DEC22[3]].map((t) => ({ ...t, commission: 0, commissionUnknown: true }));
+  ok("…and it vouches for the zero beside it on the same order", mergeHistory(savedPair(-1), unknownPair).every((x) => !x.commissionUnknown));
+  ok(
+    "an order id of nothing is no order: its rows do not vouch for one another",
+    mergeHistory(savedPair(1), unknownPair.map((t) => ({ ...t, orderId: "" }))).filter((x) => x.commissionUnknown).length === 1,
+  );
+
+  // What the page is told, so that it can say so.
+  const noon = et(23, "12:00:00");
+  ok("the fills counted without their cost are named", fillsWithoutCost(late, noon).length === 4 && fillsWithoutCost(late, noon).every((x) => x.commission === 0));
+  ok("none, when the saved copies answer", fillsWithoutCost(m, noon).length === 0);
+  const young = { ...sale, time: noon - 60_000, commission: 0, commissionUnknown: true };
+  ok("a fill in its first minutes is not one: its commission is on its way", fillsWithoutCost([young, DEC22[0]], noon).length === 0);
+  ok("…ten minutes on, it is", fillsWithoutCost([{ ...young, time: noon - COMMISSION_WAIT_MS }, DEC22[0]], noon).length === 1);
+  // Free is something only a fill whose cost is known can say.
+  const listedFree = { ...DEC22[0], commission: 0 };
+  ok(
+    "on a desk that is never charged, a fill without a commission is just a fill",
+    fillsWithoutCost([listedFree, ...live22.slice(1)], noon).length === 0 && fillsWithoutCost(live22, noon).length === 4,
+  );
+  ok("where no fill's cost is known at all, nothing says the desk is free: they are named", fillsWithoutCost(live22.slice(1), noon).length === 4);
+  ok(
+    "a fill known from the order list alone does not say so either",
+    fillsWithoutCost([{ ...listedFree, orderRef: "provisional" }, ...live22.slice(1)], noon).length === 4,
+  );
+  ok(
+    "a desk whose costs are written as negative numbers is a desk that is charged",
+    fillsWithoutCost([{ ...DEC22[0], commission: -1 }, ...live22.slice(1)], noon).length === 4,
+  );
 
   // What may be saved, since a saved row is never corrected.
   const at = et(23, "12:00:00");
@@ -418,6 +511,17 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
   const gone = [fill("MP", "BUY", 500, 40, 1, et(23, "03:00:00"), "o-gone", "auto-MP-0")];
   const g = prov(ORDERS, gone);
   ok("someone else's execution covers nobody", g.length === 5, `${g.length} rows`);
+  // …even one that traded after the newest order here was sent, in its stock and on its side.
+  const goneLate = prov(ORDERS, [fill("MP", "BUY", 212, 43.65, 1, et(23, "05:21:30"), "o-gone", "")]);
+  ok("an execution naming an order that is not listed is not spent on a listed one", goneLate.length === 5, `${goneLate.length} rows`);
+  // What a cancelled order filled before it was cancelled did trade.
+  const cancelled = prov([order("o-c", "MP", "SELL", 40, 43.9, et(23, "09:40:00"), "nova-c", "Canceled")], []);
+  ok("a cancelled order's part fill counts", cancelled.length === 1 && cancelled[0].quantity === 40 && cancelled[0].price === 43.9, JSON.stringify(cancelled));
+  // An execution that names nobody is only guessed to an order it could have come from.
+  const early = prov([order("o-e", "MP", "BUY", 100, 40, et(23, "10:00:00"), "")], [fill("MP", "BUY", 100, 40, 0.5, et(23, "09:59:30"), undefined, "")]);
+  ok("an unnamed execution half a minute older than the order is not its fill", early.length === 1 && early[0].quantity === 100, JSON.stringify(early));
+  const justBefore = prov([order("o-e", "MP", "BUY", 100, 40, et(23, "10:00:00"), "")], [fill("MP", "BUY", 100, 40, 0.5, et(23, "09:59:57"), undefined, "")]);
+  ok("…one stamped three seconds before it is (executions are stamped to the second)", justBefore.length === 0, JSON.stringify(justBefore));
 
   // An execution that carries some other order's reference has an owner, and it is not here.
   const stranger = prov([ORDERS[4]], [fill("MP", "BUY", 212, 43.65, 1.06, et(23, "05:21:24"), undefined, "auto-MP-elsewhere")]);
@@ -528,6 +632,50 @@ const mpReal = DEC23.filter((t) => t.symbol === "MP");
   ok("filled at 43.65 on a 44 limit: 43.65", lim.length === 1 && lim[0].price === 43.65 && lim[0].netAmount === 4365);
   const noAvg = prov([{ ...order("o-L", "MP", "BUY", 100, 0, et(23, "10:00:00"), "x"), price: 44 }], []);
   ok("no fill price reported: the order's own", noAvg.length === 1 && noAvg[0].price === 44);
+  // …and then the rest of a part-reported order is not worked back from it: a limit is not an average.
+  const noAvgPart = prov(
+    [{ ...order("o-q", "MP", "SELL", 100, 0, et(23, "10:00:00"), "nova-q"), price: 44 }],
+    [fill("MP", "SELL", 50, 43.65, 0.5, et(23, "10:00:05"), "o-q", "nova-q")],
+  );
+  ok(
+    "no fill price on a part-reported order: the rest stands at the order's own price, not above it",
+    noAvgPart.length === 1 && noAvgPart[0].quantity === 50 && noAvgPart[0].price === 44 && noAvgPart[0].netAmount === 2200,
+    JSON.stringify(noAvgPart),
+  );
+
+  // What is left of a part-reported order traded at whatever makes the order's
+  // average come out — not at the average.
+  const oR = [order("o-R", "ZZZ", "SELL", 200, 10.25, et(23, "10:00:00"), "nova-r")];
+  const half = prov(oR, [fill("ZZZ", "SELL", 100, 10.0, 1, et(23, "10:00:05"), "o-R", "nova-r")]);
+  ok(
+    "100 of 200 reported at 10.00, the order averaging 10.25: the rest is 100 at 10.50",
+    half.length === 1 && half[0].quantity === 100 && Math.abs(half[0].price - 10.5) < 1e-9 && Math.abs(half[0].netAmount - 1050) < 1e-6,
+    JSON.stringify(half),
+  );
+  const halfRef = prov(oR, [fill("ZZZ", "SELL", 100, 10.0, 1, et(23, "10:00:05"), undefined, "nova-r")]);
+  ok("…the same when the execution names its order by reference", halfRef.length === 1 && Math.abs(halfRef[0].price - 10.5) < 1e-9, JSON.stringify(halfRef));
+  // PANW, 23 Dec: 2 at 492.45 reported, 1 and 37 at 492.49 still to come; the order says 492.488.
+  const panw = prov([order("o-a1", "PANW", "BUY", 40, 492.488, et(23, "00:45:30"), "nova-a1")], DEC23.filter((t) => t.orderId === "o-a1").slice(0, 1));
+  ok("PANW with its first execution reported: 38 left", panw.length === 1 && panw[0].quantity === 38);
+  near("  at 492.49, not at the order's 492.488", panw[0].price, 492.49, 1e-6);
+  near("  which is the $18,714.62 they cost", panw[0].netAmount, 18714.62, 0.005);
+  const guessed = prov(oR, [fill("ZZZ", "SELL", 100, 10.0, 1, et(23, "10:00:05"), undefined, undefined)]);
+  ok("an execution given to the order on a guess does not price the rest", guessed.length === 1 && guessed[0].quantity === 100 && guessed[0].price === 10.25, JSON.stringify(guessed));
+  const wild = prov(oR, [fill("ZZZ", "SELL", 100, 5.0, 1, et(23, "10:00:05"), "o-R", "nova-r")]);
+  ok("a rest that could not have traded beside the order's average stays at the average", wild.length === 1 && wild[0].price === 10.25 && wild[0].netAmount === 1025, JSON.stringify(wild));
+  const edge = prov(oR, [fill("ZZZ", "SELL", 100, 8.5, 1, et(23, "10:00:05"), "o-R", "nova-r")]);
+  ok("…and one just inside a fifth of it is taken", edge.length === 1 && Math.abs(edge[0].price - 12.0) < 1e-9, JSON.stringify(edge));
+  const mixed = prov([order("o-R", "ZZZ", "SELL", 1000, 10.0, et(23, "10:00:00"), "nova-r")], [
+    fill("ZZZ", "SELL", 100, 9.0, 1, et(23, "10:00:05"), "o-R", "nova-r"),
+    fill("ZZZ", "SELL", 50, 10.0, 1, et(23, "10:00:06"), undefined, undefined),
+  ]);
+  ok(
+    "one execution known to be the order's and one given to it on a guess: the rest stays at the average",
+    mixed.length === 1 && mixed[0].quantity === 850 && mixed[0].price === 10.0,
+    JSON.stringify(mixed),
+  );
+  const none = prov(oR, []);
+  ok("nothing reported: the order's average", none.length === 1 && none[0].price === 10.25 && none[0].netAmount === 2050);
 }
 
 // ------------------------------------------------- 6. reading a table to the end
@@ -581,6 +729,80 @@ section("6. The archive is read to its last row");
     () => ok("a failed read is a failure", false),
     (e) => ok("a failed read is a failure", e.message === "no such table"),
   );
+
+  // ---- the whole table, or an error: never the newest thousand passed off as all
+  const noTableErr = Object.assign(new Error("no such table"), { code: "PGRST205" });
+  const missing = (e) => e?.code === "PGRST205";
+  /** A paged reader whose page starting at `from` fails the given number of times first. */
+  const flaky = (failures, cap = 1000) => {
+    const calls = [];
+    const left = new Map(failures);
+    const page = async (from, to) => {
+      calls.push(from);
+      const n = left.get(from) ?? 0;
+      if (n > 0) {
+        left.set(from, n - 1);
+        throw new Error("timeout");
+      }
+      return { rows: table.slice(from, Math.min(to + 1, from + cap)), total: table.length };
+    };
+    return { page, calls };
+  };
+  /** The plain read: the database cuts it at its own limit whatever is asked, and may say how many rows there are. */
+  const plain = (rows, cut = 1000, counted = true) => {
+    const asked = [];
+    return { asked, read: async (limit) => (asked.push(limit), { rows: rows.slice(0, Math.min(limit, cut)), total: counted ? rows.length : null }) };
+  };
+
+  const f1 = flaky([[1000, 1]]);
+  const p1 = plain(table);
+  const w1 = await readWholeArchive(f1.page, p1.read, missing);
+  ok("a page that fails once is asked for again: every row, and no plain read", w1.length === 2300 && p1.asked.length === 0 && f1.calls.join() === "0,1000,1000,2000", f1.calls.join());
+
+  const f2 = flaky([[1000, 2]]);
+  const p2 = plain(table);
+  await readWholeArchive(f2.page, p2.read, missing).then(
+    (rows) => ok("a page that fails twice and a plain read that comes back full: an error, not 1,000 rows", false, `${rows.length} rows`),
+    (e) => ok("a page that fails twice and a plain read that comes back full: an error, not 1,000 rows", e.message === "timeout" && p2.asked.join() === "1000", `${e.message} / ${p2.asked.join()}`),
+  );
+
+  const p3 = plain(table.slice(0, 400));
+  const w3 = await readWholeArchive(flaky([[0, 2]]).page, p3.read, missing);
+  ok("the paged read refused, the plain read gives every row the table has: that is the whole table", w3.length === 400 && p3.asked.length === 1);
+
+  // The database says how many rows there are: all of them, or an error.
+  const p3b = plain(table.slice(0, 400), 100);
+  await readWholeArchive(flaky([[0, 2]]).page, p3b.read, missing).then(
+    (rows) => ok("a database that cuts at a hundred: 100 of 400 rows is not the table", false, `${rows.length} rows`),
+    (e) => ok("a database that cuts at a hundred: 100 of 400 rows is not the table", e.message === "timeout"),
+  );
+  const p3c = plain(table.slice(0, 1000));
+  ok("a thousand rows of a thousand is all of them", (await readWholeArchive(flaky([[0, 2]]).page, p3c.read, missing)).length === 1000);
+
+  // It does not say: fewer than a full page, or an error.
+  const p4 = plain(table.slice(0, 1000), 1000, false);
+  await readWholeArchive(flaky([[0, 2]]).page, p4.read, missing).then(
+    () => ok("with no count, exactly a thousand rows is not known to be all", false),
+    (e) => ok("with no count, exactly a thousand rows is not known to be all", e.message === "timeout"),
+  );
+  const p4b = plain(table.slice(0, 999), 1000, false);
+  ok("…and 999 is", (await readWholeArchive(flaky([[0, 2]]).page, p4b.read, missing)).length === 999);
+
+  let asks = 0;
+  const p5 = plain(table);
+  await readWholeArchive(async () => { asks += 1; throw noTableErr; }, p5.read, missing).then(
+    () => ok("a table that is not there is asked for once, and not by the plain read", false),
+    (e) => ok("a table that is not there is asked for once, and not by the plain read", e === noTableErr && asks === 1 && p5.asked.length === 0, `${asks} asks, ${p5.asked.length} plain`),
+  );
+
+  await readWholeArchive(flaky([[0, 2]]).page, async () => { throw new Error("plain read failed"); }, missing).then(
+    () => ok("both reads failing is a failure", false),
+    (e) => ok("both reads failing is a failure", e.message === "plain read failed"),
+  );
+
+  const fine = flaky([]);
+  const p6 = plain(table);
+  ok("a read with nothing wrong is the paged read alone", (await readWholeArchive(fine.page, p6.read, missing)).length === 2300 && fine.calls.join() === "0,1000,2000" && p6.asked.length === 0);
 }
 
 // ------------------------------------------------- 7. the whole path
@@ -630,6 +852,51 @@ section("8. An order that ended short owes fees on what traded");
   ok("a fee is never negative", feesForFilled(-1, 50, 100) === 0);
 }
 
+// ------------------------------------------------- 8b. the two-year order book
+
+section("8b. The two-year order book is not taken on trust");
+{
+  const o = (orderId, daysAgo) => ({ orderId: String(orderId), timeMs: NOW23 - daysAgo * 86_400_000 });
+  const whole = [o(1, 35), o(2, 20), o(3, 2)];
+  const grown = [...whole, o(4, 0)];
+  ok("the first answer is the book", standingBook(null, whole)?.orders === whole && standingBook(null, whole)?.fresh === true);
+  ok("a later answer replaces it", standingBook(whole, grown)?.orders === grown && standingBook(whole, grown)?.fresh === true);
+  ok("a failed read leaves the kept book standing, to be asked for again", standingBook(whole, null)?.orders === whole && standingBook(whole, null)?.fresh === false);
+  ok("an empty answer does not empty a book that had orders", standingBook(whole, [])?.orders === whole && standingBook(whole, [])?.fresh === false);
+  ok("an account with no orders has an empty book", standingBook(null, [])?.orders.length === 0 && standingBook(null, [])?.fresh === true);
+  ok("…and goes on having one", standingBook([], [])?.fresh === true && standingBook([], whole)?.orders === whole);
+  ok("nothing kept and nothing read: nothing to stand on", standingBook(null, null) === null);
+  ok("an empty book kept and a failed read: the empty book stands", standingBook([], null)?.orders.length === 0 && standingBook([], null)?.fresh === false);
+
+  // IBKR's order list, kept for the fills it shows first: what may stand in for a failed read.
+  const keptAt = { at: 1_000_000, account: "U1", rows: whole };
+  const emptyKept = { ...keptAt, rows: [] };
+  ok("a kept list with orders stands in, for this account and for a while", keptOrderList(keptAt, "U1", 1_000_000 + 119_999, 120_000) === whole);
+  ok("…not once it is as old as it may get", keptOrderList(keptAt, "U1", 1_000_000 + 120_000, 120_000) === null);
+  ok("…and not for another account", keptOrderList(keptAt, "U2", 1_000_001, 120_000) === null);
+  ok("an EMPTY kept list is nothing to stand on", keptOrderList(emptyKept, "U1", 1_000_001, 120_000) === null);
+  ok("…so a failed read after 'no orders' is a failed read", standingBook(keptOrderList(emptyKept, "U1", 1_000_001, 120_000), null) === null);
+  ok("…and 'no orders' again is still an answer", standingBook(keptOrderList(emptyKept, "U1", 1_000_001, 120_000), [])?.fresh === true);
+  ok("nothing kept: nothing", keptOrderList(null, "U1", 1_000_001, 120_000) === null);
+
+  const readAt = NOW23;
+  ok("the plain read holds nothing the book lacks: not short", !bookIsShort(whole, [o(2, 20), o(3, 2)], readAt));
+  ok("an order from weeks ago that the book lacks: the book stopped early", bookIsShort([o(3, 2)], [o(2, 20), o(3, 2)], readAt));
+  ok("an empty book beside a month of orders is short", bookIsShort([], [o(2, 20)], readAt));
+  ok("an order placed after the book was read is not the book's to hold", !bookIsShort(whole, [o(9, -0.01)], readAt));
+  ok(
+    "…nor one placed in its last moments",
+    !bookIsShort(whole, [{ orderId: "9", timeMs: readAt - 30_000 }], readAt) && bookIsShort(whole, [{ orderId: "9", timeMs: readAt - 90_000 }], readAt),
+  );
+  ok(
+    "how long 'its last moments' are is the caller's to say",
+    !bookIsShort(whole, [{ orderId: "9", timeMs: readAt - 90_000 }], readAt, 600_000) && bookIsShort(whole, [{ orderId: "9", timeMs: readAt - 700_000 }], readAt, 600_000),
+  );
+  ok("an order with no time on it proves nothing", !bookIsShort(whole, [{ orderId: "9", timeMs: 0 }], readAt));
+  ok("ids are the same id as a number or as text", !bookIsShort([{ orderId: 7, timeMs: readAt - 1e9 }], [{ orderId: "7", timeMs: readAt - 1e9 }], readAt));
+  ok("an empty plain read says nothing against the book", !bookIsShort(whole, [], readAt));
+}
+
 // ------------------------------------------------- 9. one desk, summed up
 
 section("9. A desk's figures, and whether its own positions bear them out");
@@ -645,7 +912,15 @@ section("9. A desk's figures, and whether its own positions bear them out");
   ok("212 MP the broker does not hold are flagged", flat.mismatched.join() === "MP", flat.mismatched.join());
   // The other way round: the broker holds something the fills never bought.
   const extra = summarizeDesk([...DEC22, ...DEC23, LAST_SALE], [{ symbol: "NVDA", quantity: -200 }], D23);
-  ok("a holding with no fills behind it is flagged", extra.mismatched.join() === "NVDA", extra.mismatched.join());
+  ok(
+    "a holding with no fill behind it is named apart: no figure here includes it, so none is wrong",
+    extra.mismatched.length === 0 && extra.untracked.join() === "NVDA",
+    `${extra.mismatched.join()} / ${extra.untracked.join()}`,
+  );
+  const reheld = summarizeDesk([...DEC22], [{ symbol: "PANW", quantity: 10 }], D22);
+  ok("a holding in a stock the walk has seen and ends flat on is a mismatch", reheld.mismatched.join() === "PANW" && reheld.untracked.length === 0);
+  ok("a row for nothing held is not a holding", summarizeDesk([...DEC22], [{ symbol: "NVDA", quantity: 0 }], D22).untracked.length === 0);
+  ok("what agrees is named in neither list", open.untracked.length === 0 && flat.untracked.length === 0);
   // A wrong size is as wrong as a missing position.
   const size = summarizeDesk([...DEC22, ...DEC23], [{ symbol: "MP", quantity: 213 }], D23);
   ok("one share out is flagged", size.mismatched.join() === "MP", size.mismatched.join());
@@ -653,13 +928,119 @@ section("9. A desk's figures, and whether its own positions bear them out");
   ok("long against short is flagged", sign.mismatched.join() === "MP", sign.mismatched.join());
   // Positions that could not be read cannot contradict anything.
   const unread = summarizeDesk([...DEC22, ...DEC23], null, D23);
-  ok("no positions to check against: nothing flagged", unread.mismatched.length === 0);
+  ok("no positions to check against: nothing flagged", unread.mismatched.length === 0 && unread.untracked.length === 0);
   near("  and the figures are still worked out", unread.today, 336.85);
   // A day with nothing closed is zero, not missing; an empty history has no start.
   near("a day with no fills reads zero", summarizeDesk([...DEC22], [], D23).today, 0);
   const none = summarizeDesk([], [], D23);
   ok("no fills: no start, no total, nothing flagged", none.firstMs === null && none.realized.total === 0 && none.today === 0 && none.mismatched.length === 0);
   ok("a fill with no time is not the start of the history", summarizeDesk([{ ...DEC22[0], time: 0 }, DEC22[1]], null, D22).firstMs === DEC22[1].time);
+}
+
+// ------------------------------------------------- 10. a desk whose fills could not be read
+
+section("10. What is said about a desk whose list of fills could not be read");
+{
+  const say = (o = {}) =>
+    fillsUnreadNote({ short: "IBKR", reason: "IBKR /iserver/account/trades?days=7 → 503.", unread: false, ordersOk: false, positionsRead: false, ...o });
+  const all = say({ unread: true, ordersOk: true });
+  ok("nothing to go on, the saved history included: nothing is counted, reconnect", all === "IBKR — IBKR /iserver/account/trades?days=7 → 503, and its saved history has nothing to stand in. Nothing from it is counted. Reconnect it and this page will add it in.", all);
+  const held = say({ unread: true, ordersOk: true, positionsRead: true });
+  ok("…but its open positions answered: those are counted, and it is said", held === "IBKR — IBKR /iserver/account/trades?days=7 → 503, and its saved history has nothing to stand in. None of its fills are counted; its open positions were read and are counted.", held);
+  const plain = say();
+  ok("no session, saved history only: what was traded since it was saved and what is open are not counted, reconnect", plain === "IBKR — IBKR /iserver/account/trades?days=7 → 503. Its saved history is counted; anything traded since it was last saved, and what is open, is not. Reconnect it and this page will add them in.", plain);
+  const only = say({ ordersOk: true, positionsRead: true });
+  ok("only the list of fills failed: the order list stands in, the positions were read", only.endsWith("its fills could not be read (IBKR /iserver/account/trades?days=7 → 503). The saved history and the order list stand in for them, and its open positions were read."), only);
+  ok("…and nobody is told to reconnect a desk that is connected", !only.includes("Reconnect") && !held.includes("Reconnect") && !say({ positionsRead: true }).includes("Reconnect") && !say({ ordersOk: true }).includes("Reconnect"));
+  const noList = say({ positionsRead: true });
+  ok("fills and order list failed, positions read: it says what is missing", noList.endsWith("Only the saved history stands in for them, so anything traded since it was last saved is missing. Its open positions were read."), noList);
+  const noPos = say({ ordersOk: true });
+  ok("fills and positions failed, order list read: today's fills are in, what is open is not", noPos.includes("its fills and its open positions could not be read (") && noPos.endsWith("The saved history and the order list stand in for the fills; what is open is not counted."), noPos);
+  ok("the reason's own full stop is not printed twice", [all, held, plain, only, noList, noPos].every((s) => !s.includes("..") && !s.includes(".)")));
+  ok("…however many it ends with", !say({ reason: "timed out..." }).includes("..") && say({ reason: "timed out..." }).startsWith("IBKR — timed out. "));
+  const bare = fillsUnreadNote({ short: "E*TRADE", reason: null, unread: false, ordersOk: false, positionsRead: false });
+  ok("no reason given: no session", bare.startsWith("E*TRADE — no session. Its saved history is counted"), bare);
+
+  // Unknown is not zero.
+  const h = (o) => ({ liveOk: false, archiveOk: true, trades: [], ...o });
+  ok("no session and no saved history: nothing read", nothingRead(h({ archiveOk: false, trades: DEC22 })));
+  ok("no session and a saved history that answers with nothing: nothing read", nothingRead(h({})));
+  ok("no session, but a saved history with fills in it: read", !nothingRead(h({ trades: DEC22 })));
+  ok("a broker that answers with no fills has been read: an empty desk, not an unknown one", !nothingRead(h({ liveOk: true })) && !nothingRead(h({ liveOk: true, archiveOk: false })));
+  // …and a desk that is called unread carries nothing into a total.
+  ok("fills and saved history both unread: the order list's fills are not laid on", !orderListCounts({ liveOk: false, archiveOk: false }));
+  ok(
+    "either one read: they are",
+    orderListCounts({ liveOk: true, archiveOk: false }) && orderListCounts({ liveOk: false, archiveOk: true }) && orderListCounts({ liveOk: true, archiveOk: true }),
+  );
+  ok(
+    "so no desk is both called unread and holding fills from its order list",
+    [false, true].every((liveOk) =>
+      [false, true].every((archiveOk) => {
+        const laid = orderListCounts({ liveOk, archiveOk }) ? DEC23 : [];
+        return !(nothingRead({ liveOk, archiveOk, trades: laid }) && laid.length > 0);
+      }),
+    ),
+  );
+  ok("the broker answered: today is known, fills or none", todayIsKnown(h({ liveOk: true }), D23, dayKey));
+  ok("no session and nothing of today in the saved history: today is not known", !todayIsKnown(h({ trades: DEC22 }), D23, dayKey));
+  ok("…with some of today's fills saved, there is a figure", todayIsKnown(h({ trades: [...DEC22, DEC23[0]] }), D23, dayKey));
+  ok("the order list answered: today is known", todayIsKnown(h({ ordersOk: true, trades: DEC22 }), D23, dayKey) && !todayIsKnown(h({ ordersOk: false, trades: DEC22 }), D23, dayKey));
+
+  // Fills that stop where the saving stopped do not get the warning a desk with all its fills gets.
+  ok("the broker's own list answered: the fills run up to now", fillsAreCurrent({ liveOk: true }) && fillsAreCurrent({ liveOk: true, ordersOk: false }));
+  ok("only the order list answered: they still do", fillsAreCurrent({ liveOk: false, ordersOk: true }));
+  ok("neither answered: they stop where the saving stopped", !fillsAreCurrent({ liveOk: false }) && !fillsAreCurrent({ liveOk: false, ordersOk: false }));
+  const off1 = savedFillsOffNote("IBKR", ["MP"]);
+  ok(
+    "such a desk's saved fills do not end on what it holds: fills are missing, and the figure may be wrong as well as short",
+    off1 === "IBKR's saved fills for MP do not end on what it holds: fills are missing from the saved history, so realized for that symbol may be wrong as well as short.",
+    off1,
+  );
+  const off2 = savedFillsOffNote("E*TRADE", ["NUAI", "USAR"]);
+  ok("…for several symbols", off2.startsWith("E*TRADE's saved fills for NUAI, USAR do not end on what it holds:") && off2.endsWith("so realized for those symbols may be wrong as well as short."), off2);
+
+  // The fills were read, the order list was not: the newest fills may be missing.
+  ok("fills read, order list not: said", orderListUnread({ liveOk: true, ordersOk: false }));
+  ok("…not when the order list answered, and not for a desk that has none", !orderListUnread({ liveOk: true, ordersOk: true }) && !orderListUnread({ liveOk: true }));
+  ok("…and with the fills unread as well, the other note carries it", !orderListUnread({ liveOk: false, ordersOk: false }));
+
+  // Why a fill is known from the order list only decides what is said about it.
+  const soon = orderListOnlyNote(1, true, "today's figure");
+  ok(
+    "not listed by the broker yet: it will be, within minutes",
+    soon === "One of today's fills is known from the order list only — the broker has not reported its exact price, time and commission yet, so today's figure can change once it does, usually within a few minutes.",
+    soon,
+  );
+  const soon3 = orderListOnlyNote(3, true, "today's realized");
+  ok(
+    "…several of them, and the figure under the page's own name",
+    soon3 === "3 of today's fills are known from the order list only — the broker has not reported their exact price, time and commission yet, so today's realized can change once it does, usually within a few minutes.",
+    soon3,
+  );
+  const unreadNote = orderListOnlyNote(3, false, "today's figure");
+  ok(
+    "the list of fills could not be read: the broker is not said to be behind",
+    unreadNote === "3 of today's fills are known from the order list only — their exact price, time and commission could not be read, so today's figure can change once they are.",
+    unreadNote,
+  );
+  const unread1 = orderListOnlyNote(1, false, "today's realized");
+  ok(
+    "…one of them",
+    unread1 === "One of today's fills is known from the order list only — its exact price, time and commission could not be read, so today's realized can change once they are.",
+    unread1,
+  );
+
+  // How old the figures on screen are.
+  const T0 = et(23, "09:34:12");
+  ok("when a read came in: New York time, to the second", clockET(T0) === "09:34:12", clockET(T0));
+  ok("…midnight is 00, not 24", clockET(et(23, "00:00:05")) === "00:00:05", clockET(et(23, "00:00:05")));
+  ok("…and the afternoon is not counted from noon again", clockET(et(23, "15:59:59")) === "15:59:59", clockET(et(23, "15:59:59")));
+  ok("a read a minute and a half old is still the last read", !readIsStale(T0, T0 + READ_STALE_MS));
+  ok("…a moment older and the page says so", readIsStale(T0, T0 + READ_STALE_MS + 1));
+  ok("…which is six reads missed, not one slow one", READ_STALE_MS === 90_000);
+  ok("no read yet is not an old read", !readIsStale(0, T0));
+  ok("a clock a few seconds behind the read does not make it old", !readIsStale(T0, T0 - 4000));
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

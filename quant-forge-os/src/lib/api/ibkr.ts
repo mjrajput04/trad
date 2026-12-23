@@ -1,4 +1,5 @@
 import { isRuntimeTradingAllowed, TRADING_DISABLED_MESSAGE } from "@/lib/trade-guard";
+import { keptOrderList, standingBook } from "@/lib/trade-merge";
 
 // IBKR Client Portal Gateway API layer.
 // Dev: requests go through the vite proxy at /ibkr (see vite.config.ts).
@@ -683,6 +684,41 @@ export async function getOrders() {
   }));
 }
 
+// How long the last order list that had orders in it may stand in for a read
+// that failed or came back empty (see getOrdersForFills).
+const ORDERS_STAND_IN_MS = 120_000;
+
+let ordersKept: { at: number; account: string; rows: Awaited<ReturnType<typeof getOrders>> } | null = null;
+
+/**
+ * The order list, for finding the fills the executions endpoint has not
+ * listed yet — and for nothing else: what this returns may be two minutes
+ * old, which an Orders page must never show.
+ *
+ * The gateway answers this endpoint with an empty list when it has only just
+ * been woken, and refuses it when it is asked too often. Either way every
+ * fill known from the order list alone dropped out of the day's figure for
+ * that poll and came back on the next, with nothing on the page to say so.
+ * What an order has filled does not go back down, so the last list that had
+ * orders in it stands in for a couple of minutes. Throws when the read
+ * failed and there is nothing to stand on.
+ */
+export async function getOrdersForFills(): Promise<Awaited<ReturnType<typeof getOrders>>> {
+  let answer: Awaited<ReturnType<typeof getOrders>> | null = null;
+  let failure: unknown = null;
+  try {
+    answer = await getOrders();
+  } catch (e) {
+    failure = e;
+  }
+  // Only a kept list that had orders in it: an empty one is nothing to stand on.
+  const kept = keptOrderList(ordersKept, CURRENT_ACCOUNT, Date.now(), ORDERS_STAND_IN_MS);
+  const stand = standingBook(kept, answer);
+  if (!stand) throw failure ?? new Error("The order list could not be read");
+  if (stand.fresh) ordersKept = { at: Date.now(), account: CURRENT_ACCOUNT, rows: stand.orders };
+  return stand.orders;
+}
+
 // The gateway answers order submissions with one or more confirmation
 // questions ("You are about to place a market order...", price-cap warnings,
 // etc). Each must be confirmed via /iserver/reply/{id} or the order is
@@ -1032,8 +1068,11 @@ const TRADES_STAND_IN_MS = 120_000;
 
 let tradesKept: { at: number; account: string; rows: Trade[] } | null = null;
 let tradesAsking: Promise<Trade[]> | null = null;
+/** When the gateway was last asked, whatever it answered. */
+let tradesAskedAt = 0;
 
 async function askTradesOnce(): Promise<Trade[]> {
+  tradesAskedAt = Date.now();
   const data = await ibkr<any[]>(`/iserver/account/trades?days=${IBKR_TRADE_DAYS_MAX}`);
   return (Array.isArray(data) ? data : []).map((t) => ({
     executionId: String(t.execution_id ?? t.exec_id ?? ""),
@@ -1056,6 +1095,20 @@ async function askTrades(): Promise<Trade[]> {
     tradesKept = { at: Date.now(), account: CURRENT_ACCOUNT, rows };
     return rows;
   };
+
+  // Asked a moment ago — by another page, or by this one being opened or
+  // coming back into view between two polls. That answer still stands, and a
+  // second question inside the endpoint's five seconds is the one thing it
+  // punishes. (A fill made in those seconds is in the order list either way.)
+  const last = tradesKept;
+  if (
+    last &&
+    last.account === CURRENT_ACCOUNT &&
+    Date.now() - tradesAskedAt < TRADES_ASK_AGAIN_MS &&
+    Date.now() - last.at < TRADES_STAND_IN_MS
+  ) {
+    return last.rows;
+  }
 
   let rows = await askTradesOnce();
   if (rows.length) return keep(rows);

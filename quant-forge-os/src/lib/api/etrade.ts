@@ -21,7 +21,7 @@
 
 import { supabase } from "@/integrations/supabase/client";
 import { isRuntimeTradingAllowed, TRADING_DISABLED_MESSAGE } from "@/lib/trade-guard";
-import { feesForFilled } from "@/lib/trade-merge";
+import { bookIsShort, feesForFilled, standingBook } from "@/lib/trade-merge";
 
 const PROXY: string = (import.meta.env.VITE_BROKER_API_URL ?? "").replace(/\/$/, "");
 
@@ -996,6 +996,16 @@ const BOOK_DAYS_MAX = 729;
 const BOOK_COUNT_MAX = 2500;
 /** How often the old part of the book is read again. */
 const BOOK_REFRESH_MS = 10 * 60_000;
+/** How soon it is asked for again after an answer that could not be used. */
+const BOOK_RETRY_MS = 30_000;
+/**
+ * …and after one that could be, but came up short of orders the plain read
+ * holds. It is twenty-five requests to the broker, and a second go a moment
+ * later is no more likely to be whole than the first was.
+ */
+const BOOK_SHORT_RETRY_MS = 2 * 60_000;
+/** How old an order must be before its absence from the whole book counts against the book. */
+const BOOK_SETTLE_MS = 10 * 60_000;
 
 /** MMDDYYYY in New York, which is the form and the calendar E*TRADE's dates use. */
 function bookDate(ms: number): string {
@@ -1010,7 +1020,15 @@ function bookDate(ms: number): string {
 }
 
 type BookOrder = Awaited<ReturnType<typeof readOrders>>[number];
-let wholeBook: { at: number; account: string; orders: BookOrder[] } | null = null;
+let wholeBook: {
+  at: number;
+  account: string;
+  orders: BookOrder[];
+  /** It stopped early: the plain read shows orders it should hold and does not. */
+  short: boolean;
+} | null = null;
+/** When the whole book was last asked for, whatever came back. */
+let wholeBookAskedAt = 0;
 
 /**
  * Does the order book, as last read in full, hold this account's whole history?
@@ -1022,9 +1040,11 @@ let wholeBook: { at: number; account: string; orders: BookOrder[] } | null = nul
  * that cannot be read takes nothing away either. "Well inside" is a month:
  * if the oldest order is that close to the two-year edge, older ones may
  * already have dropped off it.
+ *
+ * And it does not if the read itself stopped early (see ordersForHistory).
  */
 export function historyBookIsWhole(now = Date.now()): boolean {
-  if (!wholeBook) return false;
+  if (!wholeBook || wholeBook.short) return false;
   if (wholeBook.orders.length >= BOOK_COUNT_MAX) return false;
   const oldest = wholeBook.orders.reduce((a, o) => (o.timeMs > 0 && o.timeMs < a ? o.timeMs : a), Infinity);
   return !Number.isFinite(oldest) || oldest > now - (BOOK_DAYS_MAX - 30) * DAY_MS;
@@ -1051,19 +1071,59 @@ export function historyBookIsWhole(now = Date.now()): boolean {
  * ten minutes; in between, the recent orders are read fresh and laid over it.
  * (An order resting for more than a month that fills today is therefore picked
  * up within ten minutes rather than at once.)
+ *
+ * The whole book is the one answer here that nothing else checks, so it is
+ * not taken on trust. Three ways it has of being wrong, none of which used to
+ * show: the read fails when it falls due (the desk was then withheld for that
+ * poll, with a good book in hand); it answers with nothing (E*TRADE's way of
+ * saying "no orders", and the proxy's way of saying E*TRADE said nothing —
+ * that empty list was then kept as the whole book for ten minutes); or it
+ * stops early. In the last two the history was the recent month alone, every
+ * symbol still closing flat, the total several thousand dollars out and
+ * nothing on the page to say so. So: a book that had orders is not replaced
+ * by a failure or by nothing (standingBook), a book that lacks orders the
+ * plain read shows is marked short and not called whole (bookIsShort), and
+ * either way it is asked for again within half a minute.
  */
 async function ordersForHistory(): Promise<BookOrder[]> {
   const account = await requireAccount();
   const now = Date.now();
-  if (!wholeBook || wholeBook.account !== account || now - wholeBook.at > BOOK_REFRESH_MS) {
+  let kept = wholeBook && wholeBook.account === account ? wholeBook : null;
+  let justRead = false;
+  const due = !kept || kept.short || now - kept.at > BOOK_REFRESH_MS;
+  const wait = kept?.short ? BOOK_SHORT_RETRY_MS : BOOK_RETRY_MS;
+  if (due && (!kept || now - wholeBookAskedAt >= wait)) {
+    wholeBookAskedAt = now;
     const range = `fromDate=${bookDate(now - BOOK_DAYS_MAX * DAY_MS)}&toDate=${bookDate(now + DAY_MS)}`;
-    const orders = await readOrders(account, `count=${BOOK_COUNT_MAX}&${range}`);
-    wholeBook = { at: now, account, orders };
-    return orders;
+    let answer: BookOrder[] | null = null;
+    let failure: unknown = null;
+    try {
+      answer = await readOrders(account, `count=${BOOK_COUNT_MAX}&${range}`);
+    } catch (e) {
+      failure = e;
+    }
+    const next = standingBook(kept ? kept.orders : null, answer);
+    // Nothing kept and nothing read: the caller hears why.
+    if (!next) throw failure;
+    if (next.fresh) {
+      kept = wholeBook = { at: now, account, orders: next.orders, short: false };
+      justRead = true;
+    }
   }
-  const recent = await readOrders(account, "count=1000");
+  const book = kept!;
+
+  let recent: BookOrder[];
+  try {
+    recent = await readOrders(account, "count=1000");
+  } catch (e) {
+    // The whole book answered this very moment: it is the history, with or
+    // without a second look at its newest month.
+    if (justRead && book.orders.length) return book.orders;
+    throw e;
+  }
+  book.short = bookIsShort(book.orders, recent, book.at, BOOK_SETTLE_MS);
   const fresh = new Set(recent.map((o) => o.orderId));
-  return [...recent, ...wholeBook.orders.filter((o) => !fresh.has(o.orderId))];
+  return [...recent, ...book.orders.filter((o) => !fresh.has(o.orderId))];
 }
 
 /**
@@ -1147,6 +1207,11 @@ export interface Snapshot {
 
 export interface SymbolQuote extends Snapshot {
   symbol: string;
+  /**
+   * When this quote was read. A quote that cannot be read again is handed
+   * back from memory (see lastGood), and without this an old one looks new.
+   */
+  readAt?: number;
 }
 
 // PERSISTENT LAST PRICE: a refetch that comes back empty (a blip, a rate-limit pause) must
@@ -1187,6 +1252,7 @@ export async function getQuotes(symbols: string[]): Promise<SymbolQuote[]> {
         prevClose: num(r.prevClose) || (num(r.last) && num(r.change) ? num(r.last) - num(r.change) : 0),
         volume: num(r.volume),
         updated: Number(r.dateTimeUTC) ? Number(r.dateTimeUTC) * 1000 : Date.now(),
+        readAt: Date.now(),
       };
       lastGood.set(sym, q);
       out.push(q);

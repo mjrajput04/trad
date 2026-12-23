@@ -16,15 +16,41 @@
 //    This is precisely the NUAI gap above: 07:11 ET, pre-market.
 //
 // Everything falls back across sources so a row always has a number, and a
-// price once seen is never dropped: the brokerage session flaps and the
+// price once seen is kept through a gap: the brokerage session flaps and the
 // snapshot 500s for a beat, and without the memory below a card snaps back to
 // the stale feed for an interval ("it jumped to old data").
+//
+// Kept through a gap, not for good. A price is only as good as its age, and
+// each of these sources keeps answering with an old one after it has stopped
+// being asked or stopped being able to answer:
+//
+//  - the on-demand quote is only polled in extended hours, and a query that is
+//    switched off keeps its last answer. Read at 09:29 with "PRE" on it, it
+//    went on being treated as the extended-hours price all through the regular
+//    session, and outranked IBKR's live last (212 MP: -$96.46 on the page,
+//    +$30.74 in fact);
+//  - the remembered IBKR last had no age at all, so when the snapshot went
+//    quiet for longer than a beat it outranked the consolidated feed that was
+//    still moving;
+//  - the consolidated feed, when the price server stops answering, kept its
+//    last answer, session and all, and the page went on calling it live.
 
 import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getTsQuotes, getTsSymbolQuotes } from "@/lib/api/alerts";
 import { getQuotes, type Position } from "@/lib/api/broker";
 import { activeBroker } from "@/lib/broker";
+
+/**
+ * How long a remembered IBKR last stands in for a snapshot that has stopped
+ * answering. Long enough for a session flap (ten polls); short enough that a
+ * source which has gone quiet does not go on outranking one that is moving.
+ */
+const IBKR_LAST_MAX_AGE_MS = 30_000;
+/** How old an on-demand quote may be and still be used. It is polled every five seconds. */
+const ADHOC_MAX_AGE_MS = 30_000;
+/** How old the consolidated feed's answer may be and still be used. It is polled every two seconds. */
+const FEED_MAX_AGE_MS = 30_000;
 
 export interface LivePrices {
   /** The best current price for a symbol, or undefined if no source has one. */
@@ -46,21 +72,25 @@ export interface LivePrices {
 export function useLivePrices(symbols: string[], scope: string): LivePrices {
   // The consolidated feed. Carries the session, which is what decides the
   // preference below, and the pre/post price for symbols IBKR has gone quiet on.
-  const { data: quotesData } = useQuery({
+  const { data: quotesData, dataUpdatedAt: feedAt } = useQuery({
     queryKey: ["ts-quotes"],
     queryFn: getTsQuotes,
     refetchInterval: 2_000,
   });
-  const feedSession = quotesData?.quotes?.find((q) => q.session)?.session;
+  // A feed that has stopped answering still holds its last answer, session
+  // and all. Past half a minute it is a feed that cannot say.
+  const now = Date.now();
+  const feedQuotes = now - feedAt <= FEED_MAX_AGE_MS ? (quotesData?.quotes ?? []) : [];
+  const feedSession = feedQuotes.find((q) => q.session)?.session;
   const extendedHours = feedSession === "PRE" || feedSession === "POST";
-  const quoteBySym = new Map((quotesData?.quotes ?? []).map((q) => [q.symbol, q]));
+  const quoteBySym = new Map(feedQuotes.map((q) => [q.symbol, q]));
 
   // The symbol list travels in a ref rather than the query key. In the key it
   // would start a brand-new query every time the list churned — no data while
   // it loads and the timer restarting from zero.
   const symsRef = useRef<string[]>([]);
   symsRef.current = symbols;
-  const { data: ibkrQuotes = [] } = useQuery({
+  const { data: ibkrQuotes = [], dataUpdatedAt: ibkrAt } = useQuery({
     queryKey: [activeBroker(), "live-quotes", scope],
     queryFn: () => getQuotes(symsRef.current),
     enabled: symbols.length > 0,
@@ -71,10 +101,16 @@ export function useLivePrices(symbols: string[], scope: string): LivePrices {
     retryDelay: 400,
   });
 
-  // Last-known price per symbol, merged and never dropped. See the note above.
-  const pxRef = useRef<Map<string, number>>(new Map());
+  // Last-known price per symbol, with the time of the answer it came in. A
+  // failed snapshot comes back as an empty list, so nothing here is touched
+  // and the price goes on standing in — for half a minute. See the note above.
+  const pxRef = useRef<Map<string, { px: number; at: number }>>(new Map());
   for (const q of ibkrQuotes) {
-    if ((q.last ?? 0) > 0) pxRef.current.set(q.symbol, q.last as number);
+    // E*TRADE hands back a remembered quote when it cannot read a new one,
+    // and says when that one was read: the answer's own time would make an
+    // old price new again at every poll.
+    const at = (q as { readAt?: number }).readAt ?? ibkrAt;
+    if ((q.last ?? 0) > 0) pxRef.current.set(q.symbol, { px: q.last as number, at });
   }
 
   // On-demand consolidated quotes, for symbols the scanner feed does not carry
@@ -82,15 +118,19 @@ export function useLivePrices(symbols: string[], scope: string): LivePrices {
   // hours IBKR's last trade is the truth and every symbol is already in the
   // call above. If the feed cannot tell us the session, keep it as a fallback.
   const sorted = [...symbols].sort();
-  const { data: adhocQuotes } = useQuery({
+  const adhocOn = sorted.length > 0 && (extendedHours || !feedSession);
+  const { data: adhocQuotes, dataUpdatedAt: adhocAt } = useQuery({
     queryKey: ["ts-adhoc-quotes", sorted.join(",")],
     queryFn: () => getTsSymbolQuotes(sorted),
-    enabled: sorted.length > 0 && (extendedHours || !feedSession),
+    enabled: adhocOn,
     refetchInterval: 5_000,
     retry: false,
   });
+  // Only while it is being asked, and only a recent answer: a query that is
+  // switched off still holds the last thing it was told.
+  const adhocUsable = adhocOn && now - adhocAt <= ADHOC_MAX_AGE_MS;
   const adhocBySym = new Map(
-    (adhocQuotes?.quotes ?? []).filter((q) => (q.price ?? 0) > 0).map((q) => [q.symbol, q]),
+    (adhocUsable ? (adhocQuotes?.quotes ?? []) : []).filter((q) => (q.price ?? 0) > 0).map((q) => [q.symbol, q]),
   );
 
   const livePrice = (sym: string): number | undefined => {
@@ -99,7 +139,8 @@ export function useLivePrices(symbols: string[], scope: string): LivePrices {
     const session = tsq?.session ?? adhoc?.session;
     const extended = session === "PRE" || session === "POST";
     const consolidated = tsq?.price ?? adhoc?.price ?? undefined;
-    const ibkr = pxRef.current.get(sym);
+    const kept = pxRef.current.get(sym);
+    const ibkr = kept && now - kept.at <= IBKR_LAST_MAX_AGE_MS ? kept.px : undefined;
     return extended ? (consolidated ?? ibkr) : (ibkr ?? consolidated);
   };
 
