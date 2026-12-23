@@ -1,7 +1,7 @@
 name: nova
 description: "NOVA Terminal — AI trading terminal for nassphx.com"
 publish_to: 'none'
-version: 2.3.0+13
+version: 2.4.0+14
 
 environment:
   sdk: ^3.10.0

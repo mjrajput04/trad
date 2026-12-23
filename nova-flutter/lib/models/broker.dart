@@ -4,6 +4,33 @@ import '../util/format.dart';
 /// mapping from IBKR's raw field names happens here so the screens never see
 /// them.
 
+/// Which desk something lives at. The app traded one broker for its whole life
+/// and said so nowhere, because there was nothing to tell it apart from. With
+/// two live accounts every position, order and balance has to name its own.
+enum BrokerId {
+  ibkr,
+  etrade;
+
+  String get label => this == BrokerId.etrade ? 'E*TRADE' : 'Interactive Brokers';
+  String get short => this == BrokerId.etrade ? 'E*TRADE' : 'IBKR';
+  String get tag => this == BrokerId.etrade ? 'E✻TRADE' : 'IBKR';
+}
+
+/// A stand-in conid for an E*TRADE holding.
+///
+/// IBKR names a contract with a number; E*TRADE names it with a ticker. The
+/// screens are built on the number, so one is made from the symbol — and made
+/// NEGATIVE, because IBKR's are always positive. A synthetic id can then never
+/// be mistaken for a real contract, and an E*TRADE row can never silently pull
+/// an IBKR quote for whatever happened to share its id.
+int etradeConid(String symbol) {
+  var h = 0;
+  for (final unit in symbol.trim().toUpperCase().codeUnits) {
+    h = (h * 31 + unit) & 0x3FFFFFFF;
+  }
+  return -(h == 0 ? 1 : h);
+}
+
 class Position {
   final int conid;
   final String symbol;
@@ -59,6 +86,35 @@ class Position {
     );
   }
 
+  /// A row from the E*TRADE proxy's /portfolio. Same shape out, different
+  /// field names in — and a synthetic conid, since E*TRADE has none.
+  factory Position.fromEtrade(Map<String, dynamic> p) {
+    final qty = parseNum(p['quantity']);
+    final isLong = qty > 0;
+    final avgCost = parseNum(p['avgCost']);
+    final mktPrice = parseNum(p['lastPrice']);
+    final symbol = (p['symbol'] ?? '').toString().toUpperCase();
+    // For shorts a falling price is a GAIN — flip the sign so % matches P&L.
+    final pnlPct = p['unrealizedPnlPct'] != null
+        ? parseNum(p['unrealizedPnlPct'])
+        : (avgCost > 0 ? (isLong ? 1 : -1) * ((mktPrice - avgCost) / avgCost) * 100 : 0.0);
+    final isOption = p['securityType'] == 'OPTN';
+    return Position(
+      conid: etradeConid(isOption ? '$symbol.OPT' : symbol),
+      symbol: symbol,
+      name: symbol,
+      quantity: qty,
+      entryPrice: avgCost,
+      currentPrice: mktPrice,
+      marketValue: parseNum(p['marketValue']),
+      pnl: parseNum(p['unrealizedPnl']),
+      pnlPct: pnlPct,
+      side: isLong ? 'LONG' : 'SHORT',
+      sector: '',
+      assetClass: isOption ? 'OPT' : 'STK',
+    );
+  }
+
   bool get isShort => quantity < 0;
   double get size => quantity.abs();
 
@@ -85,6 +141,11 @@ class Position {
       assetClass: assetClass,
     );
   }
+}
+
+extension EtradePosition on Position {
+  /// True when this row came from E*TRADE (see [etradeConid]).
+  bool get isEtrade => conid < 0;
 }
 
 class AccountSummary {

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../api/etrade.dart';
 import '../api/ibkr.dart';
 import '../models/broker.dart';
 import '../state/providers.dart';
@@ -44,6 +45,7 @@ Future<void> showQuickTrade(
   required String side,
   double ownedQty = 0,
   QuickTradeDefaults? defaults,
+  BrokerId broker = BrokerId.ibkr,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -55,6 +57,7 @@ Future<void> showQuickTrade(
       initialSide: side,
       ownedQty: ownedQty,
       defaults: defaults,
+      broker: broker,
     ),
   );
 }
@@ -68,12 +71,17 @@ class QuickTradeSheet extends ConsumerStatefulWidget {
   final double ownedQty;
   final QuickTradeDefaults? defaults;
 
+  /// Which desk the ticket opens on. A row that came from a desk opens on that
+  /// desk; anywhere else it starts at IBKR and can be switched.
+  final BrokerId broker;
+
   const QuickTradeSheet({
     super.key,
     required this.symbol,
     required this.initialSide,
     this.ownedQty = 0,
     this.defaults,
+    this.broker = BrokerId.ibkr,
   });
 
   @override
@@ -81,6 +89,20 @@ class QuickTradeSheet extends ConsumerStatefulWidget {
 }
 
 class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
+  /// The desk this order goes to. There are two live accounts at two firms
+  /// with two balances; an order has to name one, and the app used to send
+  /// every order to IBKR without ever saying so.
+  late BrokerId _broker = widget.broker;
+
+  /// E*TRADE's session and balance, fetched only once that desk is chosen.
+  /// Its session expires at midnight ET and only a person can renew it, so an
+  /// order must not be sent hopefully.
+  EtradeSession? _etSession;
+  AccountSummary? _etSummary;
+  /// Signed quantity E*TRADE holds in this symbol. Null means "not read yet".
+  double? _etHeld;
+  bool _etLoading = false;
+
   late String _side = widget.initialSide;
   late bool _afterHours = inExtendedHours();
 
@@ -109,10 +131,18 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   double get _fixedStop => double.tryParse(_stopCtl.text) ?? 0;
   double get _tp => double.tryParse(_tpCtl.text) ?? 0;
 
+  /// What the CHOSEN desk holds in this symbol, signed.
+  ///
+  /// The quantity handed to the ticket belongs to whichever desk the row came
+  /// from. Carrying it across a desk switch would be a real error with real
+  /// money: "sell the 41 you hold" against an account holding none is not a
+  /// close, it is a short sale — and E*TRADE would dutifully open one.
+  double get _owned => _broker == BrokerId.etrade ? (_etHeld ?? 0) : widget.ownedQty;
+
   // A short is a negative position. The size that closes it is its magnitude,
   // and the side that closes it is the opposite one.
-  double get _longQty => widget.ownedQty > 0 ? widget.ownedQty : 0;
-  double get _shortQty => widget.ownedQty < 0 ? -widget.ownedQty : 0;
+  double get _longQty => _owned > 0 ? _owned : 0;
+  double get _shortQty => _owned < 0 ? -_owned : 0;
   String? get _closingSide =>
       _longQty > 0 ? 'SELL' : (_shortQty > 0 ? 'BUY' : null);
   double get _closingQty => _longQty > 0 ? _longQty : _shortQty;
@@ -126,6 +156,7 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   @override
   void initState() {
     super.initState();
+    if (_broker == BrokerId.etrade) _loadEtrade();
     if (widget.defaults?.takeProfit != null) {
       _tpCtl.text = widget.defaults!.takeProfit!.toStringAsFixed(2);
     }
@@ -133,6 +164,37 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
       _stopCtl.text = widget.defaults!.stop!.toStringAsFixed(2);
     }
   }
+
+  /// Ask the E*TRADE desk where it stands. Failure is reported, not hidden:
+  /// an order typed against a dead session is worse than no ticket at all.
+  Future<void> _loadEtrade() async {
+    if (_etLoading) return;
+    setState(() => _etLoading = true);
+    final st = await Etrade.status();
+    AccountSummary? sum;
+    double? held;
+    if (st.connected) {
+      try {
+        sum = await Etrade.summary();
+      } catch (_) {
+        /* the session is up but the balance did not read — sizing falls back */
+      }
+      held = await Etrade.heldQuantity(widget.symbol);
+    }
+    if (!mounted) return;
+    setState(() {
+      _etSession = st;
+      _etSummary = sum;
+      _etHeld = held;
+      _etLoading = false;
+    });
+  }
+
+  /// The balance an order is sized against: the chosen desk's own, never the
+  /// other one's. Sizing an E*TRADE order off IBKR's equity was the quiet way
+  /// to buy far more than that account holds.
+  AccountSummary? _deskSummary(AccountSummary? ibkr) =>
+      _broker == BrokerId.etrade ? _etSummary : ibkr;
 
   @override
   void dispose() {
@@ -197,11 +259,22 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
       if (_slMode == 'trail' && _trailPct <= 0) throw Exception('Enter a trailing %');
       if (_slMode == 'fixed' && _fixedStop <= 0) throw Exception('Enter a stop price');
 
+      if (_broker == BrokerId.etrade && _etSession?.connected != true) {
+        throw Exception(
+          'E*TRADE is ${_etSession?.state.toLowerCase() ?? 'not connected'} — '
+          'authorise it on the Broker page before trading here',
+        );
+      }
+
       // Selling out of a position? First cancel its leftover bracket orders
       // (GTC stop/target) — otherwise they fire later and flip you short.
       if (_closingSide != null && _side == _closingSide && _closingQty > 0) {
         try {
-          await Ibkr.cancelWorkingOrders(symbol: widget.symbol);
+          if (_broker == BrokerId.etrade) {
+            await Etrade.cancelWorkingOrders(widget.symbol);
+          } else {
+            await Ibkr.cancelWorkingOrders(symbol: widget.symbol);
+          }
         } catch (_) {
           /* the close matters more */
         }
@@ -238,19 +311,44 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
         }
       }
 
-      final result = await Ibkr.placeOrder(
-        symbol: widget.symbol,
-        side: _side,
-        quantity: _qty,
-        orderType: _type,
-        price: _type != 'MKT' ? _price : null,
-        // Brackets ride on the order that OPENS exposure, whichever side it is.
-        trailingStopPct: _opening && _slMode == 'trail' ? _trailPct : null,
-        stopLoss: _opening && _slMode == 'fixed' ? _fixedStop : null,
-        takeProfit: _opening && _tp > 0 ? _tp : null,
-        tif: _type == 'MKT' ? 'DAY' : _tif,
-        outsideRth: _afterHours && _type == 'LMT',
-      );
+      // Brackets ride on the order that OPENS exposure, whichever side it is.
+      final trail = _opening && _slMode == 'trail' ? _trailPct : null;
+      final stop = _opening && _slMode == 'fixed' ? _fixedStop : null;
+      final target = _opening && _tp > 0 ? _tp : null;
+
+      final String orderId;
+      final String orderStatus;
+      if (_broker == BrokerId.etrade) {
+        final r = await Etrade.placeOrder(
+          symbol: widget.symbol,
+          side: _side,
+          quantity: _qty,
+          orderType: _type,
+          price: _type != 'MKT' ? _price : null,
+          trailingStopPct: trail,
+          stopLoss: stop,
+          takeProfit: target,
+          tif: _type == 'MKT' ? 'DAY' : _tif,
+          outsideRth: _afterHours && _type == 'LMT',
+        );
+        orderId = r.orderId;
+        orderStatus = r.status;
+      } else {
+        final r = await Ibkr.placeOrder(
+          symbol: widget.symbol,
+          side: _side,
+          quantity: _qty,
+          orderType: _type,
+          price: _type != 'MKT' ? _price : null,
+          trailingStopPct: trail,
+          stopLoss: stop,
+          takeProfit: target,
+          tif: _type == 'MKT' ? 'DAY' : _tif,
+          outsideRth: _afterHours && _type == 'LMT',
+        );
+        orderId = r.orderId;
+        orderStatus = r.status;
+      }
 
       if (!mounted) return;
       final messenger = ScaffoldMessenger.of(context);
@@ -258,15 +356,15 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            '$label ${_qty.toStringAsFixed(0)} ${widget.symbol} sent to IBKR '
-            '— #${result.orderId} (${result.status})',
+            '$label ${_qty.toStringAsFixed(0)} ${widget.symbol} sent to '
+            '${_broker.short} — #$orderId ($orderStatus)',
           ),
         ),
       );
 
-      // The gateway has ACKed and still dropped an order before (dead bridge,
+      // A broker has ACKed and still dropped an order before (dead bridge,
       // live money) — always confirm it exists in the real order book.
-      unawaitedVerify(result.orderId, messenger);
+      unawaitedVerify(orderId, messenger);
 
       ref.read(ordersProvider.notifier).refresh();
       ref.read(positionsProvider.notifier).refresh();
@@ -283,21 +381,27 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   }
 
   void unawaitedVerify(String orderId, ScaffoldMessengerState messenger) {
-    Ibkr.verifyOrderLive(orderId).then((st) {
+    // Ask the desk the order actually went to. Checking IBKR's book for an
+    // E*TRADE order would always report it missing, and send someone chasing
+    // an order that is perfectly fine.
+    final desk = _broker;
+    final check = desk == BrokerId.etrade
+        ? Etrade.verifyOrderLive(orderId)
+        : Ibkr.verifyOrderLive(orderId);
+    check.then((st) {
       if (st != null) {
         messenger.showSnackBar(
           SnackBar(
             duration: const Duration(seconds: 8),
-            content: Text('✅ ${widget.symbol} order IBKR par LIVE che ($st)'),
+            content: Text('✅ ${widget.symbol} order ${desk.short} par LIVE che ($st)'),
           ),
         );
       } else {
         messenger.showSnackBar(
           SnackBar(
             duration: const Duration(seconds: 20),
-            backgroundColor: context.mounted ? null : null,
             content: Text(
-              '⚠️ ${widget.symbol} order IBKR na order book ma NATHI dekhato! '
+              '⚠️ ${widget.symbol} order ${desk.short} na order book ma NATHI dekhato! '
               'Orders page check karo — jarur pade FARI muko.',
             ),
           ),
@@ -311,7 +415,7 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   @override
   Widget build(BuildContext context) {
     final c = context.nova;
-    final summary = ref.watch(summaryProvider).data;
+    final summary = _deskSummary(ref.watch(summaryProvider).data);
 
     // A per-symbol quote while the ticket is open, at the same 3s cadence the
     // web modal polls at.
@@ -396,9 +500,57 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
                 ),
                 Text(
                   _liveNow > 0
-                      ? 'Live ${money(_liveNow)}${widget.ownedQty != 0 ? ' · you hold ${widget.ownedQty.toStringAsFixed(0)}' : ''}'
-                      : 'Waiting for a live price from IBKR…',
+                      ? 'Live ${money(_liveNow)}${_owned != 0 ? ' · you hold ${_owned.toStringAsFixed(0)} at ${_broker.short}' : ''}'
+                      : 'Waiting for a live price…',
                   style: NovaText.display(size: 11.5, color: c.mutedFg),
+                ),
+                const SizedBox(height: 12),
+
+                /* ---- which desk this order goes to ---- */
+                Row(
+                  children: [
+                    for (final b in BrokerId.values) ...[
+                      Expanded(
+                        child: _Toggle(
+                          label: b.short,
+                          active: _broker == b,
+                          tone: c.info,
+                          onTap: () {
+                            if (_broker == b) return;
+                            setState(() {
+                              _broker = b;
+                              // Size and side belong to the desk they were
+                              // worked out for, so start them again here.
+                              _qtyCtl.clear();
+                              _seeded = false;
+                            });
+                            if (b == BrokerId.etrade) _loadEtrade();
+                          },
+                        ),
+                      ),
+                      if (b != BrokerId.values.last) const SizedBox(width: 8),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _broker == BrokerId.etrade
+                      ? (_etLoading
+                          ? 'Checking the E*TRADE session…'
+                          : _etSession == null
+                              ? 'E*TRADE desk'
+                              : _etSession!.connected
+                                  ? 'E*TRADE · free cash '
+                                      '${money(_etSummary?.availableFunds ?? 0)}'
+                                  : 'E*TRADE is ${_etSession!.state.toLowerCase()} — '
+                                      'authorise it on the Broker page first')
+                      : 'IBKR · free cash ${money(summary?.availableFunds ?? 0)}',
+                  style: NovaText.display(
+                    size: 11,
+                    color: _broker == BrokerId.etrade && _etSession?.connected == false
+                        ? c.bear
+                        : c.mutedFg,
+                  ),
                 ),
                 const SizedBox(height: 14),
 
