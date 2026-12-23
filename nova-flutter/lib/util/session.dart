@@ -42,10 +42,14 @@ UsSession usSession([DateTime? now]) {
   return UsSession.closed;
 }
 
-/// E*TRADE's pre-market opens at 07:00 ET. IBKR's opens at 04:00, and only
-/// IBKR routes the 23x5 night session — so between 20:00 and 07:00 one desk is
-/// trading and the other is shut.
-const etradePreOpenMin = 7 * 60;
+/// Both desks open their pre-market at 04:00 ET. What still separates them is
+/// the night: only IBKR routes the 23x5 overnight session, so between 20:00
+/// and 04:00 one desk is trading and the other is shut.
+///
+/// This was 07:00 until it was checked against E*TRADE's current pages — that
+/// is their OLD disclosure, superseded when the exchanges moved to 23/5 on
+/// 2026-12-06. See the longer note in nova-engine.cjs.
+const etradePreOpenMin = 4 * 60;
 
 /// Which session is running AT ONE DESK — not the same question as
 /// [usSession], which answers for the market.
@@ -59,7 +63,7 @@ UsSession brokerSession({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
   final s = usSession(now);
   if (broker == BrokerId.ibkr) return s;
   // E*TRADE keeps the classic window: no night session, and pre-market only
-  // from 07:00. Anything else is simply shut at this desk.
+  // from 04:00. Anything else is simply shut at this desk.
   if (s == UsSession.open || s == UsSession.after) return s;
   if (s == UsSession.pre && etClock(now).mins >= etradePreOpenMin) {
     return UsSession.pre;
@@ -75,7 +79,7 @@ UsSession brokerSession({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
 String? brokerOpensAt({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
   final s = brokerSession(broker: broker, now: now);
   if (s != UsSession.closed && s != UsSession.pause) return null;
-  return broker == BrokerId.ibkr ? '21:00' : '07:00';
+  return broker == BrokerId.ibkr ? '21:00' : '04:00';
 }
 
 /// Does an outside-RTH LIMIT order trade at this desk right now? The default
@@ -94,8 +98,8 @@ const extendedHintIbkr =
     'pan fill thai shake; stop-loss fakt 9:30–4:00 ma trigger thay.';
 
 const extendedHintEtrade =
-    'pre-market 7:00–9:30 / after-hours 16:00–20:00 ET — IBKR 4:00 thi chalu '
-    'thay, E*TRADE 7:00 thi. Raat nu 23x5 session (21:00–4:00) ahiya nathi, e '
+    'pre-market 4:00–9:30 / after-hours 16:00–20:00 ET — banne desk 4:00 thi '
+    'chalu thay. Raat nu 23x5 session (21:00–4:00) ahiya nathi, e '
     'fakt IBKR ma. LIMIT only; liquidity patlu, limit price barabar mukvo.';
 
 String extendedHint([BrokerId broker = BrokerId.ibkr]) =>

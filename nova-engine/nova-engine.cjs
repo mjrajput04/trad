@@ -397,6 +397,19 @@ async function gw(p, { method = "GET", body, timeout = 15000, retry = method ===
       await sleep(1500 * (attempt + 1));
       continue;
     }
+    // The gateway's own plumbing failing, not a refusal: "xcredserv comm
+    // failed during getEvents due to Connection refused" is its credential
+    // service having momentarily lost the upstream, and it clears by itself
+    // in a second or two. Untreated it costs a whole decision — a 500 on
+    // /portfolio/{id}/summary makes autoCashSize return 0, and the best
+    // candidate of the scan is skipped for a reason that is not real.
+    //
+    // GET only, which `retry` already encodes: replaying a POST here could
+    // place a second order.
+    if (r.status >= 500 && retry && attempt < 3) {
+      await sleep(700 * (attempt + 1));
+      continue;
+    }
     let j = null;
     try { j = text ? JSON.parse(text) : null; } catch { j = text; }
     if (!r.ok) {
@@ -433,6 +446,9 @@ async function pool(items, n, fn) {
 }
 
 let gwStatus = { ok: false, authenticated: false, checked: 0, account: null };
+// Whether /portfolio/accounts has been called since the gateway last came up.
+// Cleared when the session drops, because the next one must be primed again.
+let gwPortfolioPrimed = false;
 async function checkGateway() {
   try {
     const s = await gw("/iserver/auth/status", { method: "POST", timeout: 8000 });
@@ -441,10 +457,23 @@ async function checkGateway() {
     if (gwStatus.authenticated && !gwStatus.account) {
       const a = await gw("/iserver/accounts").catch((e) => { console.error("accounts:", e.message); return null; });
       gwStatus.account = a?.selectedAccount || a?.accounts?.[0] || null;
+      // IBKR's Client Portal API wants /portfolio/accounts called once per
+      // session before any other /portfolio route. /iserver/accounts above is
+      // the TRADING side and does not stand in for it: skip this and the
+      // first /portfolio/{id}/summary can answer 500 from a gateway that
+      // reports itself authenticated — exactly the state AUTO was in when it
+      // skipped a candidate it had already picked.
+      if (gwStatus.account && !gwPortfolioPrimed) {
+        await gw("/portfolio/accounts")
+          .then(() => { gwPortfolioPrimed = true; })
+          .catch((e) => console.error("portfolio/accounts:", e.message));
+      }
     }
   } catch (e) {
     gwStatus.ok = false;
     gwStatus.authenticated = false;
+    // The session is gone; the next one needs its own priming call.
+    gwPortfolioPrimed = false;
   }
   gwStatus.checked = Date.now();
   return gwStatus.authenticated;
@@ -1298,10 +1327,24 @@ const deskName = (b) => (b === "etrade" ? "E*TRADE" : "IBKR");
 // every weekday night in which one engine-wide answer is wrong for one desk or
 // the other. sessionNow() stays the MARKET clock; this is the DESK clock, and
 // the auto-trader runs on this one.
-const ETRADE_PRE_OPEN_MIN = 7 * 60;   // E*TRADE's pre-market opens at 07:00 ET
+// E*TRADE's pre-market opens at 04:00 ET, the same hour as IBKR's.
+//
+// This said 07:00 until it was checked against E*TRADE's current pages. 07:00
+// is their OLD extended-hours disclosure; when the exchanges moved to 23/5 on
+// 2026-12-06 E*TRADE widened the pre-market session to 04:00–09:30, and their
+// knowledge articles of 2026-09-17 and 2026-12-07 both say 04:00. The stale
+// figure cost three hours of every morning at the desk holding most of the
+// money, and it failed silently: the card simply said "shut until 07:00" and
+// everything downstream believed it.
+const ETRADE_PRE_OPEN_MIN = 4 * 60;
 const DESK_HOURS = {
   ibkr: { night: true, preOpenMin: PRE_OPEN_MIN, opensWhenShut: "21:00", window: "21:00–20:00 ET" },
-  etrade: { night: false, preOpenMin: ETRADE_PRE_OPEN_MIN, opensWhenShut: "07:00", window: "07:00–20:00 ET" },
+  // night: false is NOT an oversight and did not change with the above.
+  // E*TRADE does run an overnight session (20:00–04:00, Sun–Thu), but it
+  // carries ETFs only — individual stocks are promised for early 2027. AUTO
+  // trades stocks and explicitly excludes funds, so there is nothing for it
+  // to do there until that lands. IBKR carries the night on its own.
+  etrade: { night: false, preOpenMin: ETRADE_PRE_OPEN_MIN, opensWhenShut: "04:00", window: "04:00–20:00 ET" },
 };
 const deskHours = (desk) => DESK_HOURS[desk] || DESK_HOURS.ibkr;
 
@@ -1912,6 +1955,33 @@ async function autoTrail(pos, t = et()) {
 
   const price = autoPriceForProfit(pos, want);
   if (posBroker(pos) === "etrade") return autoTrailEtrade(pos, want, price, t);
+
+  // NOT OUTSIDE REGULAR HOURS. IBKR's extended and 23x5 sessions are
+  // limit-only: a STP sent then is refused with "invalid order attribute :
+  // Outside Regular Trading Hours". Because autoTrail runs on every tick,
+  // that refusal repeated every two seconds — a wall of identical errors in
+  // the log, and not one of the attempts could ever have worked.
+  //
+  // Waiting costs the position nothing, which is the point. An IBKR stop does
+  // not trigger outside regular hours either, so a stop that cannot be placed
+  // until 09:30 would not have fired before 09:30 in any case. The level goes
+  // on being tracked from the peak, and the real order goes in at the right
+  // price the moment the session opens.
+  //
+  // A stop already resting from an earlier regular session is GTC and is left
+  // exactly where it is: this returns before any cancel.
+  if (sessionNow(t) !== "rth") {
+    pos.trailLevelUsd = want;
+    pos.trailStop = price;
+    if (!pos.trailArmed && Date.now() - (pos.trailShutAt || 0) > 30 * 60000) {
+      pos.trailShutAt = Date.now();
+      log("warn", `AUTO ${pos.symbol}: the profit stop waits for regular hours (09:30 ET) — ` +
+        `IBKR takes no stop order before then. Peak +$${(pos.peakPnl || 0).toFixed(0)}, ` +
+        `nothing is resting at the broker.`);
+    }
+    return;
+  }
+
   // Only act when the level actually moves, or nothing is resting yet.
   if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.01) return;
 
@@ -2976,6 +3046,9 @@ module.exports = {
   state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot,
   // AUTO, for test-etrade.cjs: the E*TRADE desk is swapped for a fake there.
   autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan, autoSayState,
+  // The trail level, exported so the "never exits at a loss" rule can be
+  // tested on the arithmetic itself rather than inferred from a position.
+  autoTrailLevelUsd,
   // The session clock: it decides when real orders may be sent, so it is tested.
   // deskSessionNow / deskOpensAt are the per-desk half of it — the two desks
   // keep different hours and every entry, stop and status line turns on that.

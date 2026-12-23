@@ -36,11 +36,16 @@ export function usSession(now: Date = new Date()): UsSession {
 }
 
 /**
- * E*TRADE's pre-market opens at 07:00 ET. IBKR's opens at 04:00, and only IBKR
- * routes the 23x5 night session — so between 20:00 and 07:00 one desk is
- * trading and the other is shut.
+ * Both desks open their pre-market at 04:00 ET. What still separates them is
+ * the night: only IBKR routes the 23x5 overnight session, so between 20:00
+ * and 04:00 one desk is trading and the other is shut.
+ *
+ * This was 07:00 until it was checked against E*TRADE's current pages. 07:00
+ * is their OLD extended-hours disclosure; when the exchanges moved to 23/5 on
+ * 2026-12-06 E*TRADE widened its pre-market to 04:00–09:30. See the longer
+ * note in nova-engine.cjs.
  */
-export const ETRADE_PRE_OPEN_MIN = 7 * 60;
+export const ETRADE_PRE_OPEN_MIN = 4 * 60;
 
 /**
  * Which session is running AT ONE BROKER — not the same question as
@@ -53,8 +58,8 @@ export const ETRADE_PRE_OPEN_MIN = 7 * 60;
 export function brokerSession(broker: BrokerId, now: Date = new Date()): UsSession {
   const s = usSession(now);
   if (broker === "ibkr") return s;
-  // E*TRADE keeps the classic window: no night session, and pre-market only
-  // from 07:00. Anything else is simply shut at this desk.
+  // E*TRADE matches IBKR through the day and sits out the night. Its own
+  // overnight session carries ETFs only, which is no use to a stock ticket.
   if (s === "OPEN" || s === "AFTER") return s;
   if (s === "PRE" && etClock(now).mins >= ETRADE_PRE_OPEN_MIN) return "PRE";
   return "CLOSED";
@@ -65,12 +70,12 @@ export function brokerSession(broker: BrokerId, now: Date = new Date()): UsSessi
  *
  * One constant each, and that is not a shortcut: every closed stretch of
  * IBKR's week — the 8-9 PM pause, the weekend, a holiday — ends at the next
- * 9 PM, and every one of E*TRADE's ends at the next 7 AM.
+ * 9 PM, and every one of E*TRADE's ends at the next 4 AM.
  */
 export function brokerOpensAt(broker: BrokerId, now: Date = new Date()): string | null {
   const s = brokerSession(broker, now);
   if (s !== "CLOSED" && s !== "PAUSE") return null;
-  return broker === "ibkr" ? "21:00" : "07:00";
+  return broker === "ibkr" ? "21:00" : "04:00";
 }
 
 /** Does an outside-RTH LIMIT order trade at this broker right now? Default for the ticket checkbox. */
@@ -85,8 +90,9 @@ export const EXTENDED_HINT: Record<BrokerId, string> = {
     "LIMIT only; raate liquidity bahu patli ane spread pahodo, limit price dhyan thi mukvo. " +
     "Bracket no target raate pan fill thai shake; stop-loss fakt 9:30–4:00 ma trigger thay.",
   etrade:
-    "pre-market 7:00–9:30 / after-hours 16:00–20:00 ET — IBKR 4:00 thi chalu thay, E*TRADE 7:00 thi. " +
-    "Raat nu 23x5 session (21:00–4:00) ahiya nathi, e fakt IBKR ma. " +
+    "pre-market 4:00–9:30 / after-hours 16:00–20:00 ET — banne desk 4:00 thi chalu thay. " +
+    "Raat nu 23x5 session (21:00–4:00) ahiya nathi, e fakt IBKR ma: E*TRADE nu overnight " +
+    "fakt ETF nu chhe, stock nu nathi. " +
     "LIMIT only; liquidity patlu, limit price barabar mukvo.",
 };
 

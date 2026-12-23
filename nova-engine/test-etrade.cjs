@@ -31,7 +31,8 @@ Object.assign(process.env, {
 });
 
 // ------------------------------------------------------------------ fake IBKR
-const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map() };
+const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map(),
+  summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0 };
 // A quote as IBKR's snapshot sends it. By default an operating company
 // ("Technology"), holding its high, on ten times its normal volume.
 function quote(conid, last, prevClose, o = {}) {
@@ -78,12 +79,26 @@ global.fetch = async (url, opts = {}) => {
       return json(ids.map((c) => ibkr.quotes.get(c)).filter(Boolean));
     }
     if (/^\/iserver\/account\/U1\/orders$/.test(p) && method === "POST") {
+      // The live gateway's answer to a stop order outside regular hours. It is
+      // a refusal, not an outage: retrying cannot make it work.
+      if (ibkr.rejectStopOutsideRth && (body.orders || []).some((o) => o.orderType === "STP")) {
+        ibkr.stopRejects++;
+        return json({ error: "invalid order attribute : Outside Regular Trading Hours" }, 400);
+      }
       ibkr.orders.push(body);
       return json([{ order_id: String(9000 + ibkr.orders.length) }]);
     }
     if (p === "/iserver/account/orders") return json({ orders: [] });
     if (/^\/portfolio\/U1\/position\//.test(p)) return json([]);
+    if (p === "/portfolio/accounts") { ibkr.portfolioPrimed++; return json([{ id: "U1", accountId: "U1" }]); }
     if (/^\/portfolio\/U1\/summary$/.test(p)) {
+      ibkr.summaryCalls++;
+      // Fault injection: the gateway's credential service dropping its
+      // upstream, which is what a live 500 on this route actually is.
+      if (ibkr.summaryFail > 0) {
+        ibkr.summaryFail--;
+        return json({ error: "xcredserv comm failed during getEvents due to Connection refused" }, 500);
+      }
       return json({ availablefunds: { amount: 5000 }, excessliquidity: { amount: 5000 }, totalcashvalue: { amount: 5000 }, buyingpower: { amount: 20000 }, netliquidation: { amount: 9700 } });
     }
     return json({ error: "not found" }, 404);
@@ -168,6 +183,16 @@ function fresh(symbol, conid, last, prev, o) {
   quote(conid, last, prev, o);
 }
 
+// The fake IBKR order book is empty by design (these tests are about AUTO, not
+// about IBKR's order plumbing), so a live IBKR entry never transitions out of
+// "pending" by itself. This books the fill exactly as autoManageOne does when
+// it sees the parent Filled: entry at the reference price, status open.
+function fillIbkrEntry(p) {
+  p.entry = p.ref;
+  p.status = "open";
+  return p;
+}
+
 let passed = 0;
 async function test(name, fn) {
   try {
@@ -205,11 +230,33 @@ async function test(name, fn) {
     E._setEtradeDesk(createDesk({ base: "http://etrade.test", token: () => TOKEN, pollMs: 10 }));
   });
 
-  await test("before 07:00 ET there is no E*TRADE pre-market: nothing is sent", async () => {
+  await test("in IBKR's night session E*TRADE sends nothing", async () => {
+    // 03:00 ET. IBKR routes the 23x5 night; E*TRADE's overnight session
+    // carries ETFs only and AUTO trades no funds, so this desk is shut.
     fresh("AAA", 1001, 100, 95);
-    await E.autoDecide(T(5 * 60));
+    await E.autoDecide(T(3 * 60));
     assert.strictEqual(pos(), null);
     assert.strictEqual(et.submits.length, 0);
+  });
+
+  await test("from 04:00 ET E*TRADE is in pre-market and does trade", async () => {
+    // The hour this used to get wrong. E*TRADE's pre-market opens at 04:00,
+    // not 07:00 - the old disclosure figure cost three hours every morning at
+    // the desk holding most of the money.
+    fresh("AAA", 1001, 100, 95);
+    await E.autoDecide(T(4 * 60));
+    assert.ok(pos(), "E*TRADE takes a pre-market trade from 04:00");
+    assert.strictEqual(pos().broker, "etrade");
+    const s = et.submits.at(-1);
+    assert.strictEqual(s.marketSession, "EXTENDED", "and it goes as an extended-hours order");
+    assert.strictEqual(s.priceType, "LIMIT", "E*TRADE takes limit orders only outside regular hours");
+    await E.autoCloseManual("manual", "etrade", T(4 * 60));
+    fresh("AAA", 1001, 100, 95);
+  });
+
+  await test("at 03:59 it is still shut; one minute later it is not", async () => {
+    assert.strictEqual(E.deskSessionNow("etrade", T(3 * 60 + 59)), null);
+    assert.strictEqual(E.deskSessionNow("etrade", T(4 * 60)), "pre", "04:00 sharp");
   });
 
   await test("regular hours: a cash-sized MARKET buy goes to E*TRADE, nothing to IBKR", async () => {
@@ -253,7 +300,7 @@ async function test(name, fn) {
 
   await test("the stop is NOT moved while E*TRADE is shut, however far IBKR runs", async () => {
     // IBKR's night session keeps marking this position to market until 04:00,
-    // and E*TRADE takes nothing until 07:00. Moving the stop is a cancel
+    // and E*TRADE takes nothing until 04:00. Moving the stop is a cancel
     // followed by a place, so a chase at 02:00 would strip the stop off and
     // then fail to put one back — hours of an open position with no exit, to
     // buy a trigger that only fires in regular hours anyway.
@@ -273,8 +320,8 @@ async function test(name, fn) {
     // desk opens — the wait costs the position nothing.
     assert.ok(pos().peakPnl > 1000, `peak kept rising overnight: ${pos().peakPnl}`);
     pos().trailAt = 0;
-    await manage(T(7 * 60));                  // 07:00 ET — E*TRADE opens
-    assert.ok(et.submits.length > submits, "at 07:00 it places the raised stop");
+    await manage(T(4 * 60));                  // 04:00 ET — E*TRADE opens
+    assert.ok(et.submits.length > submits, "at 04:00 it places the raised stop");
     assert.ok(pos().trailStop > at, `and it is higher: ${at} -> ${pos().trailStop}`);
     // Put it back where the following tests expect it.
     quote(1001, 100.4, 95);
@@ -691,26 +738,33 @@ async function test(name, fn) {
     fresh("AAA", 1001, 10, 10);
     E.autoSayState(T(20 * 60 + 30));   // 20:30 ET — the daily 20:00-21:00 pause
     // Both are shut at this hour, and each names its OWN next open: IBKR goes
-    // back to work at 21:00, E*TRADE not until 07:00.
+    // back to work at 21:00, E*TRADE not until 04:00.
     assert.match(noteFor("ibkr").text, /Market closed — IBKR opens 21:00 ET/);
-    assert.match(noteFor("etrade").text, /Market closed — E\*TRADE opens 07:00 ET/);
+    assert.match(noteFor("etrade").text, /Market closed — E\*TRADE opens 04:00 ET/);
   });
 
   await test("one desk shut, the other trading: the card says so instead of 'market closed'", async () => {
-    // 05:00 ET. IBKR has been in pre-market an hour; E*TRADE opens at 07:00.
-    // Saying "the market is closed" on the E*TRADE card here is a plain lie,
-    // and it is the hour a person is most likely to be looking.
+    // 02:00 ET — IBKR's night session, which E*TRADE has no part in: its own
+    // overnight session is ETFs only and AUTO trades no funds. Saying "the
+    // market is closed" on the E*TRADE card here is a plain lie, and these
+    // are the hours a person is most likely to be looking.
+    bothDesks();
+    fresh("AAA", 1001, 10, 10);
+    E.autoSayState(T(2 * 60));
+    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 04:00 ET — IBKR is open for the overnight session/);
+    assert.doesNotMatch(noteFor("etrade").text, /Market closed/);
+    assert.match(noteFor("ibkr").text, /Looking for a trade/);
+  });
+
+  await test("at 05:00 BOTH desks are in pre-market and both say so", async () => {
+    // The regression this guards. E*TRADE's pre-market opens at 04:00, so by
+    // 05:00 the two desks agree and neither card may claim to be shut.
     bothDesks();
     fresh("AAA", 1001, 10, 10);
     E.autoSayState(T(5 * 60));
-    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for pre-market/);
-    assert.doesNotMatch(noteFor("etrade").text, /Market closed/);
     assert.match(noteFor("ibkr").text, /Looking for a trade/);
-
-    // 02:00 ET — IBKR's night session, which E*TRADE has no part in at all.
-    E.autoSayState(T(2 * 60));
-    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for the overnight session/);
-    assert.match(noteFor("ibkr").text, /Looking for a trade/);
+    assert.match(noteFor("etrade").text, /Looking for a trade/,
+      "E*TRADE trades pre-market from 04:00 — it must not say it is shut");
   });
 
   await test("each desk's own clock is in the status, not one answer for both", async () => {
@@ -718,22 +772,22 @@ async function test(name, fn) {
     const deskAt = (min) => Object.fromEntries(E.autoStatus(T(min)).desks.map((d) => [d.id, d]));
     // Nothing here depends on the hour this suite happens to run at: the
     // per-desk clock is asked directly.
-    const night = T(2 * 60), pre = T(5 * 60), late = T(7 * 60), rth = T(600);
+    const night = T(2 * 60), open = T(4 * 60), pre = T(5 * 60), rth = T(600);
     assert.strictEqual(E.deskSessionNow("ibkr", night), "night");
     assert.strictEqual(E.deskSessionNow("etrade", night), null, "E*TRADE does not run the night");
     assert.strictEqual(E.deskSessionNow("ibkr", pre), "pre", "IBKR is in pre-market at 05:00");
-    assert.strictEqual(E.deskSessionNow("etrade", pre), null, "E*TRADE is not, until 07:00");
-    assert.strictEqual(E.deskSessionNow("etrade", late), "pre", "07:00 sharp: E*TRADE opens");
+    assert.strictEqual(E.deskSessionNow("etrade", pre), "pre", "and so is E*TRADE, from 04:00");
+    assert.strictEqual(E.deskSessionNow("etrade", open), "pre", "04:00 sharp: E*TRADE opens");
     assert.strictEqual(E.deskSessionNow("etrade", rth), "rth");
-    assert.strictEqual(E.deskOpensAt("etrade", night), "07:00");
+    assert.strictEqual(E.deskOpensAt("etrade", night), "04:00");
     assert.strictEqual(E.deskOpensAt("ibkr", night), null, "IBKR is open, nothing to wait for");
     assert.strictEqual(E.deskOpensAt("ibkr", T(20 * 60 + 30)), "21:00", "the daily pause");
     assert.strictEqual(E.deskOpensAt("etrade", rth), null);
     // And the page is told, per desk, rather than left to work it out.
     const d = deskAt(2 * 60);
     assert.strictEqual(d.etrade.session, null);
-    assert.strictEqual(d.etrade.opens, "07:00");
-    assert.strictEqual(d.etrade.hours, "07:00–20:00 ET");
+    assert.strictEqual(d.etrade.opens, "04:00");
+    assert.strictEqual(d.etrade.hours, "04:00–20:00 ET");
     assert.strictEqual(d.ibkr.hours, "21:00–20:00 ET");
   });
 
@@ -820,7 +874,7 @@ async function test(name, fn) {
     bothDesks();
     fresh("AAA", 1001, 105, 100);
     await E.autoDecide(at("2026-12-21", "Mon", 2 * 60));   // 02:00 — the night session
-    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for the overnight session/);
+    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 04:00 ET — IBKR is open for the overnight session/);
     assert.strictEqual(posAt("etrade"), null, "nothing opens at E*TRADE at night");
     assert.ok(posAt("ibkr"), "IBKR takes it");
     assert.strictEqual(posAt("ibkr").session, "night");
@@ -922,6 +976,135 @@ async function test(name, fn) {
     await E.autoCloseManual("manual", posAt("ibkr") ? "ibkr" : "etrade");
     E.setConfig({ autoPaper: false, autoPaperNotionalUsd: 30000 });
     E.state.config.autoEnabled = true;
+  });
+
+  // ---- the gateway's own plumbing failing ---------------------------------
+  //
+  // Live this cost a decision: the scan picked USAR as its best candidate,
+  // /portfolio/U25901412/summary answered 500 "xcredserv comm failed ...
+  // Connection refused", autoCashSize returned 0, and the trade was skipped
+  // with the gateway still reporting itself authenticated.
+
+  await test("a transient 500 from the gateway is retried, not read as no cash", async () => {
+    E.setConfig({ autoBroker: "ibkr", autoPaper: false });
+    E.state.config.autoEnabled = true;
+    ibkr.summaryFail = 2;          // fails twice, then answers
+    ibkr.summaryCalls = 0;
+    fresh("CCC", 1003, 100, 95);
+    await E.autoDecide(T(600));
+    assert.ok(posAt("ibkr"), "the candidate must still be traded once the gateway recovers");
+    assert.ok(ibkr.summaryCalls >= 3, `expected a retry, saw ${ibkr.summaryCalls} call(s)`);
+    await E.autoCloseManual("manual", "ibkr");
+  });
+
+  await test("a gateway that keeps failing still skips rather than guessing a size", async () => {
+    // The retry must not become "size it anyway". Sizing off a figure the
+    // broker would not confirm is how an order goes out against money that is
+    // not there.
+    E.state.config.autoEnabled = true;
+    ibkr.summaryFail = 99;
+    fresh("DDD", 1004, 100, 95);
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("ibkr"), null, "no position without a readable balance");
+    ibkr.summaryFail = 0;
+  });
+
+  await test("the portfolio endpoint is primed once per session, not per call", async () => {
+    assert.ok(ibkr.portfolioPrimed >= 1, "never primed /portfolio/accounts");
+    const before = ibkr.portfolioPrimed;
+    await E.checkGateway();
+    assert.strictEqual(ibkr.portfolioPrimed, before, "primed again on a session that never dropped");
+  });
+
+  // ---- the profit stop outside regular hours ------------------------------
+  //
+  // From the live log, five of these in ten seconds:
+  //   AUTO MP could not set the profit stop at $42.12:
+  //   invalid order attribute : Outside Regular Trading Hours
+  // autoTrail runs every tick, IBKR takes no STP outside RTH, and nothing in
+  // between stopped it trying again.
+
+  await test("no stop order is sent to IBKR outside regular hours", async () => {
+    E.state.config.autoEnabled = true;
+    ibkr.rejectStopOutsideRth = true;
+    ibkr.stopRejects = 0;
+    fresh("EEE", 1005, 100, 95);
+    await E.autoDecide(T(600));              // entered in regular hours
+    const p = fillIbkrEntry(posAt("ibkr"));
+    assert.ok(p, "a position to manage");
+    quote(1005, 130, 95);                    // well past the +$75 trail
+
+    // 05:00 ET - pre-market. Ten ticks, as the live engine would run.
+    for (let i = 0; i < 10; i++) { p.trailAt = 0; await manage(T(5 * 60)); }
+
+    assert.strictEqual(ibkr.stopRejects, 0,
+      `sent ${ibkr.stopRejects} stop order(s) IBKR cannot accept before 09:30`);
+    assert.strictEqual(p.trailArmed, false, "nothing is resting, and it does not claim otherwise");
+    // The level is still tracked, so the page shows what is being protected
+    // and the real order can go in at the right price when RTH opens.
+    assert.ok(p.trailLevelUsd >= E.state.config.autoMinProfitUsd,
+      `the level is tracked while it waits: $${p.trailLevelUsd}`);
+    assert.ok(p.peakPnl > 1000, `and the peak keeps rising: ${p.peakPnl}`);
+  });
+
+  await test("the stop goes in the moment regular hours open", async () => {
+    const p = posAt("ibkr");
+    const before = ibkr.orders.length;
+    // The flag models "IBKR will not take a stop right now", which stops being
+    // true at 09:30. The fake has no clock of its own, so the test turns it
+    // off at the point the real gateway would start accepting again.
+    ibkr.rejectStopOutsideRth = false;
+    p.trailAt = 0;
+    await manage(T(10 * 60));                // 10:00 ET
+    assert.ok(ibkr.orders.length > before, "the stop is placed once IBKR will take it");
+    assert.strictEqual(p.trailArmed, true);
+    assert.ok(p.trailStop > p.entry, `and it locks a profit: ${p.trailStop} vs entry ${p.entry}`);
+    // The waiting level is honoured, not recomputed from scratch: what was
+    // tracked overnight is what gets placed.
+    assert.ok(p.trailLevelUsd >= E.state.config.autoMinProfitUsd);
+    await E.autoCloseManual("manual", "ibkr");
+  });
+
+  // ---- the rule the owner asked for, written down -------------------------
+  //
+  // "jo trad loss ma jai to sell no karto" - a losing trade is never sold by
+  // the engine. That is already how AUTO behaves, and it is a property worth
+  // a test rather than a comment, because a very ordinary-looking edit would
+  // undo it: a stop-loss setting, or dropping the Math.max floor.
+
+  await test("a position deep under water is never sold by the engine", async () => {
+    E.state.config.autoEnabled = true;
+    fresh("FFF", 1006, 100, 95);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    assert.ok(p, "a position to test with");
+    const ordersBefore = ibkr.orders.length;
+
+    for (const px of [95, 85, 75, 65, 60]) {   // straight down, -40%
+      quote(1006, px, 95);
+      await manage(T(600));
+    }
+
+    assert.strictEqual(posAt("ibkr"), p, "still open");
+    assert.ok(p.pnl < 0, `and still losing: ${p.pnl}`);
+    assert.strictEqual(p.trailArmed, false, "no stop was armed, because it never went into profit");
+    assert.strictEqual(ibkr.orders.length, ordersBefore, "no exit order was sent");
+    await E.autoCloseManual("manual", "ibkr");
+  });
+
+  await test("the trail level can never be a loss, at any peak", async () => {
+    // Direct on the arithmetic, so the invariant does not depend on a position
+    // being set up just so.
+    const min = E.state.config.autoMinProfitUsd;
+    for (const peak of [0, 1, 74, 75, 100, 199, 200, 1000, 50000]) {
+      const level = E.autoTrailLevelUsd({ peakPnl: peak });
+      if (peak < min) {
+        assert.strictEqual(level, null, `peak $${peak} must not arm anything`);
+      } else {
+        assert.ok(level >= min, `peak $${peak} gave $${level}, under the $${min} floor`);
+        assert.ok(level > 0, `peak $${peak} gave a losing exit: $${level}`);
+      }
+    }
   });
 
   quiet.log(`\n${passed} passed`);

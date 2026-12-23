@@ -253,7 +253,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
                 </button>
               </div>
               {/* ---- this desk's own clock ----
-                  Not the market's. From 20:00 to 07:00 IBKR is trading and
+                  Not the market's. From 20:00 to 04:00 IBKR is trading and
                   E*TRADE is shut, and one shared session row said otherwise on
                   whichever card it was wrong for. */}
               {desk?.hours && (
@@ -267,7 +267,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
                     <span className={cn("size-1 rounded-full", desk.session ? "bg-bull" : "bg-muted-foreground")} />
                     {desk.session
                       ? `open · ${DESK_SESSION_LABEL[desk.session]}`
-                      : `shut · opens ${desk.opens ?? "07:00"} ET`}
+                      : `shut · opens ${desk.opens ?? "04:00"} ET`}
                   </span>
                   <span className="num text-muted-foreground">{desk.hours}</span>
                 </div>
@@ -315,7 +315,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
               {tradesHere && b.id === "etrade" && auto.etrade?.connected && (
                 <div className="mt-2 text-[10px] text-muted-foreground">
                   Orders and cash here; the scanner and quotes still come from IBKR. E*TRADE takes
-                  limit orders only outside regular hours (pre-market from 07:00 ET), and its
+                  limit orders only outside regular hours (pre-market from 04:00 ET), and its
                   profit stop triggers in regular hours only.
                 </div>
               )}
@@ -367,7 +367,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
         <section className="lg:col-span-2 rounded-2xl glass overflow-hidden flex flex-col">
           <div className="px-5 py-3 hairline-b flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-primary" /> Activity</div>
-            <GatewayBadge st={st} />
+            <DeskBadges st={st} />
           </div>
           <div className="max-h-[360px] overflow-y-auto scrollbar-thin px-5 py-3 space-y-1.5 font-mono text-[11px]">
             {st.log.length === 0 && <div className="text-muted-foreground">No events yet.</div>}
@@ -442,8 +442,9 @@ function HowItWorks({ auto }: { auto: AutoStatus }) {
     {
       t: "Outside regular hours it changes how it orders",
       d: <>Pre-market and after-hours a market order is rejected and a plain limit just sits there, so
-        every order goes as a marketable limit carrying the outside-RTH flag. E*TRADE's pre-market
-        starts at 07:00 ET, IBKR's at 04:00.</>,
+        every order goes as a marketable limit carrying the outside-RTH flag. Both desks open
+        pre-market at 04:00 ET; only IBKR runs the overnight session, because E*TRADE's covers
+        ETFs only and nothing here trades funds.</>,
     },
     {
       t: "After a trade closes it waits, then looks again",
@@ -549,8 +550,8 @@ function SessionBar({ session }: { session: EngineStatus["session"] }) {
       <div className="mt-2 text-[10px] text-muted-foreground">
         Outside regular hours every order goes as a marketable limit with the outside-RTH flag —
         a market order is rejected there and a plain limit sits unfilled until the bell. This is
-        IBKR's week; E*TRADE opens at 07:00 and sits the overnight session out, so each desk
-        below shows its own hours.
+        IBKR's week; E*TRADE keeps the same hours from 04:00 but sits the overnight session
+        out, so each desk below shows its own hours.
       </div>
     </div>
   );
@@ -609,18 +610,57 @@ function ScanTable({ auto, stale, session }: { auto: AutoStatus; stale: boolean;
   );
 }
 
-function GatewayBadge({ st }: { st: EngineStatus }) {
-  const ok = st.gateway.authenticated;
+/**
+ * Both desks' connections, not just IBKR's.
+ *
+ * This badge read "IBKR live" alone, which was true and misleading in equal
+ * measure: trades go to two firms, and a lone green light over a log carrying
+ * both desks' lines reads as "everything is connected". The one thing it
+ * could never show is the thing most worth knowing — that E*TRADE's session
+ * has lapsed, which it does at midnight ET every night, and which no amount
+ * of IBKR health will reveal.
+ *
+ * E*TRADE has two separate things that can be wrong, so they stay distinct
+ * rather than collapsing into one red dot: the engine's server-to-server
+ * token can be missing (nothing will work until it is installed on the box),
+ * or the token is fine and the OAuth session has simply expired (re-authorise
+ * on the Broker page). Merging them sends you to the wrong place half the
+ * time.
+ */
+function DeskBadges({ st }: { st: EngineStatus }) {
+  const ib = st.gateway.authenticated;
+  const et = st.auto?.etrade;
+  const etState = !et
+    ? null
+    : !et.engineAccess
+      ? { ok: false, text: "E*TRADE no token", title: "The engine's E*TRADE access token is not installed on the server." }
+      : et.connected
+        ? { ok: true, text: "E*TRADE live", title: `E*TRADE session ${et.state.toLowerCase()}` }
+        : { ok: false, text: "E*TRADE off", title: `E*TRADE session is ${et.state.toLowerCase()} — authorise it on the Broker page.` };
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <DeskDot
+        ok={ib}
+        text={ib ? "IBKR live" : "IBKR down"}
+        title={st.gateway.account ? `IBKR ${st.gateway.account}` : "no account"}
+      />
+      {etState && <DeskDot ok={etState.ok} text={etState.text} title={etState.title} />}
+    </div>
+  );
+}
+
+function DeskDot({ ok, text, title }: { ok: boolean; text: string; title: string }) {
   return (
     <span
-      title={st.gateway.account ? `IBKR ${st.gateway.account}` : "no account"}
+      title={title}
       className={cn(
-        "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold",
+        "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap",
         ok ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear",
       )}
     >
       <span className={cn("size-1.5 rounded-full", ok ? "bg-bull" : "bg-bear")} />
-      {ok ? "IBKR live" : "IBKR down"}
+      {text}
     </span>
   );
 }

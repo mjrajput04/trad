@@ -79,22 +79,30 @@ void main() {
       expect(extendedSessionNow(broker: BrokerId.etrade, now: night), isFalse);
     });
 
-    test('E*TRADE pre-market opens at 07:00, IBKR at 04:00', () {
-      // The three hours that were wrong: this said both desks were trading
-      // from 04:00, so an E*TRADE ticket at 05:00 defaulted to an extended
-      // LIMIT at a desk that was shut. January is EST, so ET = UTC-5.
+    test('both desks open pre-market at 04:00', () {
+      // This said 07:00 for E*TRADE, which was their old disclosure figure.
+      // It cost three hours of every morning at the desk holding most of the
+      // money, and it failed quietly: the card just said "shut until 07:00".
+      // January is EST, so ET = UTC-5.
+      final threeFiftyNine = DateTime.parse('2027-01-12T08:59:00Z'); // 03:59 ET
       final four = DateTime.parse('2027-01-12T09:00:00Z');   // Tue 04:00 ET
-      final sixFiftyNine = DateTime.parse('2027-01-12T11:59:00Z'); // 06:59 ET
-      final seven = DateTime.parse('2027-01-12T12:00:00Z');  // Tue 07:00 ET
-      for (final t in [four, sixFiftyNine]) {
+      final five = DateTime.parse('2027-01-12T10:00:00Z');   // Tue 05:00 ET
+
+      // 03:59 is still IBKR's night session, which E*TRADE has no part in.
+      expect(brokerSession(broker: BrokerId.ibkr, now: threeFiftyNine),
+          UsSession.overnight);
+      expect(extendedSessionNow(broker: BrokerId.etrade, now: threeFiftyNine),
+          isFalse,
+          reason: 'E*TRADE sits out the night — its overnight is ETFs only');
+
+      // From 04:00 sharp the two agree.
+      for (final t in [four, five]) {
         expect(extendedSessionNow(now: t), isTrue, reason: 'IBKR $t');
-        expect(extendedSessionNow(broker: BrokerId.etrade, now: t), isFalse,
-            reason: 'E*TRADE is shut until 07:00 — $t');
+        expect(extendedSessionNow(broker: BrokerId.etrade, now: t), isTrue,
+            reason: 'E*TRADE trades pre-market from 04:00 — $t');
+        expect(brokerSession(broker: BrokerId.etrade, now: t), UsSession.pre);
+        expect(brokerSession(broker: BrokerId.ibkr, now: t), UsSession.pre);
       }
-      expect(extendedSessionNow(broker: BrokerId.etrade, now: seven), isTrue);
-      expect(brokerSession(broker: BrokerId.etrade, now: four), UsSession.closed);
-      expect(brokerSession(broker: BrokerId.ibkr, now: four), UsSession.pre);
-      expect(brokerSession(broker: BrokerId.etrade, now: seven), UsSession.pre);
     });
 
     test('both trade after-hours', () {
@@ -120,12 +128,12 @@ void main() {
       final night = DateTime.parse('2027-01-12T02:00:00Z'); // Mon 21:00 ET
       final pause = DateTime.parse('2027-01-12T01:30:00Z'); // Mon 20:30 ET
       final rth = DateTime.parse('2027-01-11T17:00:00Z');   // Mon 12:00 ET
-      // IBKR is trading the night; E*TRADE will not open until 07:00.
+      // IBKR is trading the night; E*TRADE will not open until 04:00.
       expect(brokerOpensAt(now: night), isNull);
-      expect(brokerOpensAt(broker: BrokerId.etrade, now: night), '07:00');
+      expect(brokerOpensAt(broker: BrokerId.etrade, now: night), '04:00');
       // In the pause both are shut, and each names its own hour.
       expect(brokerOpensAt(now: pause), '21:00');
-      expect(brokerOpensAt(broker: BrokerId.etrade, now: pause), '07:00');
+      expect(brokerOpensAt(broker: BrokerId.etrade, now: pause), '04:00');
       // Regular hours: both open, nothing to wait for.
       expect(brokerOpensAt(now: rth), isNull);
       expect(brokerOpensAt(broker: BrokerId.etrade, now: rth), isNull);
