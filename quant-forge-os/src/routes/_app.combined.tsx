@@ -5,19 +5,30 @@
 // money done in total. Two accounts at two firms, so the only way to answer it
 // is to read both and add them up.
 //
-// The one rule this page lives by: a total built from one broker because the
-// other had no session is not a smaller total, it is a wrong one. So each side
-// reports whether it could be read, and the combined figure refuses to call
-// itself complete when it could not be.
+// Two rules this page lives by.
+//
+// A total built from one broker because the other had no session is not a
+// smaller total, it is a wrong one. So each side reports whether it could be
+// read, and the combined figure refuses to call itself complete when it could
+// not be.
+//
+// And "what did I make" has two answers that must not be mistaken for each
+// other: today, and since the history began. This page used to show only the
+// second. On 23 Dec 2026 E*TRADE made +3,762.18 on the day and its card said
+// "Realized −2,377.76", which is true of the five weeks behind it and reads as
+// a mistake to someone who has just had a good morning. Both are shown, each
+// under its own name.
 
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Building2, Layers, Loader2, Scale, TrendingUp } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { getBrokerHistory, getBrokerPositions } from "@/lib/trade-store";
-import { computeRealized, dayKey, dayLabel } from "@/lib/pnl";
-import { BROKERS, type BrokerId } from "@/lib/broker";
+import { loadDesk } from "@/lib/trade-store";
+import { dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
+import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
 import { fmtMoney } from "@/lib/market-data";
+import { etClock } from "@/lib/session";
+import { useLivePrices, repriced } from "@/hooks/use-live-prices";
 
 export const Route = createFileRoute("/_app/combined")({
   head: () => ({
@@ -31,14 +42,24 @@ export const Route = createFileRoute("/_app/combined")({
 
 const BULL = "var(--bull)";
 const BEAR = "var(--bear)";
-const signed = (n: number) => `${n >= 0 ? "+" : "−"}$${fmtMoney(Math.abs(n))}`;
-const tone = (n: number) => (n >= 0 ? "text-bull" : "text-bear");
+// To the cent first, so that a rounding crumb below zero is not printed as "−$0.00".
+const cents = (n: number) => Math.round(n * 100) / 100 || 0;
+const signed = (n: number) => `${cents(n) >= 0 ? "+" : "−"}$${fmtMoney(Math.abs(cents(n)))}`;
+const tone = (n: number) => (cents(n) >= 0 ? "text-bull" : "text-bear");
+const shortDate = (ms: number) =>
+  new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" });
 
 interface Side {
   broker: BrokerId;
   name: string;
   short: string;
+  /** After costs, over everything the history holds. */
   realized: number;
+  /** After costs, today (New York). */
+  today: number;
+  /** When this desk's history starts. */
+  firstMs: number | null;
+  /** null, not 0: "we could not ask" and "nothing open" are different answers. */
   unrealized: number | null;
   trips: number;
   wins: number;
@@ -48,44 +69,15 @@ interface Side {
   byDay: Map<string, number>;
   /** A day key → one timestamp in it, so the chart can label it. */
   dayStamp: Map<string, number>;
+  /** Symbols whose fills do not add up to what the broker says is open. */
+  mismatched: string[];
+  /** Today's fills known from the order list only: their commission is still to come. */
+  pending: number;
+  /** What the broker itself says it realized today, where it says. */
+  own: number | null;
   liveOk: boolean;
   archiveOk: boolean;
   error: string | null;
-}
-
-async function loadSide(broker: BrokerId): Promise<Side> {
-  const info = BROKERS.find((b) => b.id === broker)!;
-  const [history, positions] = await Promise.all([
-    getBrokerHistory(broker),
-    getBrokerPositions(broker),
-  ]);
-  const r = computeRealized(history.trades);
-
-  // The chart needs a timestamp per day as well as the day's total, and
-  // computeRealized only hands back labels — so key off the trades again.
-  const dayStamp = new Map<string, number>();
-  for (const t of history.trades) {
-    const k = dayKey(t.time);
-    if (!dayStamp.has(k)) dayStamp.set(k, t.time);
-  }
-
-  return {
-    broker,
-    name: info.name,
-    short: info.short,
-    realized: r.total,
-    // null, not 0: "we could not ask" and "nothing open" are different answers.
-    unrealized: positions === null ? null : positions.reduce((a, p) => a + (p.pnl || 0), 0),
-    trips: r.wins + r.losses,
-    wins: r.wins,
-    losses: r.losses,
-    symbols: r.symbols.map((s) => ({ symbol: s.symbol, realized: s.realized, trips: s.trips })),
-    byDay: r.byDayKey,
-    dayStamp,
-    liveOk: history.liveOk,
-    archiveOk: history.archiveOk,
-    error: history.error,
-  };
 }
 
 function Tile({
@@ -93,14 +85,16 @@ function Tile({
   value,
   sub,
   valueTone,
+  className,
 }: {
   label: string;
   value: string;
   sub?: string;
   valueTone?: string;
+  className?: string;
 }) {
   return (
-    <div className="rounded-2xl glass hairline p-4">
+    <div className={`rounded-2xl glass hairline p-4 ${className ?? ""}`}>
       <div className="text-[10px] uppercase tracking-wider text-muted-foreground">{label}</div>
       <div className={`mt-1 text-xl font-semibold num ${valueTone ?? ""}`}>{value}</div>
       {sub ? <div className="mt-0.5 text-[11px] text-muted-foreground">{sub}</div> : null}
@@ -109,11 +103,23 @@ function Tile({
 }
 
 function Combined() {
-  const { data: sides, isLoading, isError, error } = useQuery({
-    queryKey: ["combined-pnl"],
-    queryFn: () => Promise.all(BROKERS.map((b) => loadSide(b.id))),
-    refetchInterval: 30_000,
+  const { data, isLoading, isError, error } = useQuery({
+    // The Analysis page reads through the same query, so the two always agree.
+    queryKey: ["desks-pnl"],
+    queryFn: () => Promise.all(BROKERS.map((b) => loadDesk(b.id))),
+    refetchInterval: 15_000,
   });
+  const desks = data ?? [];
+
+  // What is open is priced the way the Positions page prices it: from the live
+  // price, not from the broker's own mark, which is cached for up to a minute
+  // and goes stale in the thin book outside regular hours — when this account
+  // trades. (Shares only: an option row carries its underlying's ticker.)
+  const held = desks.flatMap((d) => d.positions ?? []);
+  const { livePrice } = useLivePrices(
+    [...new Set(held.filter((p) => p.quantity !== 0 && p.assetClass === "STK").map((p) => p.symbol))],
+    "combined",
+  );
 
   if (isLoading) {
     return (
@@ -123,7 +129,7 @@ function Combined() {
     );
   }
 
-  if (isError || !sides) {
+  if (isError || !data) {
     return (
       <div className="p-6">
         <div className="rounded-2xl glass hairline p-6 flex items-start gap-3">
@@ -139,16 +145,75 @@ function Combined() {
     );
   }
 
+  const todayKey = dayKey(Date.now());
+  const todayName = new Date().toLocaleDateString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    timeZone: "America/New_York",
+  });
+  // A broker's own figure for "today" is shown only while it can mean the same
+  // day as ours (the New York calendar day): IBKR dates a fill made after 8 PM
+  // New York to the next day, and when its daily figure starts over has not
+  // been observed. From 8 PM to midnight New York it is left off.
+  const ownComparable = etClock().mins < 20 * 60;
+
+  const sides: Side[] = desks.map((d) => {
+    const info = brokerInfo(d.broker);
+    const desk = summarizeDesk(d.history.trades, d.positions, todayKey);
+    const r = desk.realized;
+
+    // The chart needs a timestamp per day as well as the day's total, and
+    // computeRealized only hands back labels — so key off the trades again.
+    const dayStamp = new Map<string, number>();
+    for (const t of d.history.trades) {
+      const k = dayKey(t.time);
+      if (!dayStamp.has(k)) dayStamp.set(k, t.time);
+    }
+
+    return {
+      broker: d.broker,
+      name: info.name,
+      short: info.short,
+      realized: r.total,
+      today: desk.today,
+      firstMs: desk.firstMs,
+      unrealized:
+        d.positions === null
+          ? null
+          : d.positions.reduce(
+              (a, p) => a + ((p.assetClass === "STK" ? repriced(p, livePrice(p.symbol)) : p).pnl || 0),
+              0,
+            ),
+      trips: r.wins + r.losses,
+      wins: r.wins,
+      losses: r.losses,
+      symbols: r.symbols.map((s) => ({ symbol: s.symbol, realized: s.realized, trips: s.trips })),
+      byDay: r.byDayKey,
+      dayStamp,
+      mismatched: desk.mismatched,
+      pending: d.history.trades.filter((t) => t.orderRef === "provisional" && dayKey(t.time) === todayKey).length,
+      own: info.reportsRealizedPnl && ownComparable ? d.ownRealized : null,
+      liveOk: d.history.liveOk,
+      archiveOk: d.history.archiveOk,
+      error: d.history.error,
+    };
+  });
+
   const realized = sides.reduce((a, s) => a + s.realized, 0);
+  const today = sides.reduce((a, s) => a + s.today, 0);
   const unrealizedKnown = sides.filter((s) => s.unrealized !== null);
   const unrealized = unrealizedKnown.reduce((a, s) => a + (s.unrealized ?? 0), 0);
   const trips = sides.reduce((a, s) => a + s.trips, 0);
   const wins = sides.reduce((a, s) => a + s.wins, 0);
   const winRate = trips > 0 ? (wins / trips) * 100 : null;
+  const pending = sides.reduce((a, s) => a + s.pending, 0);
 
   // A side that could not be read at all contributes nothing and makes the
   // total a guess. Name those plainly rather than letting the number stand.
   const incomplete = sides.filter((s) => !s.liveOk || !s.archiveOk);
+  // And a side whose fills do not add up to what it holds: see summarizeDesk.
+  const mismatched = sides.flatMap((s) => s.mismatched.map((sym) => `${sym} (${s.short})`));
 
   // Combined daily P&L: add the brokers together day by day.
   const dayTotals = new Map<string, number>();
@@ -187,9 +252,25 @@ function Combined() {
           Combined P&amp;L
         </h1>
         <p className="text-sm text-muted-foreground">
-          Every broker added together — realized to date, and what is still open.
+          Every broker added together — today, since the history began, and what is still open.
         </p>
       </div>
+
+      {mismatched.length > 0 && (
+        <div className="rounded-2xl p-4 bg-warn/10 border border-warn/30 flex items-start gap-3">
+          <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+          <div className="text-[11.5px] leading-snug">
+            <span className="font-semibold">These figures are not reliable right now.</span>{" "}
+            <span className="text-muted-foreground">
+              Walking the fills for{" "}
+              <span className="font-semibold text-foreground">{mismatched.join(", ")}</span> ends on a
+              position the broker does not report holding, which means the history here does not reach
+              back to where those positions were opened. Without the opening fills there is no cost
+              basis, so the realized numbers for those symbols are wrong rather than merely incomplete.
+            </span>
+          </div>
+        </div>
+      )}
 
       {incomplete.length > 0 && (
         <div className="rounded-2xl p-4 bg-warn/10 border border-warn/30 flex items-start gap-3">
@@ -209,12 +290,19 @@ function Combined() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <Tile
+          className="col-span-2 lg:col-span-1"
+          label={`Realized today · ${todayName}`}
+          value={signed(today)}
+          valueTone={tone(today)}
+          sub={`${sides.map((s) => `${s.short} ${signed(s.today)}`).join(" · ")} · after costs`}
+        />
         <Tile
           label="Realized to date"
           value={signed(realized)}
           valueTone={tone(realized)}
-          sub={`${trips} round trip${trips === 1 ? "" : "s"} across ${sides.length} brokers, after costs`}
+          sub={`${trips} round trip${trips === 1 ? "" : "s"} · after costs · each broker since its own start, below`}
         />
         <Tile
           label="Open P&L"
@@ -222,7 +310,7 @@ function Combined() {
           valueTone={unrealizedKnown.length ? tone(unrealized) : undefined}
           sub={
             unrealizedKnown.length === sides.length
-              ? "mark-to-market, both brokers"
+              ? "at live prices, both brokers"
               : unrealizedKnown.length
                 ? `${unrealizedKnown.map((s) => s.short).join(" + ")} only`
                 : "no broker could be asked"
@@ -232,7 +320,7 @@ function Combined() {
           label="Realized + open"
           value={unrealizedKnown.length ? signed(realized + unrealized) : signed(realized)}
           valueTone={tone(realized + unrealized)}
-          sub="everything, closed and still running"
+          sub="to date, closed and still running"
         />
         <Tile
           label="Win rate"
@@ -240,6 +328,14 @@ function Combined() {
           sub={winRate === null ? "no closed trips yet" : `${wins} won · ${trips - wins} lost`}
         />
       </div>
+
+      {pending > 0 && (
+        <p className="text-[11px] text-muted-foreground -mt-2">
+          {pending === 1 ? "One of today's fills is" : `${pending} of today's fills are`} known from the order
+          list only — the broker has not reported {pending === 1 ? "its" : "their"} commission yet, so today
+          reads a little high until it does, usually within a few minutes.
+        </p>
+      )}
 
       {/* ---- per broker ---- */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -261,15 +357,19 @@ function Combined() {
               )}
             </div>
 
-            <div className="mt-3 grid grid-cols-3 gap-2">
+            <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-2 gap-y-3">
               <div>
-                <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Realized</div>
-                <div className={`num text-base font-semibold ${tone(s.realized)}`}>{signed(s.realized)}</div>
+                <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Today</div>
+                <div className={`num text-base font-semibold whitespace-nowrap ${tone(s.today)}`}>{signed(s.today)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-muted-foreground">To date</div>
+                <div className={`num text-base font-semibold whitespace-nowrap ${tone(s.realized)}`}>{signed(s.realized)}</div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Open</div>
                 <div
-                  className={`num text-base font-semibold ${s.unrealized === null ? "" : tone(s.unrealized)}`}
+                  className={`num text-base font-semibold whitespace-nowrap ${s.unrealized === null ? "" : tone(s.unrealized)}`}
                 >
                   {s.unrealized === null ? "—" : signed(s.unrealized)}
                 </div>
@@ -278,6 +378,18 @@ function Combined() {
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Trips</div>
                 <div className="num text-base font-semibold">{s.trips}</div>
               </div>
+            </div>
+
+            <div className="mt-2 text-[10.5px] text-muted-foreground leading-snug">
+              {s.firstMs !== null ? `To date is since ${shortDate(s.firstMs)}` : "No fills in the history yet"}
+              {s.trips > 0 ? ` · ${s.wins} won · ${s.losses} lost` : ""}
+              {s.own !== null ? (
+                <>
+                  {" · "}
+                  {s.short}'s own figure for today{" "}
+                  <span className="num font-semibold text-foreground whitespace-nowrap">{signed(s.own)}</span>
+                </>
+              ) : null}
             </div>
 
             {s.error ? (
@@ -329,7 +441,7 @@ function Combined() {
         <div className="rounded-2xl glass hairline p-4">
           <div className="flex items-center gap-2 mb-3">
             <Layers className="h-4 w-4 text-primary" />
-            <span className="text-sm font-semibold">By symbol — across every broker</span>
+            <span className="text-sm font-semibold">By symbol, to date — across every broker</span>
           </div>
           <div className="grid grid-cols-12 text-[10px] uppercase tracking-wider text-muted-foreground pb-2">
             <div className="col-span-4">Symbol</div>
@@ -345,7 +457,7 @@ function Combined() {
                   {[...s.desks].join(" + ")}
                 </div>
                 <div className="col-span-2 text-right num text-muted-foreground">{s.trips}</div>
-                <div className={`col-span-3 text-right num font-semibold ${tone(s.realized)}`}>
+                <div className={`col-span-3 text-right num font-semibold whitespace-nowrap ${tone(s.realized)}`}>
                   {signed(s.realized)}
                 </div>
               </div>
@@ -359,6 +471,8 @@ function Combined() {
         archive hold, matched against the position's average cost and after commissions and fees —
         the way a broker reports it. Each broker is worked out on its own and only the results are
         added. Anything opened before that has no cost basis here and is left out rather than guessed.
+        "Today" is the New York calendar day; "to date" is everything since each broker's history here
+        begins. What is open is valued at the live price.
       </p>
     </div>
   );

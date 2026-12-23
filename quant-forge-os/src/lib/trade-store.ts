@@ -8,7 +8,7 @@ import { activeBroker, BROKERS, type BrokerId } from "./broker";
 import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "./trade-merge";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
-import { getTrades, type Trade } from "./api/broker";
+import { getTrades, type Position, type Trade } from "./api/broker";
 
 /**
  * Ask each broker for everything it has, and let the broker layer clamp to
@@ -297,12 +297,50 @@ export async function getBrokerHistoryLive(broker: BrokerId): Promise<BrokerHist
   return provisional.length ? { ...h, trades: [...provisional, ...h.trades].sort((a, b) => b.time - a.time) } : h;
 }
 
-/** Open positions at one named broker, or null if it could not be asked. */
-export async function getBrokerPositions(broker: BrokerId) {
+/**
+ * Open positions at one named broker, or null if it could not be asked.
+ *
+ * `fresh` asks IBKR's gateway to drop its copy first. It keeps positions for
+ * up to a minute, which is a minute in which a lot that has just been sold is
+ * still "open": counted in the open P&L beside its own realized profit, and
+ * contradicting a walk that already knows about the sale.
+ */
+export async function getBrokerPositions(broker: BrokerId, fresh = false) {
   const api = broker === "etrade" ? etradeApi : ibkrApi;
   try {
+    if (fresh && broker === "ibkr") await ibkrApi.invalidatePositionsCache();
     return await api.getPositions();
   } catch {
     return null;
   }
+}
+
+/** One desk as the profit pages read it. */
+export interface DeskData {
+  broker: BrokerId;
+  history: BrokerHistory;
+  /** null, not []: "could not ask" and "nothing open" are different answers. */
+  positions: Position[] | null;
+  /** The broker's own realized P&L for today, where it publishes one. */
+  ownRealized: number | null;
+}
+
+/**
+ * History, open positions and the broker's own figure for one desk.
+ *
+ * Analysis and Combined both read through this, and through one query, so the
+ * two pages are looking at the same answer and not at two reads a few seconds
+ * apart.
+ */
+export async function loadDesk(broker: BrokerId): Promise<DeskData> {
+  const history = await getBrokerHistoryLive(broker);
+  // A fill that is known from the order list alone is seconds old: newer than
+  // anything the gateway has cached about what is open.
+  const justFilled = history.trades.some((t) => t.orderRef === "provisional");
+  const [positions, ownRealized] = await Promise.all([
+    getBrokerPositions(broker, justFilled),
+    // IBKR's own figure, to stand beside ours. E*TRADE's API publishes none.
+    broker === "ibkr" ? ibkrApi.getRealizedToday().catch(() => null) : Promise.resolve(null),
+  ]);
+  return { broker, history, positions, ownRealized };
 }

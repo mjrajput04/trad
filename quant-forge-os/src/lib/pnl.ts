@@ -12,8 +12,9 @@ import type { Trade } from "./api/broker";
 export const dayKey = (t: number): string =>
   new Date(t).toLocaleDateString("en-CA", { timeZone: "America/New_York" }); // YYYY-MM-DD
 
+// Month and day: a chart that runs past four weeks has two 23rds in it.
 export const dayLabel = (t: number): string =>
-  new Date(t).toLocaleDateString("en-US", { weekday: "short", day: "numeric", timeZone: "America/New_York" });
+  new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" });
 
 export interface SymbolPnl {
   symbol: string;
@@ -307,5 +308,57 @@ export function computeRealized(trades: Trade[]): Realized {
     gross,
     costs,
     openCosts,
+  };
+}
+
+export interface DeskSummary {
+  realized: Realized;
+  /** Realized after costs on the day `todayKey` names. */
+  today: number;
+  /** The earliest fill in the history, or null when it is empty. */
+  firstMs: number | null;
+  /**
+   * Symbols where the walk ends on a position the broker does not report
+   * holding (or the other way round). Empty when no positions were given,
+   * because then there is nothing to check against.
+   */
+  mismatched: string[];
+}
+
+/**
+ * Everything a page needs to know about one desk's realized P&L.
+ *
+ * Analysis and Combined both show a desk's total, its figure for today and
+ * the date its history starts, and both must refuse to vouch for a figure
+ * the broker's own positions contradict. Worked out once, here, so the two
+ * pages cannot give two answers for the same account.
+ *
+ * The check: these figures come from walking the fills in order and carrying
+ * the running position. If the history does not reach back far enough, the
+ * walk starts mid-position — a cover with no short in front of it reads as
+ * opening a long — and every number after it is wrong, confidently and
+ * silently. Where the walk ends up must match what the broker says is open.
+ * It did not on 24 Nov 2026, when four fills past E*TRADE's 100-order page
+ * invented $983 of loss and showed a +$803 day as -$180.
+ */
+export function summarizeDesk(
+  trades: Trade[],
+  positions: ReadonlyArray<{ symbol: string; quantity: number }> | null,
+  todayKey: string,
+): DeskSummary {
+  const realized = computeRealized(trades);
+  const first = trades.reduce((a, t) => (t.time > 0 && t.time < a ? t.time : a), Infinity);
+  const mismatched: string[] = [];
+  if (positions) {
+    const held = new Map(positions.map((p) => [p.symbol, p.quantity]));
+    for (const sym of new Set([...realized.leftovers.keys(), ...held.keys()])) {
+      if (Math.round((realized.leftovers.get(sym) ?? 0) - (held.get(sym) ?? 0)) !== 0) mismatched.push(sym);
+    }
+  }
+  return {
+    realized,
+    today: realized.byDayKey.get(todayKey) ?? 0,
+    firstMs: Number.isFinite(first) ? first : null,
+    mismatched,
   };
 }

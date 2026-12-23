@@ -3,9 +3,9 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, BarChart3, Loader2, Trophy, TrendingDown } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Position, Trade } from "@/lib/api/broker";
-import { getRealizedToday as getIbkrRealizedToday } from "@/lib/api/ibkr";
-import { getBrokerHistoryLive, getBrokerPositions, type BrokerHistory } from "@/lib/trade-store";
-import { computeRealized, dayKey, dayLabel } from "@/lib/pnl";
+import { loadDesk } from "@/lib/trade-store";
+import { dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
+import { useLivePrices, repriced } from "@/hooks/use-live-prices";
 import { fmtMoney } from "@/lib/market-data";
 import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
 import { etClock } from "@/lib/session";
@@ -19,31 +19,14 @@ export const Route = createFileRoute("/_app/analysis")({
 const BULL = "var(--bull)";
 const BEAR = "var(--bear)";
 
-const signed = (n: number) => `${n >= 0 ? "+" : "−"}$${fmtMoney(Math.abs(n))}`;
+// To the cent first, so that a rounding crumb below zero is not printed as "−$0.00".
+const cents = (n: number) => Math.round(n * 100) / 100 || 0;
+const signed = (n: number) => `${cents(n) >= 0 ? "+" : "−"}$${fmtMoney(Math.abs(cents(n)))}`;
 
 // Every desk, like the rest of the app: "where did the money come from" spans
 // both accounts, and each row says which one it belongs to.
 const DESKS: readonly BrokerId[] = BROKERS.map((b) => b.id);
 const short = (b: BrokerId) => brokerInfo(b).short;
-
-interface Desk {
-  broker: BrokerId;
-  history: BrokerHistory;
-  /** null, not []: "could not ask" and "nothing open" are different answers. */
-  positions: Position[] | null;
-  /** The broker's own realized P&L for today, where it publishes one. */
-  ownRealized: number | null;
-}
-
-async function loadDesk(broker: BrokerId): Promise<Desk> {
-  const [history, positions, ownRealized] = await Promise.all([
-    getBrokerHistoryLive(broker),
-    getBrokerPositions(broker),
-    // IBKR's own figure, to stand beside ours. E*TRADE's API publishes none.
-    broker === "ibkr" ? getIbkrRealizedToday().catch(() => null) : Promise.resolve(null),
-  ]);
-  return { broker, history, positions, ownRealized };
-}
 
 /** One desk's realized figures, kept apart so a total can always be taken to pieces. */
 interface DeskFigures {
@@ -79,7 +62,8 @@ function Analysis() {
 
   const { data: desks = [], isLoading, isError, error } = useQuery({
     // Full archived history (our DB) + each broker's live window — not just 7 days.
-    queryKey: ["analysis-all-brokers"],
+    // The Combined page reads through the same query, so the two always agree.
+    queryKey: ["desks-pnl"],
     queryFn: () => Promise.all(DESKS.map(loadDesk)),
     refetchInterval: 15_000, // provisional fills make fresh trades visible in seconds
   });
@@ -108,17 +92,17 @@ function Analysis() {
   let realizedGross = 0;
   let realizedCosts = 0;
   for (const d of desks) {
-    const r = computeRealized(d.history.trades);
+    const desk = summarizeDesk(d.history.trades, d.positions, todayKey);
+    const r = desk.realized;
     wins += r.wins;
     losses += r.losses;
     realizedGross += r.gross;
     realizedCosts += r.costs;
-    const firstMs = d.history.trades.reduce((a, t) => (t.time > 0 && t.time < a ? t.time : a), Infinity);
     figures.push({
       broker: d.broker,
       total: r.total,
-      today: r.byDayKey.get(todayKey) ?? 0,
-      firstMs: Number.isFinite(firstMs) ? firstMs : null,
+      today: desk.today,
+      firstMs: desk.firstMs,
       own: brokerInfo(d.broker).reportsRealizedPnl && ownComparable ? d.ownRealized : null,
     });
     for (const s of r.symbols) {
@@ -137,26 +121,10 @@ function Analysis() {
       if (!dayStamp.has(k)) dayStamp.set(k, t.time);
     }
 
-    // Does the fill history actually account for the position we are holding?
-    //
-    // These figures come from walking the fills in order and carrying the running
-    // position. If the history does not reach back far enough, the walk starts
-    // mid-position — a cover with no short in front of it reads as opening a long
-    // — and every number after it is wrong, confidently and silently. The honest
-    // check is cheap: where the walk ends up must match what the broker says is
-    // open. It did not on 24 Nov, when four fills past E*TRADE's 100-order page
-    // invented $983 of loss and showed a +$803 day as -$180.
-    //
-    // A broker whose positions could not be read cannot be checked at all, and
-    // says so in the banner below instead of flagging every symbol it holds.
-    if (d.positions) {
-      const held = new Map(d.positions.map((p) => [p.symbol, p.quantity]));
-      for (const sym of new Set([...r.leftovers.keys(), ...held.keys()])) {
-        if (Math.round((r.leftovers.get(sym) ?? 0) - (held.get(sym) ?? 0)) !== 0) {
-          mismatched.push(many ? `${sym} (${short(d.broker)})` : sym);
-        }
-      }
-    }
+    // Does the fill history account for the position actually held? See
+    // summarizeDesk. A broker whose positions could not be read cannot be
+    // checked at all, and says so in the banner below instead.
+    for (const sym of desk.mismatched) mismatched.push(many ? `${sym} (${short(d.broker)})` : sym);
   }
   const symbols = [...bySymbol.values()].sort((a, b) => b.realized - a.realized);
   const daily = [...dayTotals.entries()]
@@ -181,7 +149,18 @@ function Analysis() {
   });
 
   const trades: DeskTrade[] = desks.flatMap((d) => d.history.trades.map((t) => ({ ...t, broker: d.broker })));
-  const positions: DeskPosition[] = desks.flatMap((d) => (d.positions ?? []).map((p) => ({ ...p, broker: d.broker })));
+  // What is open is priced the way the Positions page prices it: from the
+  // live price, not from the broker's own mark. That mark is cached for up to
+  // a minute and goes stale in the thin book outside regular hours, which is
+  // when this account trades. 23 Dec 2026, 09:04 ET: 212 MP read -$51.94 on
+  // the broker's mark, eleven seconds before they were sold $30.74 above cost.
+  // (Shares only: an option row carries its underlying's ticker.)
+  const held: DeskPosition[] = desks.flatMap((d) => (d.positions ?? []).map((p) => ({ ...p, broker: d.broker })));
+  const { livePrice } = useLivePrices(
+    [...new Set(held.filter((p) => p.quantity !== 0 && p.assetClass === "STK").map((p) => p.symbol))],
+    "analysis",
+  );
+  const positions: DeskPosition[] = held.map((p) => (p.assetClass === "STK" ? repriced(p, livePrice(p.symbol)) : p));
 
   // Everything paid on every fill, open positions included — so this is not
   // the same figure as `realizedCosts`, which is only what closed quantity cost.
@@ -228,7 +207,7 @@ function Analysis() {
               position {many ? "the broker" : deskNames} does not report holding, which means the history here
               does not reach back to where those positions were opened. Without the opening fills
               there is no cost basis, so the realized numbers for those symbols are wrong rather
-              than merely incomplete. Everything else on this page is unaffected.
+              than merely incomplete — and so is every total here that includes them.
             </span>
           </div>
         </div>
@@ -439,7 +418,7 @@ function Analysis() {
           {/* ---- Open positions (unrealized) ---- */}
           <div className="rounded-2xl glass p-5">
             <div className="text-sm font-semibold mb-1">Open Positions — Unrealized P&L</div>
-            <p className="text-[11px] text-muted-foreground mb-3">Live mark-to-market from {deskNames} — this is what you'd realize if you closed now.</p>
+            <p className="text-[11px] text-muted-foreground mb-3">Open at {deskNames}, at the live price — about what you'd realize if you closed now.</p>
             {positions.length === 0 ? (
               <div className="py-8 text-center text-muted-foreground text-sm">No open positions.</div>
             ) : (

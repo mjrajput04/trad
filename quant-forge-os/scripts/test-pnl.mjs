@@ -7,7 +7,7 @@
 // account itself reported as realized for PANW, MP and USAR that day. If this
 // file agrees with the broker to the cent, so does the page.
 
-import { computeRealized, dayKey, inWalkOrder } from "../src/lib/pnl.ts";
+import { computeRealized, dayKey, inWalkOrder, summarizeDesk } from "../src/lib/pnl.ts";
 import { feesForFilled, keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "../src/lib/trade-merge.ts";
 
 let passed = 0;
@@ -532,6 +532,38 @@ section("8. An order that ended short owes fees on what traded");
   ok("no ordered quantity to share by: the fee as given", feesForFilled(0.32, 50, 0) === 0.32 && feesForFilled(0.32, 50, undefined) === 0.32);
   ok("no fee is no fee", feesForFilled(0, 50, 100) === 0 && feesForFilled(undefined, 50, 100) === 0 && feesForFilled(Number.NaN, 50, 100) === 0);
   ok("a fee is never negative", feesForFilled(-1, 50, 100) === 0);
+}
+
+// ------------------------------------------------- 9. one desk, summed up
+
+section("9. A desk's figures, and whether its own positions bear them out");
+{
+  // 14:04 UTC on 23 Dec: 212 MP still open at IBKR, and IBKR says so.
+  const open = summarizeDesk([...DEC22, ...DEC23], [{ symbol: "MP", quantity: 212 }], D23);
+  near("today is the day's realized", open.today, 336.85);
+  near("the total is both days", open.realized.total, 336.85 + 203.42);
+  ok("the history starts with its first fill", open.firstMs === et(22, "02:31:49"));
+  ok("walk and broker agree: nothing flagged", open.mismatched.length === 0, open.mismatched.join());
+  // The same fills against a broker that says it is flat: the walk cannot be right.
+  const flat = summarizeDesk([...DEC22, ...DEC23], [], D23);
+  ok("212 MP the broker does not hold are flagged", flat.mismatched.join() === "MP", flat.mismatched.join());
+  // The other way round: the broker holds something the fills never bought.
+  const extra = summarizeDesk([...DEC22, ...DEC23, LAST_SALE], [{ symbol: "NVDA", quantity: -200 }], D23);
+  ok("a holding with no fills behind it is flagged", extra.mismatched.join() === "NVDA", extra.mismatched.join());
+  // A wrong size is as wrong as a missing position.
+  const size = summarizeDesk([...DEC22, ...DEC23], [{ symbol: "MP", quantity: 213 }], D23);
+  ok("one share out is flagged", size.mismatched.join() === "MP", size.mismatched.join());
+  const sign = summarizeDesk([...DEC22, ...DEC23], [{ symbol: "MP", quantity: -212 }], D23);
+  ok("long against short is flagged", sign.mismatched.join() === "MP", sign.mismatched.join());
+  // Positions that could not be read cannot contradict anything.
+  const unread = summarizeDesk([...DEC22, ...DEC23], null, D23);
+  ok("no positions to check against: nothing flagged", unread.mismatched.length === 0);
+  near("  and the figures are still worked out", unread.today, 336.85);
+  // A day with nothing closed is zero, not missing; an empty history has no start.
+  near("a day with no fills reads zero", summarizeDesk([...DEC22], [], D23).today, 0);
+  const none = summarizeDesk([], [], D23);
+  ok("no fills: no start, no total, nothing flagged", none.firstMs === null && none.realized.total === 0 && none.today === 0 && none.mismatched.length === 0);
+  ok("a fill with no time is not the start of the history", summarizeDesk([{ ...DEC22[0], time: 0 }, DEC22[1]], null, D22).firstMs === DEC22[1].time);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
