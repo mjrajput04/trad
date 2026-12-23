@@ -1419,6 +1419,11 @@ async function autoScan(session, t = et()) {
     }
 
     state.auto.lastScan = {
+      // The trading day this scan belongs to. A scan survives a restart, so
+      // without it the page cannot tell "found nothing a minute ago" from
+      // "this is yesterday morning's list" — and the second one, shown plain,
+      // reads as a list of names the auto-trader is refusing to buy.
+      key: t.key,
       at: Date.now(), session, scanned: movers.length, skipped,
       rows: ranked.map((r) => ({
         symbol: r.symbol, chgPct: r.chgPct, spreadPct: r.spreadPct, last: r.last, dir: r.dir,

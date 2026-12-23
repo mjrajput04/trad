@@ -157,6 +157,12 @@ export interface AutoStatus {
   /** The last pass of the auto-trader's own scan. */
   lastScan?: {
     at: number;
+    /**
+     * The trading day it belongs to. A scan survives a restart, so compare it
+     * with `day.key`: when they differ this is a previous session's list and
+     * must not be shown as what the auto-trader is looking at now.
+     */
+    key?: string;
     session: "pre" | "rth" | "post";
     scanned: number;
     /** What the last pass left out, and why. */

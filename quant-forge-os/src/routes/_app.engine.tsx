@@ -161,6 +161,12 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
   });
   const deskOf = (id: BrokerId) => balances?.results.find((r) => r.broker === id);
 
+  // A scan is kept across restarts, so the list on screen can be yesterday
+  // morning's. Shown plain it reads as names the auto-trader has found and is
+  // refusing to buy — the opposite of the truth, which is that it has not
+  // looked yet today because the market has not opened.
+  const scanStale = !!auto.lastScan?.key && auto.lastScan.key !== st.day.key;
+
   return (
     <div className="p-4 md:p-6 space-y-5">
       {/* ---- header ---- */}
@@ -309,9 +315,9 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
             <div className="flex items-center gap-2 text-sm font-semibold">
               <Radar className="h-4 w-4 text-primary" /> What it is watching
             </div>
-            <div className="text-[11px] text-muted-foreground num">
+            <div className={cn("text-[11px] num", scanStale ? "text-warn" : "text-muted-foreground")}>
               {auto.lastScan
-                ? `${auto.lastScan.scanned} scanned at ${time(auto.lastScan.at)} ET`
+                ? `${auto.lastScan.scanned} scanned at ${time(auto.lastScan.at)} ET${scanStale ? " · a previous session" : ""}`
                 : `up ≥ ${auto.minMovePct ?? 2}%, spread ≤ ${auto.maxSpreadPct ?? 1}%`}
             </div>
           </div>
@@ -327,7 +333,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
               </span>
             )}
           </div>
-          <ScanTable auto={auto} />
+          <ScanTable auto={auto} stale={scanStale} session={session} />
         </section>
 
         {/* ---- activity ---- */}
@@ -508,16 +514,19 @@ function SessionBar({ session }: { session: EngineStatus["session"] }) {
   );
 }
 
-function ScanTable({ auto }: { auto: AutoStatus }) {
+function ScanTable({ auto, stale, session }: { auto: AutoStatus; stale: boolean; session: EngineStatus["session"] }) {
   const rows = auto.lastScan?.rows ?? [];
-  if (!rows.length) {
-    return (
-      <div className="px-5 py-8 text-center text-sm text-muted-foreground">
-        {auto.enabled
-          ? "Nothing has passed the filters yet — it rescans while it is flat."
-          : "The scan runs while the auto-trader is armed and flat."}
-      </div>
-    );
+  if (!rows.length || stale) {
+    // "Armed but nothing happening" is the question this answers, so it says
+    // which of the three reasons it is rather than one general sentence.
+    const why = !session.now
+      ? `The market is closed. The scan runs when a session opens${session.opens ? ` — ${session.opens} ET` : ""}.`
+      : !session.tradable
+        ? `${session.label} is open, but it is switched off for the auto-trader.`
+        : !auto.enabled
+          ? "The scan runs while the auto-trader is armed."
+          : "Nothing has passed the filters yet — it looks again every few minutes while it is flat.";
+    return <div className="px-5 py-8 text-center text-sm text-muted-foreground">{why}</div>;
   }
   return (
     <div className="overflow-x-auto">
@@ -537,7 +546,10 @@ function ScanTable({ auto }: { auto: AutoStatus }) {
               <td className="px-5 py-2">
                 <div className="font-semibold">
                   {r.symbol}
-                  {i === 0 && <span className="ml-1.5 text-[9px] font-semibold uppercase text-bull">best</span>}
+                  {/* A falling name was never a pick: AUTO is long only. */}
+                  {i === 0 && r.chgPct > 0 && (
+                    <span className="ml-1.5 text-[9px] font-semibold uppercase text-bull">best</span>
+                  )}
                 </div>
                 {r.industry && <div className="text-[10px] text-muted-foreground truncate max-w-[140px]">{r.industry}</div>}
               </td>
