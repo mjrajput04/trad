@@ -23,9 +23,9 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Building2, Layers, Loader2, Scale, TrendingUp } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { loadDesk } from "@/lib/trade-store";
+import { deskUnread, loadDesks } from "@/lib/trade-store";
 import { dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
-import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
+import { brokerInfo, type BrokerId } from "@/lib/broker";
 import { fmtMoney } from "@/lib/market-data";
 import { etClock } from "@/lib/session";
 import { useLivePrices, repriced } from "@/hooks/use-live-prices";
@@ -77,6 +77,8 @@ interface Side {
   own: number | null;
   liveOk: boolean;
   archiveOk: boolean;
+  /** Nothing could be read from this desk at all: its figures are unknown, not zero. */
+  unread: boolean;
   error: string | null;
 }
 
@@ -106,7 +108,7 @@ function Combined() {
   const { data, isLoading, isError, error } = useQuery({
     // The Analysis page reads through the same query, so the two always agree.
     queryKey: ["desks-pnl"],
-    queryFn: () => Promise.all(BROKERS.map((b) => loadDesk(b.id))),
+    queryFn: loadDesks,
     refetchInterval: 15_000,
   });
   const desks = data ?? [];
@@ -196,6 +198,7 @@ function Combined() {
       own: info.reportsRealizedPnl && ownComparable ? d.ownRealized : null,
       liveOk: d.history.liveOk,
       archiveOk: d.history.archiveOk,
+      unread: deskUnread(d),
       error: d.history.error,
     };
   });
@@ -296,7 +299,7 @@ function Combined() {
           label={`Realized today · ${todayName}`}
           value={signed(today)}
           valueTone={tone(today)}
-          sub={`${sides.map((s) => `${s.short} ${signed(s.today)}`).join(" · ")} · after costs`}
+          sub={`${sides.map((s) => `${s.short} ${s.unread ? "—" : signed(s.today)}`).join(" · ")} · after costs`}
         />
         <Tile
           label="Realized to date"
@@ -360,11 +363,11 @@ function Combined() {
             <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-x-2 gap-y-3">
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Today</div>
-                <div className={`num text-base font-semibold whitespace-nowrap ${tone(s.today)}`}>{signed(s.today)}</div>
+                <div className={`num text-base font-semibold whitespace-nowrap ${s.unread ? "" : tone(s.today)}`}>{s.unread ? "—" : signed(s.today)}</div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">To date</div>
-                <div className={`num text-base font-semibold whitespace-nowrap ${tone(s.realized)}`}>{signed(s.realized)}</div>
+                <div className={`num text-base font-semibold whitespace-nowrap ${s.unread ? "" : tone(s.realized)}`}>{s.unread ? "—" : signed(s.realized)}</div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Open</div>
@@ -376,12 +379,16 @@ function Combined() {
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Trips</div>
-                <div className="num text-base font-semibold">{s.trips}</div>
+                <div className="num text-base font-semibold">{s.unread ? "—" : s.trips}</div>
               </div>
             </div>
 
             <div className="mt-2 text-[10.5px] text-muted-foreground leading-snug">
-              {s.firstMs !== null ? `To date is since ${shortDate(s.firstMs)}` : "No fills in the history yet"}
+              {s.unread
+                ? "Could not be read — nothing from it is counted in the totals above"
+                : s.firstMs !== null
+                  ? `To date is since ${shortDate(s.firstMs)}`
+                  : "No fills in the history yet"}
               {s.trips > 0 ? ` · ${s.wins} won · ${s.losses} lost` : ""}
               {s.own !== null ? (
                 <>
@@ -393,8 +400,13 @@ function Combined() {
             </div>
 
             {s.error ? (
-              <div className="mt-2 text-[10.5px] text-warn leading-snug">{s.error}</div>
-            ) : s.trips === 0 ? (
+              <div className="mt-2 text-[10.5px] text-warn leading-snug">
+                {!s.liveOk && !s.unread
+                  ? "From the saved history only — anything traded since it was last saved is not here. "
+                  : ""}
+                {s.error}
+              </div>
+            ) : s.trips === 0 && !s.unread ? (
               <div className="mt-2 text-[10.5px] text-muted-foreground">
                 Nothing has been opened and closed here yet.
               </div>

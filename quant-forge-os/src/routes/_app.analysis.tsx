@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, BarChart3, Loader2, Trophy, TrendingDown } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Position, Trade } from "@/lib/api/broker";
-import { loadDesk } from "@/lib/trade-store";
+import { deskUnread, loadDesks } from "@/lib/trade-store";
 import { dayKey, dayLabel, summarizeDesk } from "@/lib/pnl";
 import { useLivePrices, repriced } from "@/hooks/use-live-prices";
 import { fmtMoney } from "@/lib/market-data";
@@ -39,6 +39,8 @@ interface DeskFigures {
   firstMs: number | null;
   /** What the broker itself says it realized today, where it says. */
   own: number | null;
+  /** Nothing could be read from this desk at all: its figures are unknown, not zero. */
+  unread: boolean;
 }
 
 const shortDate = (ms: number) =>
@@ -60,13 +62,17 @@ function Analysis() {
   const deskNames = DESKS.map(short).join(" + ");
   const many = DESKS.length > 1;
 
-  const { data: desks = [], isLoading, isError, error } = useQuery({
+  const { data, isError, error } = useQuery({
     // Full archived history (our DB) + each broker's live window — not just 7 days.
     // The Combined page reads through the same query, so the two always agree.
     queryKey: ["desks-pnl"],
-    queryFn: () => Promise.all(DESKS.map(loadDesk)),
+    queryFn: loadDesks,
     refetchInterval: 15_000, // provisional fills make fresh trades visible in seconds
   });
+  const desks = data ?? [];
+  // No figure is printed until there is an answer to print. A page that is
+  // still asking, or could not ask, has made no "+$0.00" and must not show one.
+  const ready = data !== undefined && !isError;
   const todayKey = dayKey(Date.now());
   // A broker's own figure for "today" is set beside ours only while the two
   // can mean the same day. Ours is the New York calendar day. IBKR dates a
@@ -104,6 +110,7 @@ function Analysis() {
       today: desk.today,
       firstMs: desk.firstMs,
       own: brokerInfo(d.broker).reportsRealizedPnl && ownComparable ? d.ownRealized : null,
+      unread: deskUnread(d),
     });
     for (const s of r.symbols) {
       const cur = bySymbol.get(s.symbol) ?? { symbol: s.symbol, realized: 0, qtyClosed: 0, trips: 0, wins: 0, losses: 0, desks: [] };
@@ -140,6 +147,8 @@ function Analysis() {
   // broker's own window is (a week at IBKR, two years at E*TRADE).
   const missing = desks.flatMap((d) => {
     const h = d.history;
+    if (deskUnread(d))
+      return [`${short(d.broker)} — could not be read at all (${h.error ?? "no session, no saved history"}). Nothing from it is counted on this page. Reconnect it and this page adds it in.`];
     if (!h.liveOk)
       return [`${short(d.broker)} — ${h.error ?? "no session"}. Its saved history is still counted, but today's fills and open positions are not. Reconnect it and this page adds them in.`];
     if (!h.archiveOk)
@@ -196,7 +205,7 @@ function Analysis() {
 
   return (
     <div className="p-6 space-y-5">
-      {mismatched.length > 0 && (
+      {ready && mismatched.length > 0 && (
         <div className="rounded-2xl p-4 bg-warn/10 border border-warn/30 flex items-start gap-3">
           <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
           <div className="text-[11.5px] leading-snug">
@@ -212,7 +221,7 @@ function Analysis() {
           </div>
         </div>
       )}
-      {missing.length > 0 && (
+      {ready && missing.length > 0 && (
         <div className="rounded-2xl p-4 bg-warn/10 border border-warn/30 flex items-start gap-3">
           <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
           <div className="text-[11.5px] leading-snug">
@@ -234,17 +243,23 @@ function Analysis() {
         {/* Per-desk realized, so the combined figures can always be taken apart:
             today, the whole history, and — where the broker publishes one —
             its own figure for today, to check ours against. */}
-        {figures.length > 0 && (
+        {ready && figures.length > 0 && (
           <div className="flex flex-wrap items-stretch gap-2 w-full sm:w-auto">
             {figures.map((d) => (
               <div key={d.broker} className="flex-1 sm:flex-none rounded-xl glass px-3 py-2.5">
                 <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground">
                   <BrokerBadge broker={d.broker} /> realized today
                 </div>
-                <div className={`text-sm font-semibold num ${d.today >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.today)}</div>
+                <div className={`text-sm font-semibold num ${d.unread ? "" : d.today >= 0 ? "text-bull" : "text-bear"}`}>{d.unread ? "—" : signed(d.today)}</div>
                 <div className="text-[10px] text-muted-foreground mt-0.5">
-                  {d.firstMs !== null ? `since ${shortDate(d.firstMs)}` : "to date"}{" "}
-                  <span className={`num font-semibold whitespace-nowrap ${d.total >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.total)}</span>
+                  {d.unread ? (
+                    "could not be read"
+                  ) : (
+                    <>
+                      {d.firstMs !== null ? `since ${shortDate(d.firstMs)}` : "to date"}{" "}
+                      <span className={`num font-semibold whitespace-nowrap ${d.total >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.total)}</span>
+                    </>
+                  )}
                 </div>
                 {d.own !== null && (
                   <div className="text-[10px] text-muted-foreground">
@@ -258,84 +273,87 @@ function Analysis() {
         )}
       </div>
 
-      {/* ---- TODAY'S SESSION — same-day only ---- */}
-      <section className="rounded-2xl glass p-5 border border-info/20">
-        <div className="flex items-center justify-between mb-3">
-          <div className="text-sm font-semibold flex items-center gap-2">
-            <BarChart3 className="h-4 w-4 text-info" /> Today's Session
-          </div>
-          <span className="text-[11px] text-muted-foreground">{new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone: "America/New_York" })} · US market day</span>
-        </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-          <Tile label="Trades today" value={String(todayTrades.length)} tone="muted" sub={`${todayBuys} buys · ${todayTrades.length - todayBuys} sells`} />
-          <Tile
-            label="Realized P&L today"
-            value={signed(todayRealized)}
-            tone={todayRealized >= 0 ? "bull" : "bear"}
-            sub={many ? `${figures.map((d) => `${short(d.broker)} ${signed(d.today)}`).join(" · ")} · after costs` : "closed round-trips, after costs"}
-          />
-          <Tile label="Commissions & fees today" value={`$${fmtMoney(todayCommission)}`} tone="muted" sub={`deducted by ${deskNames}`} />
-          <Tile label="Gross traded today" value={`$${fmtMoney(todayGross, 0)}`} tone="muted" sub="buy + sell value" />
-        </div>
-        {todayPending > 0 && (
-          <p className="text-[11px] text-muted-foreground -mt-1 mb-3">
-            {todayPending === 1 ? "One of today's fills is" : `${todayPending} of today's fills are`} known from the order
-            list only — the broker has not reported {todayPending === 1 ? "its" : "their"} commission yet, so today's
-            realized reads a little high until it does, usually within a few minutes.
-          </p>
-        )}
-        {todayTrades.length === 0 ? (
-          <div className="text-center text-xs text-muted-foreground py-3">No executions yet today.</div>
-        ) : (
-          <div className="overflow-x-auto scrollbar-thin rounded-xl hairline">
-            <div className="min-w-[620px]">
-              <div className="grid grid-cols-12 px-3 py-2 text-[10px] uppercase tracking-wider text-muted-foreground hairline-b bg-surface-1/60">
-                <div className="col-span-2">Time</div>
-                <div className="col-span-2">Symbol</div>
-                <div className="col-span-1">Side</div>
-                <div className="col-span-2 text-right">Qty</div>
-                <div className="col-span-2 text-right">Price</div>
-                <div className="col-span-1 text-right">Comm.</div>
-                <div className="col-span-2 text-right">Value</div>
-              </div>
-              {todayTrades.map((t) => (
-                <div key={`${t.broker}:${t.executionId}`} className="grid grid-cols-12 items-center px-3 py-2 hairline-b last:border-0 text-sm">
-                  <div className="col-span-2 text-xs text-muted-foreground num whitespace-nowrap">
-                    {new Date(t.time).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" })} ET
-                  </div>
-                  <div className="col-span-2 font-semibold whitespace-nowrap">{t.symbol}{deskTag(t.broker)}</div>
-                  <div className="col-span-1">
-                    <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${t.side === "BUY" ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>{t.side}</span>
-                  </div>
-                  <div className="col-span-2 text-right num">{t.quantity}</div>
-                  <div className="col-span-2 text-right num whitespace-nowrap">${fmtMoney(t.price)}</div>
-                  <div className="col-span-1 text-right num text-warn whitespace-nowrap">{isPending(t) ? "…" : `$${fmtMoney(Math.abs(t.commission || 0))}`}</div>
-                  <div className="col-span-2 text-right num text-muted-foreground whitespace-nowrap">${fmtMoney(Math.abs(t.netAmount || t.price * t.quantity), 0)}</div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* ---- Stat tiles (all-time archive) ---- */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Tile label={`Realized P&L (${sinceLabel})`} value={signed(realizedTotal)} tone={realizedTotal >= 0 ? "bull" : "bear"} sub={`${trips} trips · ${signed(realizedGross)} before $${fmtMoney(realizedCosts)} of costs`} />
-        <Tile label="Unrealized P&L (open)" value={signed(unrealized)} tone={unrealized >= 0 ? "bull" : "bear"} sub={`${positions.length} open position${positions.length === 1 ? "" : "s"}`} />
-        <Tile label="Win rate" value={winRate != null ? `${winRate.toFixed(0)}%` : "—"} tone={winRate != null && winRate >= 50 ? "bull" : "muted"} sub={trips > 0 ? `${wins}W · ${losses}L` : "no closed trades yet"} />
-        <Tile label={`Commissions & fees (${sinceLabel})`} value={`$${fmtMoney(commissions)}`} tone="muted" sub={`deducted by ${deskNames}, on every fill`} />
-      </div>
-
-      {isLoading ? (
-        <div className="flex justify-center py-16"><Loader2 className="h-6 w-6 animate-spin text-primary" /></div>
-      ) : isError ? (
+      {isError ? (
         <div className="rounded-2xl glass p-10 text-center text-sm">
           <AlertTriangle className="h-6 w-6 text-warn mx-auto mb-3" />
           <div className="font-semibold mb-1">Could not load executions from {deskNames}</div>
           <div className="text-muted-foreground text-xs">{(error as Error)?.message}</div>
         </div>
+      ) : !ready ? (
+        <div className="flex flex-col items-center gap-3 py-16 text-xs text-muted-foreground">
+          <Loader2 className="h-6 w-6 animate-spin text-primary" />
+          Reading {deskNames}…
+        </div>
       ) : (
         <>
+          {/* ---- TODAY'S SESSION — same-day only ---- */}
+          <section className="rounded-2xl glass p-5 border border-info/20">
+            <div className="flex items-center justify-between mb-3">
+              <div className="text-sm font-semibold flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-info" /> Today's Session
+              </div>
+              <span className="text-[11px] text-muted-foreground">{new Date().toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone: "America/New_York" })} · US market day</span>
+            </div>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+              <Tile label="Trades today" value={String(todayTrades.length)} tone="muted" sub={`${todayBuys} buys · ${todayTrades.length - todayBuys} sells`} />
+              <Tile
+                label="Realized P&L today"
+                value={signed(todayRealized)}
+                tone={todayRealized >= 0 ? "bull" : "bear"}
+                sub={many ? `${figures.map((d) => `${short(d.broker)} ${d.unread ? "—" : signed(d.today)}`).join(" · ")} · after costs` : "closed round-trips, after costs"}
+              />
+              <Tile label="Commissions & fees today" value={`$${fmtMoney(todayCommission)}`} tone="muted" sub={`deducted by ${deskNames}`} />
+              <Tile label="Gross traded today" value={`$${fmtMoney(todayGross, 0)}`} tone="muted" sub="buy + sell value" />
+            </div>
+            {todayPending > 0 && (
+              <p className="text-[11px] text-muted-foreground -mt-1 mb-3">
+                {todayPending === 1 ? "One of today's fills is" : `${todayPending} of today's fills are`} known from the order
+                list only — the broker has not reported {todayPending === 1 ? "its" : "their"} commission yet, so today's
+                realized reads a little high until it does, usually within a few minutes.
+              </p>
+            )}
+            {todayTrades.length === 0 ? (
+              <div className="text-center text-xs text-muted-foreground py-3">No executions yet today.</div>
+            ) : (
+              <div className="overflow-x-auto scrollbar-thin rounded-xl hairline">
+                <div className="min-w-[620px]">
+                  <div className="grid grid-cols-12 px-3 py-2 text-[10px] uppercase tracking-wider text-muted-foreground hairline-b bg-surface-1/60">
+                    <div className="col-span-2">Time</div>
+                    <div className="col-span-2">Symbol</div>
+                    <div className="col-span-1">Side</div>
+                    <div className="col-span-2 text-right">Qty</div>
+                    <div className="col-span-2 text-right">Price</div>
+                    <div className="col-span-1 text-right">Comm.</div>
+                    <div className="col-span-2 text-right">Value</div>
+                  </div>
+                  {todayTrades.map((t) => (
+                    <div key={`${t.broker}:${t.executionId}`} className="grid grid-cols-12 items-center px-3 py-2 hairline-b last:border-0 text-sm">
+                      <div className="col-span-2 text-xs text-muted-foreground num whitespace-nowrap">
+                        {new Date(t.time).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" })} ET
+                      </div>
+                      <div className="col-span-2 font-semibold whitespace-nowrap">{t.symbol}{deskTag(t.broker)}</div>
+                      <div className="col-span-1">
+                        <span className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded ${t.side === "BUY" ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear"}`}>{t.side}</span>
+                      </div>
+                      <div className="col-span-2 text-right num">{t.quantity}</div>
+                      <div className="col-span-2 text-right num whitespace-nowrap">${fmtMoney(t.price)}</div>
+                      <div className="col-span-1 text-right num text-warn whitespace-nowrap">{isPending(t) ? "…" : `$${fmtMoney(Math.abs(t.commission || 0))}`}</div>
+                      <div className="col-span-2 text-right num text-muted-foreground whitespace-nowrap">${fmtMoney(Math.abs(t.netAmount || t.price * t.quantity), 0)}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* ---- Stat tiles (all-time archive) ---- */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <Tile label={`Realized P&L (${sinceLabel})`} value={signed(realizedTotal)} tone={realizedTotal >= 0 ? "bull" : "bear"} sub={`${trips} trips · ${signed(realizedGross)} before $${fmtMoney(realizedCosts)} of costs`} />
+            <Tile label="Unrealized P&L (open)" value={signed(unrealized)} tone={unrealized >= 0 ? "bull" : "bear"} sub={`${positions.length} open position${positions.length === 1 ? "" : "s"}`} />
+            <Tile label="Win rate" value={winRate != null ? `${winRate.toFixed(0)}%` : "—"} tone={winRate != null && winRate >= 50 ? "bull" : "muted"} sub={trips > 0 ? `${wins}W · ${losses}L` : "no closed trades yet"} />
+            <Tile label={`Commissions & fees (${sinceLabel})`} value={`$${fmtMoney(commissions)}`} tone="muted" sub={`deducted by ${deskNames}, on every fill`} />
+          </div>
+
           {/* ---- Biggest winner / loser ---- */}
           {(best || worst) && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

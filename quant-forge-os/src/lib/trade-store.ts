@@ -344,3 +344,23 @@ export async function loadDesk(broker: BrokerId): Promise<DeskData> {
   ]);
   return { broker, history, positions, ownRealized };
 }
+
+/** A desk nothing could be read from: no broker session and no saved history. */
+export const deskUnread = (d: DeskData): boolean => !d.history.liveOk && !d.history.archiveOk;
+
+/**
+ * Every desk, for the profit pages.
+ *
+ * When neither a broker nor a saved history answered anywhere, that is not a
+ * day with no trades — it is no answer, and a page handed it would print
+ * "+$0.00" over the figures it had a moment ago. So it fails instead: the page
+ * keeps what it was showing while the read is tried again, and says it could
+ * not load if that fails too.
+ */
+export async function loadDesks(): Promise<DeskData[]> {
+  const desks = await Promise.all(BROKER_IDS.map(loadDesk));
+  if (desks.length > 0 && desks.every(deskUnread)) {
+    throw new Error(desks.find((d) => d.history.error)?.history.error ?? "Neither the brokers nor the saved history could be read");
+  }
+  return desks;
+}
