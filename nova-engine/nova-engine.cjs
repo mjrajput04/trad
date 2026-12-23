@@ -132,6 +132,16 @@ const DEFAULT_CONFIG = {
   autoMinRangePos: 0.6,     // price in the top 40% of today's range — holding the move, not fading
   autoMinRvol: 1.5,         // trading at least 1.5x its normal volume for this time of day
   autoReentryMinutes: 5,    // how often to look for the next trade while flat. 0 = once a day
+  // Once a name has been traded and closed, how long before AUTO may buy it
+  // again. 0 = not again today, which is the default.
+  //
+  // Without this the engine churned one stock. A winner closes, the next scan
+  // runs seconds later, and the name that just moved enough to be picked is
+  // still the name moving most — so it is bought straight back. On
+  // 2026-12-23 USAR was closed at +$13.64 and re-bought ten seconds later,
+  // and MP the same way. Each round trip pays the spread twice and re-enters
+  // higher, which is how a profitable exit becomes a worse position.
+  autoSymbolCooldownMin: 0,
   autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
 
   // ---- when AUTO may trade -------------------------------------------
@@ -167,6 +177,7 @@ const LIMITS = {
   autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
+  autoSymbolCooldownMin: [0, 1440],
   autoMinMovePct: [0.2, 30], autoMaxSpreadPct: [0.05, 5], autoLimitSlipPct: [0.05, 3],
   autoMinRangePos: [0, 1], autoMinRvol: [0, 20],
 };
@@ -1288,6 +1299,32 @@ const autoNote = (desk) => (state.auto.notes || {})[desk] || null;
 const autoHeldSymbols = () =>
   new Set(autoOpenPositions().map((p) => String(p.symbol || "").toUpperCase()));
 
+/**
+ * Names AUTO has already traded and should leave alone for now.
+ *
+ * Built from state.auto.closed rather than a separate list, so it survives a
+ * restart for free and cannot drift out of step with what was actually
+ * traded. Both desks share one set: buying a name at E*TRADE because IBKR
+ * just sold it is the same round trip wearing a different hat.
+ *
+ * autoSymbolCooldownMin = 0 means the rest of the ET day, matching the same
+ * convention autoReentryMinutes already uses.
+ */
+function autoCoolingSymbols(t = et()) {
+  const mins = state.config.autoSymbolCooldownMin;
+  const out = new Set();
+  for (const p of state.auto.closed) {
+    const sym = String(p.symbol || "").toUpperCase();
+    if (!sym || !p.closed) continue;
+    if (mins > 0) {
+      if (p.closed >= Date.now() - mins * 60000) out.add(sym);
+    } else if (et(new Date(p.closed)).key === t.key) {
+      out.add(sym);
+    }
+  }
+  return out;
+}
+
 /** Is the auto-trader allowed to open something right now? */
 /** Is AUTO trading for real right now? Armed means live unless autoPaper. */
 function autoLive() {
@@ -1434,6 +1471,9 @@ function autoArmed(t, desk) {
 // marketable limit into a $2-wide spread is how an account donates money.
 let autoScanBusy = false;
 let autoUniverse = { at: 0, rows: [] };
+// Drop the cached universe so the next scan rebuilds it. Only the tests call
+// this; live, the five-minute window and the session key do the same job.
+function autoUniverseReset() { autoUniverse = { at: 0, rows: [] }; }
 
 /** The tradable universe, refreshed at most every few minutes (scanner pacing). */
 async function autoMovers(session) {
@@ -1443,9 +1483,16 @@ async function autoMovers(session) {
   const cfg = state.config;
   const uni = new Map();
   const funds = new Set(); // ETFs the scanners returned, dropped by name before anything else
-  // After-hours and the night session are the same thin tape, so they get the
-  // same extra scan; IBKR has no separate night mover list.
-  const extended = session === "post" || session === "night";
+  // Every session outside regular hours is the same thin tape, so they all
+  // get the extra extended-hours mover list; IBKR has no separate pre-market
+  // or night one.
+  //
+  // Pre-market was left out of this, which was an oversight rather than a
+  // decision: it is extended hours by every other measure in this file, and
+  // the regular gainers list ranks on a day that has barely started. Fewer
+  // names reached the filters in the session where the filters already cut
+  // the hardest.
+  const extended = session !== "rth";
   for (const type of extended ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : AUTO_SCANS) {
     const r = await gw("/iserver/scanner/run", {
       method: "POST",
@@ -1746,9 +1793,24 @@ async function autoEnterDesk(t, desk, session, picks) {
   // No two desks in the same stock. Holding one name at both firms is one
   // bigger position with extra steps, and it doubles the concentration that
   // one-trade-at-a-time exists to limit.
+  //
+  // And nothing already traded today: see autoCoolingSymbols. The scan is
+  // ranked by how far a name has moved, so the stock just sold is usually
+  // still top of the list — left to itself the engine buys it straight back.
   const taken = autoHeldSymbols();
-  const p = picks.find((c) => !taken.has(String(c.symbol || "").toUpperCase()));
-  if (!p) return;
+  const cooling = autoCoolingSymbols(t);
+  const sym = (c) => String(c.symbol || "").toUpperCase();
+  const p = picks.find((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
+  if (!p) {
+    // Say which it was, or a desk that is deliberately standing down looks
+    // identical to one that found nothing at all.
+    const blocked = picks.filter((c) => cooling.has(sym(c))).map(sym);
+    if (blocked.length) {
+      const mins = state.config.autoSymbolCooldownMin;
+      autoSay(desk, `${blocked.join(", ")} already traded ${mins > 0 ? `in the last ${mins} min` : "today"} — waiting for a different name`);
+    }
+    return;
+  }
 
   // Price off the side we have to cross, from the scan's own quote.
   const ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
@@ -2633,6 +2695,10 @@ function autoStatus(nowEt = et()) {
     pdtLine: LIVE_MIN_EQUITY,
     longOnly: true,          // not a setting: AUTO never shorts
     reentryMinutes: cfg.autoReentryMinutes,
+    symbolCooldownMin: cfg.autoSymbolCooldownMin,
+    // What is sitting out right now, so the page can say why a name that is
+    // clearly top of the scan is not being bought.
+    cooling: [...autoCoolingSymbols(nowEt)],
     // When it may trade, and what it hunts for. The page shows these rather
     // than the old 09:36 / 09:45 / 15:55 schedule, which AUTO no longer uses.
     premarket: !!cfg.autoPremarket,
@@ -3067,7 +3133,7 @@ module.exports = {
   autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan, autoSayState,
   // The trail level, exported so the "never exits at a loss" rule can be
   // tested on the arithmetic itself rather than inferred from a position.
-  autoTrailLevelUsd,
+  autoTrailLevelUsd, autoCoolingSymbols, autoUniverseReset,
   // The session clock: it decides when real orders may be sent, so it is tested.
   // deskSessionNow / deskOpensAt are the per-desk half of it — the two desks
   // keep different hours and every entry, stop and status line turns on that.

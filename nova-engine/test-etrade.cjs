@@ -196,6 +196,15 @@ function fresh(symbol, conid, last, prev, o) {
 // about IBKR's order plumbing), so a live IBKR entry never transitions out of
 // "pending" by itself. This books the fill exactly as autoManageOne does when
 // it sees the parent Filled: entry at the reference price, status open.
+// Finish a live IBKR close: the shares leave the account and the next manage
+// books the position out, which is the only way a live position reaches
+// "closed" - autoCloseManual just sends the order.
+async function settleIbkrClose(p) {
+  ibkr.holdings.delete(p.conid);
+  await manage(T(600));
+  return p;
+}
+
 function fillIbkrEntry(p) {
   p.entry = p.ref;
   p.status = "open";
@@ -1213,6 +1222,142 @@ async function test(name, fn) {
     assert.strictEqual(sent.marketSession, "EXTENDED");
     assert.strictEqual(sent.action, "SELL");
     assert.ok(sent.limitPrice > 0, `priced: ${sent.limitPrice}`);
+  });
+
+  // ---- one name, once ----------------------------------------------------
+  //
+  // From the live log of 2026-12-23:
+  //   05:13:42  AUTO USAR closed (closed at broker) @ 5.96 -> +$13.64
+  //   05:13:52  AUTO LIVE E*TRADE BUY 5105 USAR @~5.99
+  // Ten seconds. The scan ranks by how far a name has moved, so the stock
+  // just sold is still the one moving most and gets bought straight back,
+  // higher than it was sold, paying the spread both ways. MP went the same
+  // way on the other desk.
+  //
+  // NOTE on the clock: T() returns a FIXED fake day key while a closed
+  // position carries a real Date.now(). The default cooldown (0 = rest of the
+  // ET day) therefore cannot match inside this suite, so the end-to-end tests
+  // below use the minutes path, and the day path is checked directly against
+  // autoCoolingSymbols with a timestamp built for the purpose. Without that
+  // split these tests would pass while exercising nothing.
+
+  await test("a name traded and closed is not bought straight back", async () => {
+    E.setConfig({ autoBroker: "ibkr", autoPaper: false, autoSymbolCooldownMin: 60 });
+    E.state.config.autoEnabled = true;
+    // Earlier tests in this file have closed AAA many times, and on the
+    // minutes path every one of those is inside the window - which would
+    // block the FIRST trade here and hide what this test is for.
+    E.state.auto.closed = [];
+    fresh("AAA", 1001, 100, 95);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    assert.ok(p, "the first trade opens normally");
+    assert.strictEqual(p.symbol, "AAA");
+
+    quote(1001, 104, 95);
+    await E.autoCloseManual("manual", "ibkr", T(600));
+    await settleIbkrClose(p);
+    assert.strictEqual(posAt("ibkr"), null, "and closes");
+
+    // AAA is still the biggest mover on the board, exactly as it was live.
+    E.state.auto.lastScanAt = {};
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("ibkr"), null,
+      "AAA was already traded - it must not be bought back the same minute");
+  });
+
+  await test("a different name is still traded while the first one cools", async () => {
+    // The rule must sit out ONE stock, not stop the engine.
+    E.state.config.autoEnabled = true;
+    E.state.auto.lastScanAt = {};
+    quote(1001, 10, 10);          // AAA stops moving
+    quote(1002, 104, 95);         // BBB takes its place
+    await E.autoDecide(T(600));
+    const p = posAt("ibkr");
+    assert.ok(p, "a fresh name is still available");
+    assert.strictEqual(p.symbol, "BBB");
+    fillIbkrEntry(p);
+    quote(1002, 108, 95);
+    await E.autoCloseManual("manual", "ibkr", T(600));
+    await settleIbkrClose(p);
+    assert.strictEqual(posAt("ibkr"), null);
+  });
+
+  await test("both desks share one cooling list", async () => {
+    // Buying at E*TRADE what IBKR just sold is the same round trip wearing a
+    // different hat, so the set is not per desk.
+    const cooling = E.autoCoolingSymbols(T(600));
+    assert.ok(cooling.has("AAA"), "AAA is cooling");
+    assert.ok(cooling.has("BBB"), "and so is BBB");
+  });
+
+  await test("the cooldown expires, and the name comes back", async () => {
+    // Age AAA's exit past the window rather than waiting for it.
+    const aaa = E.state.auto.closed.find((c) => c.symbol === "AAA");
+    assert.ok(aaa, "AAA is in the closed list");
+    aaa.closed = Date.now() - 61 * 60000;
+    assert.ok(!E.autoCoolingSymbols(T(600)).has("AAA"),
+      "past the window it is tradable again");
+  });
+
+  await test("cooldown 0 means the rest of the ET day, not forever and not never", async () => {
+    // The default, and the one the fake clock cannot reach end to end.
+    E.setConfig({ autoSymbolCooldownMin: 0 });
+    const now = new Date();
+    const todayKey = E.et(now).key;
+    const saved = E.state.auto.closed;
+    E.state.auto.closed = [
+      { symbol: "ZZZ", closed: now.getTime() },
+      { symbol: "YYY", closed: now.getTime() - 26 * 60 * 60000 },  // yesterday
+    ];
+    const cooling = E.autoCoolingSymbols({ key: todayKey, min: 600, sec: 0, wd: "Mon" });
+    assert.ok(cooling.has("ZZZ"), "closed today: sitting out");
+    assert.ok(!cooling.has("YYY"), "closed yesterday: tradable again");
+    E.state.auto.closed = saved;
+    E.setConfig({ autoSymbolCooldownMin: 60 });
+  });
+
+  await test("the desk says why it is standing down, not just nothing", async () => {
+    // A desk deliberately sitting out must not look like one that found
+    // nothing - those call for opposite reactions.
+    E.setConfig({ autoSymbolCooldownMin: 60 });
+    E.state.config.autoEnabled = true;
+    E.state.auto.positions.ibkr = null;
+    E.state.auto.lastScanAt = {};
+    quote(1002, 104, 95);         // BBB moving again, and BBB is cooling
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("ibkr"), null);
+    assert.match(noteFor("ibkr").text, /already traded/,
+      `the card must name the reason: ${noteFor("ibkr").text}`);
+    E.setConfig({ autoSymbolCooldownMin: 0 });
+  });
+
+  await test("pre-market scans the extended-hours gainers too, not just the day list", async () => {
+    // Pre-market was the one extended session left off the extra mover list.
+    // It is the session where the spread and move filters already cut hardest,
+    // so starting from a narrower universe is exactly where it hurts most -
+    // which is how two names ended up being the whole board.
+    E.setConfig({ autoBroker: "ibkr", autoSymbolCooldownMin: 0 });
+    E.state.config.autoEnabled = true;
+    E.state.auto.closed = [];
+    E.autoUniverseReset && E.autoUniverseReset();
+    ibkr.scanTypes.length = 0;
+    fresh("KKK", 1011, 108, 100);
+    await E.autoDecide(T(5 * 60));        // 05:00 ET, pre-market
+    assert.ok(ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"),
+      `pre-market must see the extended movers: ${ibkr.scanTypes.join(",")}`);
+    assert.ok(!ibkr.scanTypes.some((s) => /LOSE/.test(s)), "still long only");
+  });
+
+  await test("regular hours does NOT run the extended list", async () => {
+    // It is a different tape with its own gainers scan; adding the
+    // extended one there is a wasted paced request every refresh.
+    E.state.config.autoEnabled = true;
+    E.autoUniverseReset && E.autoUniverseReset();
+    ibkr.scanTypes.length = 0;
+    fresh("LLL", 1012, 108, 100, { high: 115, low: 100 });
+    await E.autoDecide(T(600));
+    assert.ok(!ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"), ibkr.scanTypes.join(","));
   });
 
   quiet.log(`\n${passed} passed`);
