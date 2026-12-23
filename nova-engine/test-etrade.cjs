@@ -606,6 +606,52 @@ async function test(name, fn) {
     bothDesks();
   });
 
+  // ---- what it is doing, and for how long ------------------------------------
+
+  const noteFor = (desk) => (E.autoStatus().desks.find((d) => d.id === desk) || {}).note;
+
+  await test("every desk says why nothing opened, not just nothing", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 10, 10);     // nothing moves: no candidate passes
+    await E.autoDecide(T(600));
+    for (const desk of ["ibkr", "etrade"]) {
+      const n = noteFor(desk);
+      assert.ok(n && n.text, `${desk} said nothing at all`);
+      assert.match(n.text, /none passed the filters/, `${desk}: ${n && n.text}`);
+      assert.ok(n.at > 0, "the note is timed, so the page can age it");
+    }
+  });
+
+  await test("a desk that is holding says so, even with the market shut", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    await E.autoDecide(T(600));
+    const held = posAt("ibkr") || posAt("etrade");
+    assert.ok(held, "a trade should have opened");
+    const desk = posAt("ibkr") ? "ibkr" : "etrade";
+    await E.autoDecide(T(2 * 60));   // 02:00 ET — every session closed
+    assert.match(noteFor(desk).text, /Holding AAA/);
+    assert.match(noteFor(desk).text, /nothing new opens here/);
+  });
+
+  await test("a switched-off desk says it is off, not that it is waiting", async () => {
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false });
+    fresh("AAA", 1001, 10, 10);
+    await E.autoDecide(T(600));
+    assert.match(noteFor("etrade").text, /Switched off/);
+    bothDesks();
+  });
+
+  await test("the armed clock is only reported while it is armed", async () => {
+    const t0 = Date.now() - 90 * 60000;
+    E.state.auto.armedAt = t0;
+    E.state.config.autoEnabled = true;
+    assert.strictEqual(E.autoStatus().armedAt, t0, "armed: the page gets the start time");
+    E.state.config.autoEnabled = false;
+    assert.strictEqual(E.autoStatus().armedAt, null, "off: there is no clock to run");
+    E.state.config.autoEnabled = true;
+  });
+
   quiet.log(`\n${passed} passed`);
   try { fs.rmSync(DATA, { recursive: true, force: true }); } catch (_) {}
   process.exit(process.exitCode || 0);

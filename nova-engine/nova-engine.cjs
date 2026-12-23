@@ -183,6 +183,9 @@ const state = {
   auto: {
     positions: { ibkr: null, etrade: null },
     closed: [], lastEntryKey: {}, lastScanAt: {}, warnedAt: 0,
+    // When the switch was last turned on, and one line per desk saying what
+    // it is doing right now (see autoSay).
+    armedAt: null, notes: {},
   },
   log: [],
 };
@@ -193,6 +196,7 @@ try {
     auto: {
       positions: { ibkr: null, etrade: null },
       closed: [], lastEntryKey: {}, lastScanAt: {}, warnedAt: 0,
+      armedAt: null, notes: {},
       ...(s.auto || {}),
     },
   });
@@ -247,6 +251,7 @@ if (state.mode === "live") state.mode = "paper";
 if (state.config.autoEnabled) {
   state.config.autoEnabled = false;
   state.autoDisarmedOnBoot = true;
+  state.auto.armedAt = null;   // the clock starts again when a person re-arms
 }
 
 let saveTimer = null;
@@ -1176,6 +1181,23 @@ function autoEnabledDesks() {
   return DESKS.filter((d) => (d === "ibkr" ? c.autoDeskIbkr : c.autoDeskEtrade));
 }
 
+/**
+ * One line saying what AUTO is doing at this desk, right now.
+ *
+ * The decision loop is a column of quiet `return`s: from outside, "nothing
+ * qualified", "this desk is already holding something" and "the engine is not
+ * running at all" look identical — an empty screen. So every exit says why,
+ * and remembers WHEN it started saying it, which is what turns "waiting" into
+ * "waiting 4m". The text is for a person to read, not for code to branch on.
+ */
+function autoSay(desk, text) {
+  const n = state.auto.notes || (state.auto.notes = {});
+  const cur = n[desk];
+  if (!cur || cur.text !== text) { n[desk] = { text, at: Date.now() }; save(); }
+}
+const autoSayAll = (text) => { for (const d of DESKS) autoSay(d, text); };
+const autoNote = (desk) => (state.auto.notes || {})[desk] || null;
+
 /** Symbols AUTO already holds anywhere — no desk opens a second lot of one. */
 const autoHeldSymbols = () =>
   new Set(autoOpenPositions().map((p) => String(p.symbol || "").toUpperCase()));
@@ -1430,19 +1452,49 @@ async function autoScan(session, t = et()) {
  * desk takes the best name still free.
  */
 async function autoDecide(t) {
+  const cfg = state.config;
   const session = autoSession(t);
-  if (!session) return;
+  const open = sessionNow(t);
+
+  // Before any decision, every desk says where it stands. A desk that is
+  // holding something is doing that whatever the clock says, so that comes
+  // first; the rest explain why nothing is being opened.
+  for (const desk of DESKS) {
+    const pos = autoPos(desk);
+    if (pos && pos.status !== "closed") {
+      const pnl = pos.pnl || 0;
+      autoSay(desk, `Holding ${pos.symbol} · ${pos.qty} sh · ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(0)}`
+        + (pos.closing ? " · close order sent" : pos.trailArmed ? " · profit stop set" : "")
+        + " — nothing new opens here until it closes");
+    } else if (!cfg.autoEnabled) autoSay(desk, "Auto-trader is off");
+    else if (!autoEnabledDesks().includes(desk)) autoSay(desk, "Switched off — no new trades here");
+    else if (!session) {
+      autoSay(desk, open
+        ? `The ${SESSION_LABEL[open]} session is switched off for the auto-trader`
+        : "Market closed — waiting for the next session");
+    } else autoSay(desk, "Looking for a trade");
+  }
+  if (!cfg.autoEnabled || !session) return;
 
   const ready = [];
   for (const desk of autoEnabledDesks()) {
     if (!autoArmed(t, desk)) continue;
-    if (!autoReentryReady(desk, t)) continue;
-    if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) continue;
+    if (!autoReentryReady(desk, t)) {
+      const waited = Date.now() - (state.auto.lastScanAt[desk] || 0);
+      const left = Math.max(1, Math.ceil((cfg.autoReentryMinutes * 60000 - waited) / 60000));
+      autoSay(desk, `Waiting ${left}m before the next look — it spaces its entries`);
+      continue;
+    }
+    if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) {
+      autoSay(desk, "E*TRADE's pre-market opens at 07:00 ET");
+      continue;
+    }
     if (desk === "etrade" && autoLive()) {
       // E*TRADE's session expires at midnight ET and needs a person to renew
       // it. Until then there is nowhere to send an order, so do not even scan.
       const es = await etrade.status();
       if (!es.connected) {
+        autoSay(desk, `E*TRADE is ${es.state} — authorise it on the Broker page`);
         if (Date.now() - (state.auto.etradeWarnAt || 0) > 30 * 60000) {
           state.auto.etradeWarnAt = Date.now();
           log("warn", `AUTO waiting: E*TRADE is ${es.state} — authorise it on the Broker page`);
@@ -1454,11 +1506,18 @@ async function autoDecide(t) {
   }
   if (!ready.length) return;
 
-  for (const desk of ready) state.auto.lastScanAt[desk] = Date.now();
+  for (const desk of ready) {
+    state.auto.lastScanAt[desk] = Date.now();
+    autoSay(desk, "Scanning the market…");
+  }
 
   let picks = await autoScan(session, t);
   picks = picks.filter((c) => c.dir > 0);
-  if (!picks.length) return;
+  if (!picks.length) {
+    const n = (state.auto.lastScan && state.auto.lastScan.scanned) || 0;
+    for (const desk of ready) autoSay(desk, `Scanned ${n} names — none passed the filters, it looks again shortly`);
+    return;
+  }
 
   for (const desk of ready) {
     // Re-read flatness each time round: the desk before this one may have
@@ -2272,12 +2331,16 @@ function autoStatus() {
     // Where new trades go. Both desks can be on at once and each carries its
     // own position, so this is a list — `broker` is the legacy single answer.
     broker: autoDesk(),
+    // When the switch was last turned on, so the page can run a clock on it.
+    // Null while it is off, and after a restart, which always disarms.
+    armedAt: cfg.autoEnabled ? state.auto.armedAt || null : null,
     desks: DESKS.map((d) => ({
       id: d,
       name: deskName(d),
       enabled: autoEnabledDesks().includes(d),
       flat: autoFlat(d),
       position: autoPosView(autoPos(d)),
+      note: autoNote(d),   // { text, at } — what this desk is doing right now
     })),
     etrade: {
       state: etradeSeen.state,
@@ -2603,6 +2666,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       state.config.autoEnabled = on;
+      state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
       log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
       save();
@@ -2633,6 +2697,7 @@ const server = http.createServer(async (req, res) => {
       // A kill switch that left a naked no-stop position open would be a kill
       // switch in name only.
       state.config.autoEnabled = false;
+      state.auto.armedAt = null;
       // Every desk, not "the" desk: a kill switch that closed one of two open
       // positions and left the other naked would be a kill switch in name only.
       for (const d of DESKS) {

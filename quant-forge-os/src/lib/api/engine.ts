@@ -127,13 +127,20 @@ export interface AutoStatus {
   live?: boolean;
   longOnly: boolean;
   reentryMinutes: number;
-  /** Every desk: whether it is switched on, flat, and what it holds. */
+  /**
+  * When the switch was last turned on, as epoch ms. Null while it is off — and
+  * after a restart, which always disarms. The page runs a clock on it.
+  */
+  armedAt?: number | null;
+  /** Every desk: whether it is switched on, flat, what it holds, what it is doing. */
   desks?: {
     id: "ibkr" | "etrade";
     name: string;
     enabled: boolean;
     flat: boolean;
     position: AutoPosition | null;
+    /** One line in plain words, and when the engine started saying it. */
+    note?: { text: string; at: number } | null;
   }[];
   /** The open position at each desk. Both can be filled at once. */
   positions?: Partial<Record<"ibkr" | "etrade", AutoPosition | null>>;

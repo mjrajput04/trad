@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Activity, AlertTriangle, Bot, Loader2, Lock, Octagon, Power, Radar, X,
+  Activity, AlertTriangle, BookOpen, Bot, Loader2, Lock, Octagon, Power, Radar, X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
@@ -27,6 +27,29 @@ export const Route = createFileRoute("/_app/engine")({
 
 const time = (t: number | null | undefined) =>
   t ? new Date(t).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
+
+/** A running clock. The status refetches every 2s; elapsed time ticks on its own. */
+function useNow(ms = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), ms);
+    return () => clearInterval(id);
+  }, [ms]);
+  return now;
+}
+
+/** "2h 13m", "4m 02s", "just now" — how long since `t`. */
+function elapsed(t: number | null | undefined, now: number): string {
+  if (!t) return "—";
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 5) return "just now";
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
 
 function EnginePage() {
   const { user } = useAuth();
@@ -105,6 +128,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
   const qc = useQueryClient();
   const auto = st.auto;
   const session = st.session;
+  const now = useNow();
 
   const refresh = (s: EngineStatus) => qc.setQueryData(["engine-status"], s);
   const kill = useMutation({
@@ -167,7 +191,7 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
         </button>
       </div>
 
-      <AutoTrader auto={auto} />
+      <AutoTrader auto={auto} now={now} />
 
       {auto.enabled && !auto.paper && (
         <div className="rounded-xl border border-bear/40 bg-bear/10 px-4 py-2.5 text-xs text-bear font-medium flex items-center gap-2">
@@ -215,9 +239,13 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
                   {tradesHere ? "trades here" : "off"}
                 </button>
               </div>
-              {held && held.status !== "closed" && (
-                <div className="mt-2 text-[10px] text-muted-foreground num">
-                  Holding {held.symbol} — {held.qty} sh
+              {desk?.note && (
+                <div className="mt-2 flex items-start gap-1.5 text-[10px] text-muted-foreground">
+                  <span className="shrink-0 mt-[3px] size-1 rounded-full bg-muted-foreground/70" />
+                  <span>
+                    {desk.note.text}
+                    <span className="num opacity-70"> · {elapsed(desk.note.at, now)}</span>
+                  </span>
                 </div>
               )}
               {r && !r.ok ? (
@@ -321,7 +349,98 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
           </div>
         </section>
       </div>
+
+      <HowItWorks auto={auto} />
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// How it works, in the page rather than in someone's head
+// ---------------------------------------------------------------------------
+//
+// Every number here is read from the engine's own config, so the explanation
+// cannot drift away from what the thing actually does — which is the usual
+// fate of written-down rules.
+function HowItWorks({ auto }: { auto: AutoStatus }) {
+  const steps: { t: string; d: React.ReactNode }[] = [
+    {
+      t: "It watches the whole US market",
+      d: <>NYSE, Nasdaq and AMEX — the day's gainers, the most traded, and names trading far heavier
+        than normal. It looks again every few minutes while a session is open. Stocks only: ETFs and
+        funds are thrown out.</>,
+    },
+    {
+      t: "It only ever buys",
+      d: <>Long only. It never sells short, so the most a trade can cost is the stock going to zero —
+        never more than was put in.</>,
+    },
+    {
+      t: "Best = biggest rise × heaviest trading",
+      d: <>A big move on normal volume is noise; a big move on many times the normal volume is people
+        acting. In regular hours it also has to be holding near the day's high, not fading from it.
+        It needs at least +{auto.minMovePct ?? 2}% on the day and a spread no wider
+        than {auto.maxSpreadPct ?? 1}%.</>,
+    },
+    {
+      t: "Size: free cash, never borrowed",
+      d: <>{auto.fundsPct}% of that desk's own free cash, capped at ${fmtMoney(auto.maxNotionalUsd)}.
+        Buying power is never touched, so nothing is on margin and a margin call cannot happen.
+        Each desk sizes from its own balance.</>,
+    },
+    {
+      t: "One trade per desk, both desks at once",
+      d: <>IBKR and E*TRADE each hold at most one position, and never the same stock — that would be
+        one bigger bet with extra steps.</>,
+    },
+    {
+      t: "There is no stop loss",
+      d: <>A losing trade is held until it recovers — days, weeks or months — and that desk opens
+        nothing new while it does. The other desk carries on. This is the whole bargain: no trade is
+        ever cut, so no trade is ever cut at the bottom.</>,
+    },
+    {
+      t: "The winner runs, then a floor follows it",
+      d: <>No fixed target. Once a trade is up ${fmtMoney(auto.minProfitUsd)} a protective stop goes
+        in at exactly that, and from then on it climbs with the high and never moves down — handing
+        back ${fmtMoney(auto.giveBackUsd)}, or {auto.bigTrailPct}% of the peak once the peak
+        passes ${fmtMoney(auto.bigProfitUsd)}.</>,
+    },
+    {
+      t: "Outside regular hours it changes how it orders",
+      d: <>Pre-market and after-hours a market order is rejected and a plain limit just sits there, so
+        every order goes as a marketable limit carrying the outside-RTH flag. E*TRADE's pre-market
+        starts at 07:00 ET, IBKR's at 04:00.</>,
+    },
+    {
+      t: "After a trade closes it waits, then looks again",
+      d: <>{auto.reentryMinutes > 0
+        ? `${auto.reentryMinutes} minutes between looks at each desk, so one bad minute of the tape cannot start three trades.`
+        : "It looks again on the next tick."} A restart always disarms it — nothing resumes hunting on its own.</>,
+    },
+  ];
+  return (
+    <details className="rounded-2xl glass overflow-hidden group">
+      <summary className="px-5 py-3 flex items-center gap-2 text-sm font-semibold cursor-pointer select-none hover:bg-surface-2/50">
+        <BookOpen className="h-4 w-4 text-primary" />
+        How it works
+        <span className="ml-auto text-[11px] font-normal text-muted-foreground group-open:hidden">show</span>
+        <span className="ml-auto text-[11px] font-normal text-muted-foreground hidden group-open:inline">hide</span>
+      </summary>
+      <ol className="px-5 pb-5 pt-1 space-y-3">
+        {steps.map((s, i) => (
+          <li key={s.t} className="flex gap-3">
+            <span className="shrink-0 mt-0.5 grid place-items-center size-5 rounded-full bg-surface-2 text-[10px] font-bold num text-muted-foreground">
+              {i + 1}
+            </span>
+            <div>
+              <div className="text-xs font-semibold">{s.t}</div>
+              <div className="text-[11px] text-muted-foreground leading-relaxed">{s.d}</div>
+            </div>
+          </li>
+        ))}
+      </ol>
+    </details>
   );
 }
 
@@ -460,7 +579,7 @@ function GatewayBadge({ st }: { st: EngineStatus }) {
 // capped profit and an uncapped loss is a specific choice, and someone glancing
 // at a green "ARMED" pill should still be able to see what it costs when it is
 // wrong. See the AUTO block in nova-engine.cjs.
-function AutoTrader({ auto }: { auto: AutoStatus }) {
+function AutoTrader({ auto, now }: { auto: AutoStatus; now: number }) {
   const qc = useQueryClient();
   const [armOpen, setArmOpen] = useState(false);
   const [typed, setTyped] = useState("");
@@ -492,8 +611,17 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
       <div className="flex items-center gap-3">
         <span className={cn("h-2 w-2 rounded-full", auto.enabled ? "bg-bull animate-pulse" : "bg-muted-foreground")} />
         <div className="flex-1">
-          <div className="text-sm font-semibold">
-            Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
+          <div className="text-sm font-semibold flex flex-wrap items-center gap-x-2">
+            <span>
+              Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
+            </span>
+            {/* How long it has been running. The engine disarms on every restart,
+                so this clock also says when it was last restarted. */}
+            {auto.enabled && auto.armedAt && (
+              <span className="num text-[11px] font-normal text-muted-foreground">
+                running {elapsed(auto.armedAt, now)} · armed {time(auto.armedAt)} ET
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-muted-foreground">
             {auto.fundsPct}% of that desk's free cash per trade (no leverage) · profit stop arms at
@@ -528,7 +656,7 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
             <span className="font-semibold">{p.symbol}</span>
             <BrokerBadge broker={p.broker === "etrade" ? "etrade" : "ibkr"} />
             <span className="text-[11px] text-muted-foreground">
-              {p.qty} sh · ${fmtMoney(p.notional)} · held {p.heldDays ? `${p.heldDays}d` : "today"}
+              {p.qty} sh · ${fmtMoney(p.notional)} · open {elapsed(p.opened, now)}
               {p.kind === "paper" && " · PAPER"}
             </span>
             <span className={cn("ml-auto num font-semibold", p.pnl >= 0 ? "text-bull" : "text-bear")}>
