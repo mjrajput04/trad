@@ -145,9 +145,13 @@ const fill = (id, px, qty) => Object.assign(order(id), { status: "EXECUTED", avg
 // are working.
 const posAt = (desk) => E.state.auto.positions[desk];
 const pos = () => posAt("ibkr") || posAt("etrade");
-async function manage() {
+// Managing a position now depends on which desk's hours it is — an E*TRADE
+// stop is not moved while E*TRADE is shut — so the clock is passed in rather
+// than read off the wall. Without it these tests would pass or fail by the
+// hour they happened to be run at. 10:00 ET unless a test says otherwise.
+async function manage(t = T(600)) {
   if (pos()) pos().etCheckAt = 0;
-  await E.autoManage();
+  await E.autoManage(t);
 }
 // AUTO caches the scanner's universe for five minutes, so every symbol the
 // tests use is in it from the start; fresh() makes only one of them move.
@@ -247,6 +251,39 @@ async function test(name, fn) {
     assert.strictEqual(pos().trailArmed, true);
   });
 
+  await test("the stop is NOT moved while E*TRADE is shut, however far IBKR runs", async () => {
+    // IBKR's night session keeps marking this position to market until 04:00,
+    // and E*TRADE takes nothing until 07:00. Moving the stop is a cancel
+    // followed by a place, so a chase at 02:00 would strip the stop off and
+    // then fail to put one back — hours of an open position with no exit, to
+    // buy a trigger that only fires in regular hours anyway.
+    const resting = pos().orders.trailId;
+    const at = pos().trailStop;
+    const cancels = et.cancels.length;
+    const submits = et.submits.length;
+    quote(1001, 140, 95);                     // a huge overnight run
+    pos().trailAt = 0;
+    await manage(T(2 * 60));                  // 02:00 ET — E*TRADE is shut
+    assert.strictEqual(et.cancels.length, cancels, "nothing was cancelled at a shut desk");
+    assert.strictEqual(et.submits.length, submits, "and nothing was sent");
+    assert.strictEqual(pos().orders.trailId, resting, "the same stop is still resting");
+    assert.strictEqual(pos().trailStop, at);
+    assert.strictEqual(pos().trailArmed, true, "still protected, just not raised");
+    // The peak went on being tracked, so the stop catches up the moment the
+    // desk opens — the wait costs the position nothing.
+    assert.ok(pos().peakPnl > 1000, `peak kept rising overnight: ${pos().peakPnl}`);
+    pos().trailAt = 0;
+    await manage(T(7 * 60));                  // 07:00 ET — E*TRADE opens
+    assert.ok(et.submits.length > submits, "at 07:00 it places the raised stop");
+    assert.ok(pos().trailStop > at, `and it is higher: ${at} -> ${pos().trailStop}`);
+    // Put it back where the following tests expect it.
+    quote(1001, 100.4, 95);
+    pos().peakPnl = 91;
+    pos().trailLevelUsd = 75;
+    pos().trailAt = 0;
+    await manage();
+  });
+
   let firstStop;
   await test("the stop ratchets: old one seen CANCELLED, then the higher one placed", async () => {
     firstStop = pos().orders.trailId;
@@ -311,12 +348,16 @@ async function test(name, fn) {
     quote(1002, 49.8, 47);
     await manage();
     const before = et.submits.length;
-    await E.autoCloseManual("kill switch");
+    await E.autoCloseManual("kill switch", undefined, T(600));
     assert.strictEqual(et.submits.length, before + 1);
     const s = et.submits.at(-1);
     assert.strictEqual(s.action, "SELL");
     assert.strictEqual(s.quantity, 100);
-    assert.ok(s.priceType === "MARKET" ? s.marketSession === "REGULAR" : s.marketSession === "EXTENDED");
+    // 10:00 ET: E*TRADE's own regular session, so a plain market order. This
+    // used to accept either answer because the close read the wall clock and
+    // the suite could not say what hour it was.
+    assert.strictEqual(s.priceType, "MARKET");
+    assert.strictEqual(s.marketSession, "REGULAR");
     assert.strictEqual(pos().closing, true, "still open until E*TRADE shows it gone");
     fill(pos().orders.closeId, 49.79);
     et.positions = [];
@@ -337,11 +378,11 @@ async function test(name, fn) {
     assert.ok(stop, "a profit stop is resting");
     et.stickyCancel = true;
     const before = et.submits.length;
-    await assert.rejects(E.autoCloseManual("manual"), /not confirmed cancelling/);
+    await assert.rejects(E.autoCloseManual("manual", undefined, T(600)), /not confirmed cancelling/);
     assert.strictEqual(et.submits.length, before, "no sell placed against shares the stop still holds");
     assert.strictEqual(pos().closing, undefined);
     et.stickyCancel = false;
-    await E.autoCloseManual("manual");
+    await E.autoCloseManual("manual", undefined, T(600));
     assert.strictEqual(order(stop).status, "CANCELLED");
     assert.strictEqual(et.submits.at(-1).action, "SELL");
     fill(pos().orders.closeId, 20.55);
@@ -364,7 +405,7 @@ async function test(name, fn) {
     await manage();
     assert.strictEqual(pos().status, "open");
     // tidy: close it
-    await E.autoCloseManual("manual");
+    await E.autoCloseManual("manual", undefined, T(600));
     fill(pos().orders.closeId, 10);
     et.positions = [];
     await manage();
@@ -575,11 +616,11 @@ async function test(name, fn) {
     await E.autoDecide(T(600));
     assert.ok(posAt("ibkr") && posAt("etrade"), "two positions are open");
 
-    await assert.rejects(() => E.autoCloseManual("manual"), /say which desk/);
+    await assert.rejects(() => E.autoCloseManual("manual", undefined, T(600)), /say which desk/);
 
     // Named, it closes that one and leaves the other alone.
     const keep = posAt("ibkr").symbol;
-    await E.autoCloseManual("manual", "etrade");
+    await E.autoCloseManual("manual", "etrade", T(600));
     assert.ok(posAt("ibkr"), "the IBKR position is untouched");
     assert.strictEqual(posAt("ibkr").symbol, keep);
   });
@@ -629,7 +670,7 @@ async function test(name, fn) {
     const held = posAt("ibkr") || posAt("etrade");
     assert.ok(held, "a trade should have opened");
     const desk = posAt("ibkr") ? "ibkr" : "etrade";
-    await E.autoDecide(T(2 * 60));   // 02:00 ET — every session closed
+    await E.autoDecide(T(20 * 60 + 30));   // 20:30 ET — the daily 20:00-21:00 pause
     assert.match(noteFor(desk).text, /Holding AAA/);
     assert.match(noteFor(desk).text, /nothing new opens here/);
   });
@@ -648,11 +689,52 @@ async function test(name, fn) {
     // opens the page to check the thing is alive.
     bothDesks();
     fresh("AAA", 1001, 10, 10);
-    E.autoSayState(T(2 * 60));   // 02:00 ET — every session closed
-    for (const desk of ["ibkr", "etrade"]) {
-      assert.match(noteFor(desk).text, /Market closed/, desk);
-      assert.match(noteFor(desk).text, /next session opens/, desk);
-    }
+    E.autoSayState(T(20 * 60 + 30));   // 20:30 ET — the daily 20:00-21:00 pause
+    // Both are shut at this hour, and each names its OWN next open: IBKR goes
+    // back to work at 21:00, E*TRADE not until 07:00.
+    assert.match(noteFor("ibkr").text, /Market closed — IBKR opens 21:00 ET/);
+    assert.match(noteFor("etrade").text, /Market closed — E\*TRADE opens 07:00 ET/);
+  });
+
+  await test("one desk shut, the other trading: the card says so instead of 'market closed'", async () => {
+    // 05:00 ET. IBKR has been in pre-market an hour; E*TRADE opens at 07:00.
+    // Saying "the market is closed" on the E*TRADE card here is a plain lie,
+    // and it is the hour a person is most likely to be looking.
+    bothDesks();
+    fresh("AAA", 1001, 10, 10);
+    E.autoSayState(T(5 * 60));
+    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for pre-market/);
+    assert.doesNotMatch(noteFor("etrade").text, /Market closed/);
+    assert.match(noteFor("ibkr").text, /Looking for a trade/);
+
+    // 02:00 ET — IBKR's night session, which E*TRADE has no part in at all.
+    E.autoSayState(T(2 * 60));
+    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for the overnight session/);
+    assert.match(noteFor("ibkr").text, /Looking for a trade/);
+  });
+
+  await test("each desk's own clock is in the status, not one answer for both", async () => {
+    bothDesks();
+    const deskAt = (min) => Object.fromEntries(E.autoStatus(T(min)).desks.map((d) => [d.id, d]));
+    // Nothing here depends on the hour this suite happens to run at: the
+    // per-desk clock is asked directly.
+    const night = T(2 * 60), pre = T(5 * 60), late = T(7 * 60), rth = T(600);
+    assert.strictEqual(E.deskSessionNow("ibkr", night), "night");
+    assert.strictEqual(E.deskSessionNow("etrade", night), null, "E*TRADE does not run the night");
+    assert.strictEqual(E.deskSessionNow("ibkr", pre), "pre", "IBKR is in pre-market at 05:00");
+    assert.strictEqual(E.deskSessionNow("etrade", pre), null, "E*TRADE is not, until 07:00");
+    assert.strictEqual(E.deskSessionNow("etrade", late), "pre", "07:00 sharp: E*TRADE opens");
+    assert.strictEqual(E.deskSessionNow("etrade", rth), "rth");
+    assert.strictEqual(E.deskOpensAt("etrade", night), "07:00");
+    assert.strictEqual(E.deskOpensAt("ibkr", night), null, "IBKR is open, nothing to wait for");
+    assert.strictEqual(E.deskOpensAt("ibkr", T(20 * 60 + 30)), "21:00", "the daily pause");
+    assert.strictEqual(E.deskOpensAt("etrade", rth), null);
+    // And the page is told, per desk, rather than left to work it out.
+    const d = deskAt(2 * 60);
+    assert.strictEqual(d.etrade.session, null);
+    assert.strictEqual(d.etrade.opens, "07:00");
+    assert.strictEqual(d.etrade.hours, "07:00–20:00 ET");
+    assert.strictEqual(d.ibkr.hours, "21:00–20:00 ET");
   });
 
   await test("the armed clock is only reported while it is armed", async () => {
@@ -663,6 +745,92 @@ async function test(name, fn) {
     E.state.config.autoEnabled = false;
     assert.strictEqual(E.autoStatus().armedAt, null, "off: there is no clock to run");
     E.state.config.autoEnabled = true;
+  });
+
+  // ---- the 23x5 session clock ------------------------------------------------
+  //
+  // IBKR routes US stocks 21:00 -> 20:00 ET the next day, Sunday 21:00 through
+  // Friday 20:00, with a daily 20:00-21:00 pause. This decides when real orders
+  // may be sent, so it is checked at every boundary rather than read over.
+
+  // 2026-12-21 is a Monday; 2026-12-25 a Friday and a holiday; 2026-12-26 a
+  // Saturday; 2026-12-27 a Sunday; 2026-12-24 an early close (13:00/17:00).
+  const at = (key, wd, min) => ({ key, min, sec: 0, wd });
+
+  await test("the session clock: a plain weekday, every boundary", async () => {
+    const day = (min) => E.sessionNow(at("2026-12-22", "Tue", min));
+    assert.strictEqual(day(0), "night", "midnight is the night session's morning leg");
+    assert.strictEqual(day(3 * 60 + 59), "night");
+    assert.strictEqual(day(4 * 60), "pre");
+    assert.strictEqual(day(9 * 60 + 29), "pre");
+    assert.strictEqual(day(9 * 60 + 30), "rth");
+    assert.strictEqual(day(15 * 60 + 59), "rth");
+    assert.strictEqual(day(16 * 60), "post");
+    assert.strictEqual(day(19 * 60 + 59), "post");
+    assert.strictEqual(day(20 * 60), null, "20:00-21:00 is the daily pause");
+    assert.strictEqual(day(20 * 60 + 59), null);
+    assert.strictEqual(day(21 * 60), "night", "the night reopens at 21:00");
+    assert.strictEqual(day(23 * 60 + 59), "night");
+  });
+
+  await test("the session clock: the week opens Sunday 21:00 and shuts Friday 20:00", async () => {
+    // Friday 2026-12-18: after-hours to 20:00, then nothing — Saturday does not trade.
+    assert.strictEqual(E.sessionNow(at("2026-12-18", "Fri", 19 * 60 + 59)), "post");
+    assert.strictEqual(E.sessionNow(at("2026-12-18", "Fri", 21 * 60)), null, "no night into Saturday");
+    assert.strictEqual(E.sessionNow(at("2026-12-19", "Sat", 2 * 60)), null);
+    assert.strictEqual(E.sessionNow(at("2026-12-19", "Sat", 12 * 60)), null);
+    assert.strictEqual(E.sessionNow(at("2026-12-19", "Sat", 21 * 60)), null, "no night into Sunday");
+    assert.strictEqual(E.sessionNow(at("2026-12-20", "Sun", 12 * 60)), null);
+    assert.strictEqual(E.sessionNow(at("2026-12-20", "Sun", 20 * 60 + 59)), null);
+    assert.strictEqual(E.sessionNow(at("2026-12-20", "Sun", 21 * 60)), "night", "Sunday 21:00 opens the week");
+    assert.strictEqual(E.sessionNow(at("2026-12-21", "Mon", 2 * 60)), "night", "and runs into Monday");
+  });
+
+  await test("the session clock: no night session runs into a holiday", async () => {
+    // 2026-12-25 is Christmas, a Friday. The Thursday evening before it is shut,
+    // and 2026-12-24 is also an early close: regular ends 13:00, late ends 17:00.
+    assert.strictEqual(E.sessionNow(at("2026-12-24", "Thu", 12 * 60 + 59)), "rth");
+    assert.strictEqual(E.sessionNow(at("2026-12-24", "Thu", 13 * 60)), "post", "early close: 13:00-17:00");
+    assert.strictEqual(E.sessionNow(at("2026-12-24", "Thu", 17 * 60)), null);
+    assert.strictEqual(E.sessionNow(at("2026-12-24", "Thu", 21 * 60)), null, "no night into Christmas");
+    assert.strictEqual(E.sessionNow(at("2026-12-25", "Fri", 2 * 60)), null, "the holiday has no morning leg");
+    assert.strictEqual(E.sessionNow(at("2026-12-25", "Fri", 10 * 60)), null);
+  });
+
+  await test("every closed stretch says the next session opens 21:00", async () => {
+    assert.strictEqual(E.nextSessionAt(at("2026-12-22", "Tue", 20 * 60 + 30)), "21:00", "the pause");
+    assert.strictEqual(E.nextSessionAt(at("2026-12-19", "Sat", 12 * 60)), "21:00", "the weekend");
+    assert.strictEqual(E.nextSessionAt(at("2026-12-25", "Fri", 10 * 60)), "21:00", "a holiday");
+    assert.strictEqual(E.nextSessionAt(at("2026-12-22", "Tue", 2 * 60)), null, "open: nothing to wait for");
+    assert.strictEqual(E.nextSessionAt(at("2026-12-22", "Tue", 10 * 60)), null);
+  });
+
+  await test("the overnight switch turns the night session off without touching the rest", async () => {
+    const night = at("2026-12-22", "Tue", 2 * 60);
+    E.setConfig({ autoOvernight: true });
+    assert.strictEqual(E.autoSession(night), "night");
+    E.setConfig({ autoOvernight: false });
+    assert.strictEqual(E.sessionNow(night), "night", "the market is still open");
+    assert.strictEqual(E.autoSession(night), null, "AUTO just will not trade it");
+    assert.strictEqual(E.autoSession(at("2026-12-22", "Tue", 10 * 60)), "rth", "regular hours untouched");
+    E.setConfig({ autoOvernight: true });
+  });
+
+  await test("E*TRADE sits out the night session; IBKR carries it", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    await E.autoDecide(at("2026-12-21", "Mon", 2 * 60));   // 02:00 — the night session
+    assert.match(noteFor("etrade").text, /E\*TRADE is shut until 07:00 ET — IBKR is open for the overnight session/);
+    assert.strictEqual(posAt("etrade"), null, "nothing opens at E*TRADE at night");
+    assert.ok(posAt("ibkr"), "IBKR takes it");
+    assert.strictEqual(posAt("ibkr").session, "night");
+    // Outside regular hours the order must be a limit carrying outsideRTH: a
+    // MKT is rejected there and a plain LMT is ignored until 09:30. The
+    // gateway is posted { orders: [...] }, so the order is one level down —
+    // read off the body directly this never checked anything.
+    const o = ibkr.orders[ibkr.orders.length - 1].orders[0];
+    assert.strictEqual(o.orderType, "LMT");
+    assert.strictEqual(o.outsideRTH, true);
   });
 
   quiet.log(`\n${passed} passed`);

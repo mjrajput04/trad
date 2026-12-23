@@ -138,6 +138,19 @@ export interface AutoStatus {
     name: string;
     enabled: boolean;
     flat: boolean;
+    /**
+     * THIS DESK'S OWN CLOCK, which is not the market's. IBKR runs the 23x5
+     * night and opens pre-market at 04:00; E*TRADE does neither, so from
+     * 20:00 to 07:00 one desk is trading and the other is shut. Never show a
+     * desk the market-wide session: for nine hours a night it is wrong.
+     */
+    session?: "night" | "pre" | "rth" | "post" | null;
+    /** "HH:MM" while THIS desk is shut, else null. */
+    opens?: string | null;
+    /** This desk's whole week, e.g. "07:00–20:00 ET". */
+    hours?: string;
+    /** Open at this desk AND that session is switched on for the auto-trader. */
+    tradable?: boolean;
     position: AutoPosition | null;
     /** One line in plain words, and when the engine started saying it. */
     note?: { text: string; at: number } | null;
@@ -216,15 +229,17 @@ export interface EngineStatus {
   schedule: { scan: string; entry: string; flatten: string };
   /** What the auto-trader is actually bound by: which session is open. */
   session: {
-    now: "pre" | "rth" | "post" | null;
+    now: "night" | "pre" | "rth" | "post" | null;
     label: string;
     /** Open AND enabled for the auto-trader. */
     tradable: boolean;
     premarket: boolean;
     afterHours: boolean;
+    /** IBKR's 23x5 night session, 21:00-04:00 ET. E*TRADE never trades it. */
+    overnight?: boolean;
     /** "HH:MM" when nothing is open, else null. */
     opens: string | null;
-    hours: { pre: string; rth: string; post: string };
+    hours: { night?: string; pre: string; rth: string; post: string };
   };
 }
 

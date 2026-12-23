@@ -141,6 +141,9 @@ const DEFAULT_CONFIG = {
   // which is what autoMaxSpreadPct is for.
   autoPremarket: true,
   autoAfterHours: true,
+  // IBKR's 23x5 night session, 21:00-04:00 ET. E*TRADE does not run it, so
+  // that desk sits out whatever this says.
+  autoOvernight: true,
 
   // ---- what AUTO looks for -------------------------------------------
   //
@@ -299,36 +302,77 @@ const EARLY_CLOSE = new Set(["2026-11-27", "2026-12-24", "2027-11-26"]);
 const isTradingDay = (t) => !["Sat", "Sun"].includes(t.wd) && !HOLIDAYS.has(t.key);
 const flatMinFor = (key) => (EARLY_CLOSE.has(key) ? 12 * 60 + 55 : FLAT_MIN);
 
-// ---- the whole US session, not just the regular one ----------------------
+// ---- the whole US week, not just the regular session ---------------------
 //
-// Pre-market runs 04:00-09:30 ET and after-hours 16:00-20:00; on an early-close
-// day the regular session ends at 13:00 and the late one at 17:00. The two
-// outside sessions are real trading, with one rule that is easy to forget:
-// a MKT order is REJECTED outside regular hours and a LMT is IGNORED unless it
-// carries outsideRTH. Every order AUTO sends outside 09:30-16:00 therefore
-// goes as a marketable limit with that flag — see autoPlace/autoCloseManual.
+// Since 2026-12-06 IBKR routes US stocks 23x5: an outside-RTH limit trades from
+// 21:00 ET through 20:00 ET the next day, Sunday 21:00 to Friday 20:00, with a
+// daily 20:00-21:00 pause. So the day is four sessions, not three:
+//
+//   night  21:00-04:00   pre  04:00-09:30   rth  09:30-16:00   post  16:00-20:00
+//
+// On an early-close day the regular session ends 13:00 and the late one 17:00.
+// This is the same clock as quant-forge-os/src/lib/session.ts and
+// nova-flutter/lib/util/session.dart — one definition, three places. The engine
+// adds one thing they leave out: it will not open a night session that runs
+// into a holiday or the weekend, because it sends real orders and those would
+// simply be rejected.
+//
+// One rule outside 09:30-16:00 is easy to forget: a MKT order is REJECTED and a
+// LMT is IGNORED unless it carries outsideRTH. Every order AUTO sends outside
+// regular hours therefore goes as a marketable limit with that flag — see
+// autoPlace/autoCloseManual.
 const PRE_OPEN_MIN = 4 * 60;
 const RTH_OPEN_MIN = 9 * 60 + 30;
+const NIGHT_OPEN_MIN = 21 * 60;   // 21:00 ET, after the 20:00-21:00 pause
 const rthCloseMinFor = (key) => (EARLY_CLOSE.has(key) ? 13 * 60 : 16 * 60);
 const postCloseMinFor = (key) => (EARLY_CLOSE.has(key) ? 17 * 60 : 20 * 60);
 
-/** Which US session is running right now: "pre" | "rth" | "post" | null. */
+const WD_INDEX = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/** The calendar day after this one, as much of `t` as isTradingDay needs. */
+function etDayAfter(t) {
+  const [y, m, d] = t.key.split("-").map(Number);
+  const next = new Date(Date.UTC(y, m - 1, d + 1));
+  return { key: next.toISOString().slice(0, 10), wd: WD_INDEX[next.getUTCDay()] };
+}
+/**
+ * Is the evening leg of the night session — 21:00 to midnight — open tonight?
+ *
+ * It belongs to TOMORROW's trading day, which is what makes Friday evening
+ * closed and Sunday evening open, and what keeps the engine out of a night
+ * that runs into a holiday.
+ */
+const nightEveningOpen = (t) => isTradingDay(etDayAfter(t));
+
+/** Which US session is running: "night" | "pre" | "rth" | "post" | null. */
 function sessionNow(t) {
-  if (!isTradingDay(t)) return null;
-  if (t.min < PRE_OPEN_MIN) return null;
+  // 00:00-04:00 is the morning leg of a night that began yesterday evening;
+  // it belongs to today, so today has to be a trading day.
+  if (t.min < PRE_OPEN_MIN) return isTradingDay(t) ? "night" : null;
+  if (!isTradingDay(t)) {
+    // Saturday and Sunday still have an evening: Sunday 21:00 opens the week.
+    return t.min >= NIGHT_OPEN_MIN && nightEveningOpen(t) ? "night" : null;
+  }
   if (t.min < RTH_OPEN_MIN) return "pre";
   if (t.min < rthCloseMinFor(t.key)) return "rth";
   if (t.min < postCloseMinFor(t.key)) return "post";
-  return null;
+  if (t.min < NIGHT_OPEN_MIN) return null;   // the daily 20:00-21:00 pause
+  return nightEveningOpen(t) ? "night" : null;
 }
 
-const SESSION_LABEL = { pre: "pre-market", rth: "regular hours", post: "after-hours" };
+const SESSION_LABEL = {
+  night: "the overnight session", pre: "pre-market",
+  rth: "regular hours", post: "after-hours",
+};
 
-/** When the next session opens, as "HH:MM ET", for the status payload. */
+/**
+ * When the next session opens, as "HH:MM ET", for the status payload.
+ *
+ * Every closed stretch now ends at 21:00: the pause, the weekend, a holiday,
+ * and the hours after an early close all run into the next night session, and
+ * the night runs straight into pre-market at 04:00 with no gap between them.
+ */
 function nextSessionAt(t) {
-  if (!isTradingDay(t) || t.min >= postCloseMinFor(t.key)) return "04:00";
-  if (t.min < PRE_OPEN_MIN) return "04:00";
-  return null; // something is open right now
+  return sessionNow(t) ? null : "21:00";
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,21 +1272,71 @@ const deskList = () => {
 /** The desk an existing position lives at. Anything opened before E*TRADE support is IBKR's. */
 const posBroker = (pos) => (pos && pos.broker === "etrade" ? "etrade" : "ibkr");
 const deskName = (b) => (b === "etrade" ? "E*TRADE" : "IBKR");
-// E*TRADE's pre-market opens at 07:00 ET; IBKR's at 04:00.
-const ETRADE_PRE_OPEN_MIN = 7 * 60;
+
+// ---- each desk keeps its own hours ----------------------------------------
+//
+// THE TWO DESKS ARE NOT OPEN AT THE SAME TIMES, and every part of AUTO that
+// cares has to ask which desk rather than ask "the market":
+//
+//   IBKR     night 21:00-04:00 · pre 04:00-09:30 · rth · post 16:00-20:00
+//   E*TRADE                      pre 07:00-09:30 · rth · post 16:00-20:00
+//
+// So from 20:00 to 07:00 IBKR is trading and E*TRADE is shut — nine hours of
+// every weekday night in which one engine-wide answer is wrong for one desk or
+// the other. sessionNow() stays the MARKET clock; this is the DESK clock, and
+// the auto-trader runs on this one.
+const ETRADE_PRE_OPEN_MIN = 7 * 60;   // E*TRADE's pre-market opens at 07:00 ET
+const DESK_HOURS = {
+  ibkr: { night: true, preOpenMin: PRE_OPEN_MIN, opensWhenShut: "21:00", window: "21:00–20:00 ET" },
+  etrade: { night: false, preOpenMin: ETRADE_PRE_OPEN_MIN, opensWhenShut: "07:00", window: "07:00–20:00 ET" },
+};
+const deskHours = (desk) => DESK_HOURS[desk] || DESK_HOURS.ibkr;
+
+/** Which session THIS DESK is trading right now: "night"|"pre"|"rth"|"post"|null. */
+function deskSessionNow(desk, t) {
+  const s = sessionNow(t);
+  if (!s) return null;
+  const h = deskHours(desk);
+  if (s === "night" && !h.night) return null;        // only IBKR routes 23x5
+  if (s === "pre" && t.min < h.preOpenMin) return null;
+  return s;
+}
+
+/**
+ * When this desk's next window opens, "HH:MM", or null while it is open.
+ *
+ * One constant each, and that is not a shortcut: every closed stretch in
+ * IBKR's week — the 20:00-21:00 pause, the weekend, a holiday, the hours after
+ * an early close — ends at the next 21:00, and every one of E*TRADE's ends at
+ * the next 07:00. Two clocks, one answer each.
+ */
+function deskOpensAt(desk, t) {
+  return deskSessionNow(desk, t) ? null : deskHours(desk).opensWhenShut;
+}
+
+/** Is this session one AUTO is allowed to trade at all? A switch, not a clock. */
+function sessionEnabled(s) {
+  if (s === "pre") return !!state.config.autoPremarket;
+  if (s === "post") return !!state.config.autoAfterHours;
+  if (s === "night") return !!state.config.autoOvernight;
+  return true;                          // regular hours have no switch
+}
 
 /**
  * The session AUTO may open a trade in right now, or null.
  *
- * Pre-market and after-hours each have their own switch, so either can be
- * turned off without touching the other or the regular session.
+ * Pre-market, after-hours and the night each have their own switch, so any one
+ * can be turned off without touching the others or the regular session.
  */
 function autoSession(t) {
   const s = sessionNow(t);
-  if (!s) return null;
-  if (s === "pre" && !state.config.autoPremarket) return null;
-  if (s === "post" && !state.config.autoAfterHours) return null;
-  return s;
+  return s && sessionEnabled(s) ? s : null;
+}
+
+/** The same question for ONE desk: its own hours, with the switches applied. */
+function autoDeskSession(desk, t) {
+  const s = deskSessionNow(desk, t);
+  return s && sessionEnabled(s) ? s : null;
 }
 
 function autoArmed(t, desk) {
@@ -1251,7 +1345,10 @@ function autoArmed(t, desk) {
   if (desk !== undefined) {
     if (!autoEnabledDesks().includes(desk)) return false;
     if (!autoFlat(desk)) return false;
-    return !!autoSession(t);
+    // This desk's clock, not the market's: at 02:00 IBKR is armed and E*TRADE
+    // is not, and asking one question for both is what made E*TRADE claim to
+    // be looking for a trade at an hour it cannot send one.
+    return !!autoDeskSession(desk, t);
   }
   // AUTO is deliberately INDEPENDENT of the day engine's off/paper/live mode.
   // They are two different strategies sharing one process, and requiring the
@@ -1290,7 +1387,10 @@ async function autoMovers(session) {
   const cfg = state.config;
   const uni = new Map();
   const funds = new Set(); // ETFs the scanners returned, dropped by name before anything else
-  for (const type of session === "post" ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : AUTO_SCANS) {
+  // After-hours and the night session are the same thin tape, so they get the
+  // same extra scan; IBKR has no separate night mover list.
+  const extended = session === "post" || session === "night";
+  for (const type of extended ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : AUTO_SCANS) {
     const r = await gw("/iserver/scanner/run", {
       method: "POST",
       retry: true,
@@ -1467,8 +1567,6 @@ async function autoScan(session, t = et()) {
  */
 function autoSayState(t) {
   const cfg = state.config;
-  const session = autoSession(t);
-  const open = sessionNow(t);
   for (const desk of DESKS) {
     const pos = autoPos(desk);
     if (pos && pos.status !== "closed") {
@@ -1476,35 +1574,64 @@ function autoSayState(t) {
       autoSay(desk, `Holding ${pos.symbol} · ${pos.qty} sh · ${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(0)}`
         + (pos.closing ? " · close order sent" : pos.trailArmed ? " · profit stop set" : "")
         + " — nothing new opens here until it closes");
-    } else if (!cfg.autoEnabled) autoSay(desk, "Auto-trader is off");
-    else if (!autoEnabledDesks().includes(desk)) autoSay(desk, "Switched off — no new trades here");
-    else if (!session) {
-      autoSay(desk, open
-        ? `The ${SESSION_LABEL[open]} session is switched off for the auto-trader`
-        : `Market closed — the next session opens ${nextSessionAt(t) || "04:00"} ET`);
-    } else autoSay(desk, "Looking for a trade");
+      continue;
+    }
+    if (!cfg.autoEnabled) { autoSay(desk, "Auto-trader is off"); continue; }
+    if (!autoEnabledDesks().includes(desk)) { autoSay(desk, "Switched off — no new trades here"); continue; }
+    // From here on it is THIS desk's clock. Both cards used to read off the
+    // market's, so between 21:00 and 07:00 E*TRADE announced a session it has
+    // no part in and a 04:00 open that is not its own.
+    const open = deskSessionNow(desk, t);
+    if (!open) { autoSay(desk, deskClosedNote(desk, t)); continue; }
+    if (!sessionEnabled(open)) {
+      autoSay(desk, `${upFirst(SESSION_LABEL[open])} is open here, but it is switched off for the auto-trader`);
+      continue;
+    }
+    autoSay(desk, "Looking for a trade");
   }
+}
+
+const upFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+/**
+ * What a shut desk says — which depends on whether the OTHER one is trading.
+ *
+ * "Market closed" is simply false once the two clocks disagree: at 02:00 IBKR
+ * is in the night session and E*TRADE is shut, and a card that blames the
+ * market for that sends someone hunting a fault that is not there. So a desk
+ * that is alone in being closed says so, and names the hour it opens.
+ */
+function deskClosedNote(desk, t) {
+  const opens = deskOpensAt(desk, t);
+  const other = DESKS.find((d) => d !== desk);
+  const otherOpen = other ? deskSessionNow(other, t) : null;
+  if (otherOpen) {
+    return `${deskName(desk)} is shut until ${opens} ET — ${deskName(other)} is open for ${SESSION_LABEL[otherOpen]}`;
+  }
+  return `Market closed — ${deskName(desk)} opens ${opens} ET`;
 }
 
 async function autoDecide(t) {
   const cfg = state.config;
-  const session = autoSession(t);
 
   // Before any decision, every desk says where it stands.
   autoSayState(t);
-  if (!cfg.autoEnabled || !session) return;
+  if (!cfg.autoEnabled) return;
 
   const ready = [];
+  // The session the ready desks are trading. One value, not one per desk: the
+  // two desks differ in WHETHER they are open, never in which session it is,
+  // so the scan below is still a single sweep.
+  let session = null;
   for (const desk of autoEnabledDesks()) {
+    // Shut at this desk, or holding, or the session is switched off:
+    // autoSayState has already written which of those on the card.
     if (!autoArmed(t, desk)) continue;
+    const ds = autoDeskSession(desk, t);
     if (!autoReentryReady(desk, t)) {
       const waited = Date.now() - (state.auto.lastScanAt[desk] || 0);
       const left = Math.max(1, Math.ceil((cfg.autoReentryMinutes * 60000 - waited) / 60000));
       autoSay(desk, `Waiting ${left}m before the next look — it spaces its entries`);
-      continue;
-    }
-    if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) {
-      autoSay(desk, "E*TRADE's pre-market opens at 07:00 ET");
       continue;
     }
     if (desk === "etrade" && autoLive()) {
@@ -1520,6 +1647,7 @@ async function autoDecide(t) {
         continue;
       }
     }
+    session = ds;
     ready.push(desk);
   }
   if (!ready.length) return;
@@ -1764,13 +1892,13 @@ function autoPriceForProfit(pos, profitUsd) {
  * replacement fails after the cancel, trailArmed goes false and the next tick
  * puts a fresh one in.
  */
-async function autoTrail(pos) {
+async function autoTrail(pos, t = et()) {
   if (pos.kind !== "live" || pos.status !== "open" || pos.closing) return;
   const want = autoTrailLevelUsd(pos);
   if (want == null) return;                       // not in profit enough yet
 
   const price = autoPriceForProfit(pos, want);
-  if (posBroker(pos) === "etrade") return autoTrailEtrade(pos, want, price);
+  if (posBroker(pos) === "etrade") return autoTrailEtrade(pos, want, price, t);
   // Only act when the level actually moves, or nothing is resting yet.
   if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.01) return;
 
@@ -1812,8 +1940,24 @@ async function autoTrail(pos) {
  *   - every replace is a cancel + preview + place + verify, so the stop moves
  *     at most every 15 s and by at least 5 cents.
  *   - E*TRADE stops trigger in the regular session only.
+ *   - and it moves only while E*TRADE itself is open; see below.
  */
-async function autoTrailEtrade(pos, want, price) {
+async function autoTrailEtrade(pos, want, price, t = et()) {
+  // NOT WHILE E*TRADE IS SHUT. The mark-to-market price keeps arriving from
+  // IBKR all night, so without this the stop would be chased from 20:00 to
+  // 07:00 at a desk that is closed — and a move is a CANCEL followed by a
+  // place, so each refused attempt leaves the position with no stop at all
+  // until the next one. The stop triggers in regular hours only, so waiting
+  // costs nothing: the peak goes on being tracked and the stop catches up to
+  // it the moment E*TRADE opens.
+  if (!deskSessionNow("etrade", t)) {
+    if (!pos.trailArmed && Date.now() - (pos.trailShutAt || 0) > 30 * 60000) {
+      pos.trailShutAt = Date.now();
+      log("warn", `AUTO ${pos.symbol}: the profit stop waits for E*TRADE to open (${deskOpensAt("etrade", t)} ET) — ` +
+        `peak +$${(pos.peakPnl || 0).toFixed(0)}, nothing is resting at the broker`);
+    }
+    return;
+  }
   if (pos.trailArmed && pos.trailStop != null && Math.abs(price - pos.trailStop) < 0.05) return;
   // Every attempt — placed, failed or left waiting on a cancel — stamps trailAt,
   // so a stop E*TRADE keeps refusing is retried every 15 s, not every tick.
@@ -1867,7 +2011,7 @@ async function autoTrailEtrade(pos, want, price) {
  * Each is managed on its own: a gateway outage at one desk must not stop the
  * other's stop from being raised, and an error in one must not skip the next.
  */
-async function autoManage() {
+async function autoManage(t = et()) {
   for (const desk of DESKS) {
     const pos = autoPos(desk);
     if (!pos || pos.status === "closed") continue;
@@ -1876,11 +2020,15 @@ async function autoManage() {
     // only the mark-to-market price goes stale.
     const reachable = pos.kind === "paper" || desk === "etrade" || gwStatus.authenticated;
     if (!reachable) continue;
-    await autoManageOne(pos).catch((e) => log("error", `autoManage ${deskName(desk)}: ${e.message}`));
+    await autoManageOne(pos, t).catch((e) => log("error", `autoManage ${deskName(desk)}: ${e.message}`));
   }
 }
 
-async function autoManageOne(pos) {
+// The clock is PASSED DOWN from the tick rather than read again here. Managing
+// a position now turns on what hours its own desk keeps, and a function that
+// calls et() for itself cannot be asked what it would do at 02:00 — which is
+// the one hour where the two desks disagree most.
+async function autoManageOne(pos, t = et()) {
   const cfg = state.config;
 
   const q = (await snapshot([pos.conid])).get(pos.conid);
@@ -1980,7 +2128,7 @@ async function autoManageOne(pos) {
     // The peak is what the trail hangs from, so it is recorded before anything
     // else can act on it, and it only ever rises.
     pos.peakPnl = Math.max(pos.peakPnl || 0, pos.pnl);
-    if (pos.kind === "live") await autoTrail(pos);
+    if (pos.kind === "live") await autoTrail(pos, t);
     const downPct = pos.dir * (pos.last / pos.entry - 1) * -100;
     // Once a day at most, or a losing trade would push every single tick.
     if (downPct >= cfg.autoWarnPct && Date.now() - (state.auto.warnedAt || 0) > 86400000) {
@@ -2159,7 +2307,7 @@ function autoClosePos(pos, px, why) {
  * from a loser, so it names its desk rather than guessing: closing "the"
  * position when two are open would be a coin flip with real money.
  */
-async function autoCloseManual(why = "manual", desk) {
+async function autoCloseManual(why = "manual", desk, t = et()) {
   if (desk === undefined) {
     const open = autoOpenPositions();
     if (!open.length) throw new Error("No open auto position");
@@ -2174,7 +2322,7 @@ async function autoCloseManual(why = "manual", desk) {
   if (pos.closing) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
 
   if (pos.kind === "paper") { autoClosePos(pos, pos.last, why); return pos; }
-  if (posBroker(pos) === "etrade") return autoCloseEtrade(pos, why);
+  if (posBroker(pos) === "etrade") return autoCloseEtrade(pos, why, t);
 
   // Read the real quantity BEFORE cancelling anything: if the gateway cannot
   // be reached we must not strip the exit order off a live position.
@@ -2209,7 +2357,7 @@ async function autoCloseManual(why = "manual", desk) {
   // a marketable limit through the quote instead, and say what it was priced
   // at so an unfilled close is readable in the log.
   const side = pos.dir > 0 ? "SELL" : "BUY";
-  const outside = sessionNow(et()) !== "rth";
+  const outside = sessionNow(t) !== "rth";
   const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
   const limit = round2(ref * (1 - pos.dir * state.config.autoLimitSlipPct / 100));
   await submit([
@@ -2242,7 +2390,7 @@ async function autoCloseManual(why = "manual", desk) {
  * seen CANCELLED before the close goes in; if E*TRADE has not confirmed it,
  * this throws and leaves the stop where it is rather than closing half-blind.
  */
-async function autoCloseEtrade(pos, why) {
+async function autoCloseEtrade(pos, why, t = et()) {
   let acctQty;
   try {
     acctQty = await etrade.positionQty(pos.symbol);
@@ -2286,10 +2434,11 @@ async function autoCloseEtrade(pos, why) {
   }
 
   // Extended hours at E*TRADE take DAY limits only; in regular hours, or when
-  // no session is open at all, a market order (queued for the next open).
-  const t = et();
-  const s = sessionNow(t);
-  const extended = (s === "pre" && t.min >= ETRADE_PRE_OPEN_MIN) || s === "post";
+  // E*TRADE is shut, a market order (queued for its next regular session).
+  // deskSessionNow is E*TRADE's own clock, so the night — IBKR's alone — comes
+  // back null here and is treated as shut, which is what it is at this desk.
+  const s = deskSessionNow("etrade", t);
+  const extended = s === "pre" || s === "post";
   const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
   const limit = round2(ref * (1 - pos.dir * state.config.autoLimitSlipPct / 100));
   const useLimit = extended && ref > 0;
@@ -2326,7 +2475,10 @@ function autoPosView(pos) {
   };
 }
 
-function autoStatus() {
+// The clock is an argument so the per-desk hours below can be ASKED about an
+// hour other than this one — which is how they are tested, and the only way a
+// difference that only shows up at 02:00 can be checked at all.
+function autoStatus(nowEt = et()) {
   // `pos` is kept for clients that still read a single position — the Flutter
   // app, and anything else written before the desks became independent. It is
   // whichever one is open, or the first of two. Everything current reads
@@ -2357,6 +2509,13 @@ function autoStatus() {
       name: deskName(d),
       enabled: autoEnabledDesks().includes(d),
       flat: autoFlat(d),
+      // THIS DESK'S OWN CLOCK, so a page never has to work out from one market
+      // session which desks it applies to. IBKR runs the 23x5 night and opens
+      // pre-market at 04:00; E*TRADE does neither.
+      session: deskSessionNow(d, nowEt),           // "night"|"pre"|"rth"|"post"|null
+      opens: deskOpensAt(d, nowEt),                // "HH:MM" while it is shut
+      hours: deskHours(d).window,                  // the whole week, in one string
+      tradable: !!autoDeskSession(d, nowEt),       // open AND the session is switched on
       position: autoPosView(autoPos(d)),
       note: autoNote(d),   // { text, at } — what this desk is doing right now
     })),
@@ -2375,6 +2534,7 @@ function autoStatus() {
     // than the old 09:36 / 09:45 / 15:55 schedule, which AUTO no longer uses.
     premarket: !!cfg.autoPremarket,
     afterHours: !!cfg.autoAfterHours,
+    overnight: !!cfg.autoOvernight,
     minMovePct: cfg.autoMinMovePct,
     maxSpreadPct: cfg.autoMaxSpreadPct,
     limitSlipPct: cfg.autoLimitSlipPct,
@@ -2430,7 +2590,7 @@ async function tick() {
     // next trade is not. If one of them has to be skipped because the gateway
     // is slow, it must never be this one. autoManage decides per desk whether
     // that desk is reachable, so there is nothing to gate out here.
-    await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
+    await autoManage(t).catch((e) => log("error", `autoManage: ${e.message}`));
     // Then look for an entry. autoDecide re-checks the session, the arm switch
     // and the re-entry spacing for itself, so this stays one call.
     if (gwStatus.authenticated) {
@@ -2540,8 +2700,10 @@ function status() {
         tradable: !!autoSession(t),            // open AND enabled for AUTO
         premarket: state.config.autoPremarket,
         afterHours: state.config.autoAfterHours,
+        overnight: state.config.autoOvernight,
         opens: nextSessionAt(t),               // "HH:MM" when nothing is open
         hours: {
+          night: "21:00–04:00",
           pre: "04:00–09:30",
           rth: `09:30–${EARLY_CLOSE.has(day.key) ? "13:00" : "16:00"}`,
           post: `${EARLY_CLOSE.has(day.key) ? "13:00" : "16:00"}–${EARLY_CLOSE.has(day.key) ? "17:00" : "20:00"}`,
@@ -2576,7 +2738,7 @@ function setConfig(body) {
   }
   // The session switches are booleans, so LIMITS (a numeric range check) has
   // nothing to say about them.
-  for (const k of ["autoPremarket", "autoAfterHours", "autoDeskIbkr", "autoDeskEtrade"]) {
+  for (const k of ["autoPremarket", "autoAfterHours", "autoOvernight", "autoDeskIbkr", "autoDeskEtrade"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
   // Long only is not a switch. Asking for shorts is refused, not ignored.
@@ -2610,11 +2772,20 @@ const server = http.createServer(async (req, res) => {
     // Unauthenticated on purpose — it says whether the process is up and what
     // the clock says, and nothing about the account or its positions.
     if (p === "/health") {
+      const t = et();
       return send(200, {
         ok: true,
         mode: state.mode,
         phase: state.day?.phase,
-        session: sessionNow(et()),
+        session: sessionNow(t),
+        // Which desks can actually take an order right now. Market hours are
+        // public facts, so this says nothing the endpoint is meant to withhold
+        // — and "the market is open" has not meant "both desks are" since
+        // IBKR started routing the night session.
+        desks: {
+          ibkr: deskSessionNow("ibkr", t) || `shut until ${deskOpensAt("ibkr", t)}`,
+          etrade: deskSessionNow("etrade", t) || `shut until ${deskOpensAt("etrade", t)}`,
+        },
         armed: !!state.config.autoEnabled,
       });
     }
@@ -2761,5 +2932,9 @@ module.exports = {
   state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot,
   // AUTO, for test-etrade.cjs: the E*TRADE desk is swapped for a fake there.
   autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan, autoSayState,
+  // The session clock: it decides when real orders may be sent, so it is tested.
+  // deskSessionNow / deskOpensAt are the per-desk half of it — the two desks
+  // keep different hours and every entry, stop and status line turns on that.
+  sessionNow, nextSessionAt, autoSession, deskSessionNow, deskOpensAt, autoDeskSession,
   _setEtradeDesk: (d) => { etrade = d; },
 };

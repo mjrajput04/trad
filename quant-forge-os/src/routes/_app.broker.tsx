@@ -260,8 +260,13 @@ function Broker() {
                   onClick={() => {
                     setBroker(b.id);
                     // Each desk keeps its own session length, so the
-                    // extended-hours default has to follow the desk.
-                    setAfterHours(inExtendedHours(b.id));
+                    // extended-hours default has to follow the desk. A MARKET
+                    // order is rejected outside regular hours, and at 05:00
+                    // IBKR is in pre-market while E*TRADE has not opened — so
+                    // a type the new desk cannot accept is moved to one it can.
+                    const ext = inExtendedHours(b.id);
+                    setAfterHours(ext);
+                    if (ext && type === "MKT") setType("LMT");
                   }}
                   className={`h-10 rounded-lg text-xs font-semibold transition inline-flex items-center justify-center gap-2 ${
                     on ? "bg-primary/15 text-primary ring-1 ring-inset ring-primary/40" : "hairline bg-surface-1 text-muted-foreground hover:bg-surface-2"

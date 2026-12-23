@@ -263,7 +263,14 @@ export function QuickTradeModal({
                   // different amounts of this stock. Closing 41 shares at one
                   // firm is not closing 10 at the other, so the size has to be
                   // re-read rather than carried across.
-                  setAfterHours(inExtendedHours(b.id));
+                  const ext = inExtendedHours(b.id);
+                  setAfterHours(ext);
+                  // A MARKET order is REJECTED outside regular hours, and the
+                  // two desks are not outside them at the same times — at
+                  // 05:00 IBKR is in pre-market and E*TRADE has not opened.
+                  // So a type that cannot work at the desk just chosen is
+                  // moved to one that can; a workable choice is left alone.
+                  if (ext && type === "MKT") setType("LMT");
                   const own = ownedByBroker ? (ownedByBroker[b.id] ?? 0) : ownedQtyProp;
                   const closes = own > 0 ? "SELL" : own < 0 ? "BUY" : null;
                   if (closes && side === closes) setQty(Math.abs(own));

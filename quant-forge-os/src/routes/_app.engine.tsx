@@ -249,6 +249,26 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
                   {tradesHere ? "trades here" : "off"}
                 </button>
               </div>
+              {/* ---- this desk's own clock ----
+                  Not the market's. From 20:00 to 07:00 IBKR is trading and
+                  E*TRADE is shut, and one shared session row said otherwise on
+                  whichever card it was wrong for. */}
+              {desk?.hours && (
+                <div className="mt-2 flex items-center gap-1.5 text-[10px]">
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold",
+                      desk.session ? "bg-bull/15 text-bull" : "bg-surface-2 text-muted-foreground",
+                    )}
+                  >
+                    <span className={cn("size-1 rounded-full", desk.session ? "bg-bull" : "bg-muted-foreground")} />
+                    {desk.session
+                      ? `open · ${DESK_SESSION_LABEL[desk.session]}`
+                      : `shut · opens ${desk.opens ?? "07:00"} ET`}
+                  </span>
+                  <span className="num text-muted-foreground">{desk.hours}</span>
+                </div>
+              )}
               {desk?.note && (
                 <div className="mt-2 flex items-start gap-1.5 text-[10px] text-muted-foreground">
                   <span className="shrink-0 mt-[3px] size-1 rounded-full bg-muted-foreground/70" />
@@ -454,6 +474,14 @@ function HowItWorks({ auto }: { auto: AutoStatus }) {
   );
 }
 
+/** What a desk's own session is called on its card. */
+const DESK_SESSION_LABEL: Record<"night" | "pre" | "rth" | "post", string> = {
+  night: "overnight",
+  pre: "pre-market",
+  rth: "regular hours",
+  post: "after-hours",
+};
+
 // ---------------------------------------------------------------------------
 // Which session is open, and which ones it may trade
 // ---------------------------------------------------------------------------
@@ -462,7 +490,12 @@ function HowItWorks({ auto }: { auto: AutoStatus }) {
 // Managing → Flatten → Done), which described a strategy that no longer runs.
 // The auto-trader is bound by one thing: whether a session is open.
 function SessionBar({ session }: { session: EngineStatus["session"] }) {
-  const cells: { id: "pre" | "rth" | "post"; label: string; on: boolean }[] = [
+  // IBKR's week, which is the longer of the two: it routes the 23x5 night
+  // session and opens pre-market at 04:00. E*TRADE trades only the middle two
+  // cells and the last three hours of pre-market — each desk's card below
+  // carries its own clock, because this one is not true for both.
+  const cells: { id: "night" | "pre" | "rth" | "post"; label: string; on: boolean }[] = [
+    { id: "night", label: "Overnight", on: session.overnight !== false },
     { id: "pre", label: "Pre-market", on: session.premarket },
     { id: "rth", label: "Regular hours", on: true },
     { id: "post", label: "After-hours", on: session.afterHours },
@@ -487,10 +520,10 @@ function SessionBar({ session }: { session: EngineStatus["session"] }) {
               : "this session is switched off"
             : session.opens
               ? `next session opens ${session.opens} ET`
-              : "next session opens 04:00 ET"}
+              : "next session opens 21:00 ET"}
         </div>
       </div>
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         {cells.map((c) => {
           const live = session.now === c.id;
           return (
@@ -505,14 +538,16 @@ function SessionBar({ session }: { session: EngineStatus["session"] }) {
               )}
             >
               <div className="font-semibold">{c.label}</div>
-              <div className="num text-[11px] opacity-80">{session.hours[c.id]} ET</div>
+              <div className="num text-[11px] opacity-80">{session.hours[c.id] ?? "21:00–04:00"} ET</div>
             </div>
           );
         })}
       </div>
       <div className="mt-2 text-[10px] text-muted-foreground">
         Outside regular hours every order goes as a marketable limit with the outside-RTH flag —
-        a market order is rejected there and a plain limit sits unfilled until the bell.
+        a market order is rejected there and a plain limit sits unfilled until the bell. This is
+        IBKR's week; E*TRADE opens at 07:00 and sits the overnight session out, so each desk
+        below shows its own hours.
       </div>
     </div>
   );
