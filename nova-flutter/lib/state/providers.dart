@@ -80,6 +80,11 @@ class ActiveDeskCtl extends StateNotifier<BrokerId> {
 
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
+    // The read is async, so the notifier can be gone by the time it lands —
+    // and StateNotifier THROWS on a write after dispose rather than ignoring
+    // it. Without this guard a provider torn down during launch takes the
+    // app with it.
+    if (!mounted) return;
     final saved = p.getString(_key);
     state = BrokerId.values.firstWhere(
       (b) => b.name == saved,
