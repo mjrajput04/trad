@@ -571,11 +571,33 @@ export async function getPositions(): Promise<Position[]> {
     if (chunk.length < 30) break;
   }
 
+  // The marks in that payload are as old as the cache above — up to a minute
+  // behind. A page refreshing every 5s then shows a frozen price and a frozen
+  // P&L while looking live, which is worse than showing nothing: it is a wrong
+  // number that the eye reads as current. So the price comes from the live
+  // snapshot feed instead, and the portfolio payload keeps the one thing it
+  // alone knows, the average cost.
+  //
+  // Equities only. IBKR quotes an option per share and reports its value and
+  // cost per contract, so recomputing an option's value from `last` would be
+  // out by the 100x multiplier. Options keep the broker's own figures.
+  const liveLast = new Map<number, number>();
+  const stkConids = raw
+    .filter((p) => p.position !== 0 && (p.assetClass ?? "STK") === "STK")
+    .map((p) => Number(p.conid))
+    .filter((id) => Number.isFinite(id) && id > 0);
+  if (stkConids.length) {
+    for (const s of await getMarketSnapshot(stkConids)) {
+      if (s.last > 0) liveLast.set(Number(s.conid), s.last);
+    }
+  }
+
   return raw
     .filter((p) => p.position !== 0)
     .map((p) => {
       const avgCost = parseIBKRNum(p.avgCost);
-      const mktPrice = parseIBKRNum(p.mktPrice);
+      const live = liveLast.get(Number(p.conid)) ?? 0;
+      const mktPrice = live > 0 ? live : parseIBKRNum(p.mktPrice);
       const isLong = p.position > 0;
       // For shorts, a falling price is a GAIN — flip the sign so % matches P&L.
       const pnlPct =
@@ -587,8 +609,14 @@ export async function getPositions(): Promise<Position[]> {
         quantity: p.position,
         entryPrice: avgCost,
         currentPrice: mktPrice,
-        marketValue: parseIBKRNum(p.mktValue),
-        pnl: parseIBKRNum(p.unrealizedPnl),
+        // Value and P&L follow the price they were computed from. Taking the
+        // price live and leaving these two cached is how a page ends up
+        // claiming a $5.11 mark and the P&L of a $5.38 one.
+        marketValue: live > 0 ? live * p.position : parseIBKRNum(p.mktValue),
+        pnl:
+          live > 0 && avgCost > 0
+            ? (live - avgCost) * p.position
+            : parseIBKRNum(p.unrealizedPnl),
         pnlPct,
         side: isLong ? ("LONG" as const) : ("SHORT" as const),
         sector: p.sector ?? "",
