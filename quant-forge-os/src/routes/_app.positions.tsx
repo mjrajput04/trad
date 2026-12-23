@@ -18,6 +18,7 @@ import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
 import { toast } from "sonner";
 import { brokerInfo, BROKERS } from "@/lib/broker";
+import { useLivePrices, repriced } from "@/hooks/use-live-prices";
 
 export const Route = createFileRoute("/_app/positions")({
   head: () => ({ meta: [{ title: "Positions · NOVA" }] }),
@@ -38,7 +39,18 @@ function Positions() {
     refetchInterval: 5_000,
   });
 
-  const positions = data?.rows ?? [];
+  // The brokers' own marks are cached — IBKR's portfolio payload for up to a
+  // minute, and in pre/post hours a thin book leaves an old print standing as
+  // "last" at both desks. That is how this page came to show NUAI at $5.11 and
+  // -$1,547 while the Alerts page, nine seconds later, had $5.35 and -$184.
+  // Both pages now price a holding the same way, so the two can never
+  // contradict each other again.
+  const held = data?.rows ?? [];
+  const { livePrice } = useLivePrices(
+    [...new Set(held.filter((p) => p.quantity !== 0).map((p) => p.symbol))],
+    "positions",
+  );
+  const positions = held.map((p) => repriced(p, livePrice(p.symbol)));
   const down = failures(data?.results ?? []);
 
   const refresh = () => {
