@@ -165,7 +165,11 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
   // morning's. Shown plain it reads as names the auto-trader has found and is
   // refusing to buy — the opposite of the truth, which is that it has not
   // looked yet today because the market has not opened.
-  const scanStale = !!auto.lastScan?.key && auto.lastScan.key !== st.day.key;
+  // No key at all means a scan written before the engine stamped them, which
+  // is by definition not today's — the first version of this test asked for a
+  // key before comparing it, so the very list that prompted the check sailed
+  // straight through as fresh.
+  const scanStale = !!auto.lastScan && auto.lastScan.key !== st.day.key;
 
   return (
     <div className="p-4 md:p-6 space-y-5">
