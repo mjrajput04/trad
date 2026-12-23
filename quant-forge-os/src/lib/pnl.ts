@@ -17,7 +17,15 @@ export const dayLabel = (t: number): string =>
 
 export interface SymbolPnl {
   symbol: string;
+  /**
+   * What closing made AFTER costs — the figure a broker calls realized. See
+   * the note in computeRealized: this is `gross` less `costs`.
+   */
   realized: number;
+  /** Price differences alone, before any commission or fee. */
+  gross: number;
+  /** Commissions and fees charged against the quantity that closed, both ways. */
+  costs: number;
   qtyClosed: number;
   trips: number;
   wins: number;
@@ -36,8 +44,22 @@ export interface Realized {
   daily: Array<{ label: string; pnl: number }>;
   wins: number;
   losses: number;
+  /** Realized after costs, per US/Eastern day (YYYY-MM-DD). */
   byDayKey: Map<string, number>;
+  /** The same days before costs. */
+  grossByDayKey: Map<string, number>;
+  /** Realized after costs. Always `gross - costs`. */
   total: number;
+  /** Realized before costs. */
+  gross: number;
+  /** Commissions and fees charged against closed quantity. */
+  costs: number;
+  /**
+   * Costs paid on fills whose quantity is still open. They are not in `costs`
+   * and not in `total`: they sit in the cost of the open position, exactly as
+   * at the broker, and are charged when it closes.
+   */
+  openCosts: number;
   /**
    * Where the walk thinks each symbol ended up, including symbols that closed
    * flat and so carry no trips. Compare it against the broker's own positions:
@@ -53,11 +75,63 @@ export interface Realized {
   leftovers: Map<string, number>;
 }
 
+/** Which way a fill moves the position: +1 for a buy, -1 for a sale. */
+const dirOf = (f: Trade): 1 | -1 => (f.side === "BUY" ? 1 : -1);
+
+/**
+ * One symbol's fills in the order they are walked: oldest first.
+ *
+ * Time alone does not settle that. IBKR stamps an execution to the second and
+ * does not list them in time order, so fills can share an instant, and the
+ * answer must not hang on which of them the broker happened to list first —
+ * this page asks again every fifteen seconds.
+ *
+ * Fills on ONE side can go in any order; the total is the same. A sale and a
+ * purchase in the same second cannot. On 23 Dec 2026 this account sold 213 MP
+ * at 43.60, bought at 43.42, and bought 212 back at 43.65 ten seconds later.
+ * Had both carried one second, walking the purchase first would have averaged
+ * it into the shares being sold: +13.90 on that sale instead of +38.34. The
+ * difference is not lost, it waits in the cost of the new shares, but the day
+ * reads $24 short.
+ *
+ * So inside one instant, whatever takes the open position down goes first —
+ * out, then back in, as on that morning — and beyond that by execution id, so
+ * that the same fills are walked the same way on every load.
+ */
+export function inWalkOrder(fills: Trade[]): Trade[] {
+  const sorted = [...fills].sort(
+    (a, b) => a.time - b.time || (a.executionId < b.executionId ? -1 : a.executionId > b.executionId ? 1 : 0),
+  );
+  const out: Trade[] = [];
+  let qty = 0;
+  for (let i = 0; i < sorted.length; ) {
+    let j = i + 1;
+    while (j < sorted.length && sorted[j].time === sorted[i].time) j++;
+    const group = sorted.slice(i, j);
+    const held = Math.sign(qty);
+    const ordered =
+      held === 0 || group.length === 1
+        ? group
+        : [...group.filter((f) => dirOf(f) !== held), ...group.filter((f) => dirOf(f) === held)];
+    for (const f of ordered) {
+      out.push(f);
+      qty += dirOf(f) * f.quantity;
+    }
+    i = j;
+  }
+  return out;
+}
+
 /**
  * Round-trip matcher over the raw executions. Only quantity that was BOTH
- * opened and closed inside the data given counts — no guessed cost basis. Each
- * closing fill becomes one "trip" with its realized P&L, attributed to the day
- * it closed.
+ * opened and closed inside the data given counts — no guessed cost basis. What
+ * each closing fill made is attributed to the day it closed; closing fills
+ * that belong together are counted as one "trip" (see below).
+ *
+ * ONE DESK AT A TIME. The fills handed in must all come from the same account
+ * at the same broker: the same ticker can be open at IBKR and at E*TRADE at
+ * once, and walking the two books as one pairs a sale at one firm with a
+ * purchase at the other and reports a profit neither account made.
  */
 export function computeRealized(trades: Trade[]): Realized {
   const bySym = new Map<string, Trade[]>();
@@ -69,12 +143,13 @@ export function computeRealized(trades: Trade[]): Realized {
 
   const symbols: SymbolPnl[] = [];
   const leftovers = new Map<string, number>();
-  const byDay = new Map<string, { t: number; pnl: number }>();
+  const byDay = new Map<string, { t: number; pnl: number; gross: number }>();
   let wins = 0;
   let losses = 0;
+  let openCosts = 0;
 
-  for (const [symbol, fills] of bySym) {
-    fills.sort((a, b) => a.time - b.time);
+  for (const [symbol, unordered] of bySym) {
+    const fills = inWalkOrder(unordered);
     // Realized against the position's AVERAGE cost — the way IBKR reports it.
     //
     // This used to match fills first-in-first-out. Over a whole round trip FIFO
@@ -92,23 +167,77 @@ export function computeRealized(trades: Trade[]): Realized {
     // loss on the 4th, and left today reading +1,339 beside a broker screen
     // saying +780. Same money, wrong day — so follow the broker.
     //
-    // qty is signed: + long, - short. avg is the cost of whatever is open.
+    // AFTER COSTS, for the same reason. A broker's realized figure is what the
+    // trade made once it has been paid for: the commission on the way in is
+    // part of what the position cost, and the commission and fees on the way
+    // out come off what it sold for. This page left them out, and so read
+    // above the broker on every single trade. 23 Dec 2026, IBKR, three names
+    // bought and sold the same morning:
+    //
+    //            price differences     IBKR's own realized     costs
+    //   PANW          +200.88               +198.47             2.41
+    //   MP            +126.54               +121.85             4.69
+    //   USAR           +32.46                +16.53            15.93
+    //   total         +359.88               +336.85            23.03
+    //
+    // (USAR was 1,573 shares at half a cent a share each way: the commission
+    // was half of what the trade made.) Carried the way IBKR carries it, the
+    // figures below come out at IBKR's to the cent. E*TRADE charges no
+    // commission on stocks, but takes the regulatory fees out of every sale;
+    // the same rule covers those.
+    //
+    // qty is signed: + long, - short. avg is the cost of whatever is open,
+    // on price alone; feeOpen is what was paid in costs to open it.
     let qty = 0;
     let avg = 0;
-    const s: SymbolPnl = { symbol, realized: 0, qtyClosed: 0, trips: 0, wins: 0, losses: 0, leftover: 0 };
+    let feeOpen = 0;
+    const s: SymbolPnl = { symbol, realized: 0, gross: 0, costs: 0, qtyClosed: 0, trips: 0, wins: 0, losses: 0, leftover: 0 };
+
+    // A trip is one closing ORDER, not one closing row. IBKR reports a row per
+    // execution and fills an order in pieces: the 40 PANW sold on 23 Dec 2026
+    // came back as 36 and 4 in the same second, and two more of that morning's
+    // five sales were split the same way. Counted per row, that week read nine
+    // trips; it was six sales. So closing fills on one side at one instant are
+    // gathered into a single trip and judged on what they made together.
+    // (IBKR's instants are whole seconds. E*TRADE's rows are whole orders
+    // already, timed to the millisecond. The money is not touched by this,
+    // only the count of trips and of wins.)
+    let tripKey = "";
+    let tripNet = 0;
+    const countTrip = (net: number) => {
+      s.trips += 1;
+      // Counted on what the trade made after it was paid for: a scratch that
+      // cost two dollars in commission is a losing trade.
+      if (net >= 0) {
+        s.wins += 1;
+        wins += 1;
+      } else {
+        s.losses += 1;
+        losses += 1;
+      }
+    };
 
     for (const f of fills) {
       const dir = f.side === "BUY" ? 1 : -1;
       const n = f.quantity;
-      let fillPnl = 0;
+      const fee = Math.abs(Number(f.commission) || 0);
+      let gross = 0;
+      let cost = 0;
       let closed = 0;
 
       if (qty !== 0 && Math.sign(qty) !== dir) {
         closed = Math.min(n, Math.abs(qty));
         // A long closed by a sell earns (sell - avg); a short covered by a buy
         // earns (avg - buy). The sign of the position does both at once.
-        fillPnl = (f.price - avg) * closed * Math.sign(qty);
-        s.realized += fillPnl;
+        gross = (f.price - avg) * closed * Math.sign(qty);
+        // The share of the opening costs that belongs to what just closed,
+        // plus this fill's own cost for the part of it that did the closing.
+        const opened = feeOpen * (closed / Math.abs(qty));
+        feeOpen -= opened;
+        cost = opened + fee * (closed / n);
+        s.gross += gross;
+        s.costs += cost;
+        s.realized += gross - cost;
         s.qtyClosed += closed;
       }
 
@@ -119,33 +248,40 @@ export function computeRealized(trades: Trade[]): Realized {
       if (closed === 0) {
         // Adding to the position (or starting one): blend this fill in.
         avg = held + n > 0 ? (avg * held + f.price * n) / (held + n) : f.price;
+        feeOpen += fee;
       } else if (opening > 0) {
-        // The position flipped; what is left over is a new one at this price.
+        // The position flipped; what is left over is a new one at this price,
+        // and it carries the rest of this fill's cost.
         avg = f.price;
+        feeOpen = fee * (opening / n);
       } else if (qty === 0) {
         avg = 0;
+        feeOpen = 0;
       }
       // A partial close leaves `avg` alone — that is the whole point.
 
       if (closed > 0) {
-        s.trips += 1;
-        if (fillPnl >= 0) {
-          s.wins += 1;
-          wins += 1;
-        } else {
-          s.losses += 1;
-          losses += 1;
+        const net = gross - cost;
+        const key = `${f.time}:${f.side}`;
+        if (key !== tripKey) {
+          if (tripKey) countTrip(tripNet);
+          tripKey = key;
+          tripNet = 0;
         }
+        tripNet += net;
         const k = dayKey(f.time);
-        const cur = byDay.get(k) ?? { t: f.time, pnl: 0 };
-        cur.pnl += fillPnl;
+        const cur = byDay.get(k) ?? { t: f.time, pnl: 0, gross: 0 };
+        cur.pnl += net;
+        cur.gross += gross;
         byDay.set(k, cur);
       }
     }
+    if (tripKey) countTrip(tripNet);
     // Every symbol, not just the ones with trips: a symbol that only ever
     // opened still has to agree with the broker.
     s.leftover = qty;
     leftovers.set(symbol, qty);
+    openCosts += feeOpen;
     if (s.trips > 0) symbols.push(s);
   }
 
@@ -155,6 +291,9 @@ export function computeRealized(trades: Trade[]): Realized {
   symbols.sort((a, b) => b.realized - a.realized);
   // realized P&L per calendar day, keyed by YYYY-MM-DD (for "today" views)
   const byDayKey = new Map([...byDay.entries()].map(([k, v]) => [k, v.pnl]));
+  const grossByDayKey = new Map([...byDay.entries()].map(([k, v]) => [k, v.gross]));
+  const gross = symbols.reduce((a, s) => a + s.gross, 0);
+  const costs = symbols.reduce((a, s) => a + s.costs, 0);
 
   return {
     symbols,
@@ -162,7 +301,11 @@ export function computeRealized(trades: Trade[]): Realized {
     wins,
     losses,
     byDayKey,
+    grossByDayKey,
     leftovers,
-    total: symbols.reduce((a, s) => a + s.realized, 0),
+    total: gross - costs,
+    gross,
+    costs,
+    openCosts,
   };
 }

@@ -3,11 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, BarChart3, Loader2, Trophy, TrendingDown } from "lucide-react";
 import { Bar, BarChart, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { Position, Trade } from "@/lib/api/broker";
-import { getAccountSummary as getIbkrSummary } from "@/lib/api/ibkr";
+import { getRealizedToday as getIbkrRealizedToday } from "@/lib/api/ibkr";
 import { getBrokerHistoryLive, getBrokerPositions, type BrokerHistory } from "@/lib/trade-store";
 import { computeRealized, dayKey, dayLabel } from "@/lib/pnl";
 import { fmtMoney } from "@/lib/market-data";
 import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
+import { etClock } from "@/lib/session";
 import { BrokerBadge } from "@/components/BrokerBadge";
 
 export const Route = createFileRoute("/_app/analysis")({
@@ -35,13 +36,30 @@ interface Desk {
 }
 
 async function loadDesk(broker: BrokerId): Promise<Desk> {
-  const [history, positions, summary] = await Promise.all([
+  const [history, positions, ownRealized] = await Promise.all([
     getBrokerHistoryLive(broker),
     getBrokerPositions(broker),
-    broker === "ibkr" ? getIbkrSummary().catch(() => null) : Promise.resolve(null),
+    // IBKR's own figure, to stand beside ours. E*TRADE's API publishes none.
+    broker === "ibkr" ? getIbkrRealizedToday().catch(() => null) : Promise.resolve(null),
   ]);
-  return { broker, history, positions, ownRealized: summary ? summary.realizedPnl : null };
+  return { broker, history, positions, ownRealized };
 }
+
+/** One desk's realized figures, kept apart so a total can always be taken to pieces. */
+interface DeskFigures {
+  broker: BrokerId;
+  /** After costs, over everything the history holds. */
+  total: number;
+  /** After costs, today (US/Eastern). */
+  today: number;
+  /** When this desk's history starts, for the label. */
+  firstMs: number | null;
+  /** What the broker itself says it realized today, where it says. */
+  own: number | null;
+}
+
+const shortDate = (ms: number) =>
+  new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "America/New_York" });
 
 type DeskTrade = Trade & { broker: BrokerId };
 type DeskPosition = Position & { broker: BrokerId };
@@ -65,21 +83,44 @@ function Analysis() {
     queryFn: () => Promise.all(DESKS.map(loadDesk)),
     refetchInterval: 15_000, // provisional fills make fresh trades visible in seconds
   });
-  const deskRealized: Array<{ broker: BrokerId; realized: number }> = [];
+  const todayKey = dayKey(Date.now());
+  // A broker's own figure for "today" is set beside ours only while the two
+  // can mean the same day. Ours is the New York calendar day. IBKR dates a
+  // fill made after 8 PM New York to the NEXT day — its night session opens
+  // the following trading day — and the hour at which its daily figure starts
+  // over has not been observed. So from 8 PM until midnight New York the
+  // figure is left off, rather than set against a day it may have left.
+  const ownComparable = etClock().mins < 20 * 60;
+  const figures: DeskFigures[] = [];
 
   // Each broker is walked on its own: a buy at one firm and a sell at the other
   // are two open positions, not a round trip. Only the results are added up.
+  //
+  // Every realized figure below is AFTER commissions and fees — what the trade
+  // made once it was paid for, which is the number each broker shows. `gross`
+  // and `costs` are kept beside it so the page can say how it got there.
   const bySymbol = new Map<string, SymbolRow>();
   const dayTotals = new Map<string, number>();
   const dayStamp = new Map<string, number>();
   const mismatched: string[] = [];
   let wins = 0;
   let losses = 0;
+  let realizedGross = 0;
+  let realizedCosts = 0;
   for (const d of desks) {
     const r = computeRealized(d.history.trades);
     wins += r.wins;
     losses += r.losses;
-    deskRealized.push({ broker: d.broker, realized: r.total });
+    realizedGross += r.gross;
+    realizedCosts += r.costs;
+    const firstMs = d.history.trades.reduce((a, t) => (t.time > 0 && t.time < a ? t.time : a), Infinity);
+    figures.push({
+      broker: d.broker,
+      total: r.total,
+      today: r.byDayKey.get(todayKey) ?? 0,
+      firstMs: Number.isFinite(firstMs) ? firstMs : null,
+      own: brokerInfo(d.broker).reportsRealizedPnl && ownComparable ? d.ownRealized : null,
+    });
     for (const s of r.symbols) {
       const cur = bySymbol.get(s.symbol) ?? { symbol: s.symbol, realized: 0, qtyClosed: 0, trips: 0, wins: 0, losses: 0, desks: [] };
       cur.realized += s.realized;
@@ -125,17 +166,25 @@ function Analysis() {
 
   // A desk that could not be read contributes nothing, which makes any total a
   // guess. Name it rather than let a one-broker number pass for both.
+  //
+  // Which side failed matters, because what is left is different: with no
+  // session the saved history is all there is; with no saved history the
+  // broker's own window is (a week at IBKR, two years at E*TRADE).
   const missing = desks.flatMap((d) => {
     const h = d.history;
-    if (!h.liveOk || !h.archiveOk) return [`${short(d.broker)} — ${h.error ?? (h.liveOk ? "archive unavailable" : "no session")}`];
-    if (d.positions === null) return [`${short(d.broker)} — open positions could not be read`];
+    if (!h.liveOk)
+      return [`${short(d.broker)} — ${h.error ?? "no session"}. Its saved history is still counted, but today's fills and open positions are not. Reconnect it and this page adds them in.`];
+    if (!h.archiveOk)
+      return [`${short(d.broker)} — its saved history could not be read (${h.error ?? "archive unavailable"}). What ${short(d.broker)} itself still reports is counted; anything older than that is not.`];
+    if (d.positions === null) return [`${short(d.broker)} — open positions could not be read.`];
     return [];
   });
 
   const trades: DeskTrade[] = desks.flatMap((d) => d.history.trades.map((t) => ({ ...t, broker: d.broker })));
   const positions: DeskPosition[] = desks.flatMap((d) => (d.positions ?? []).map((p) => ({ ...p, broker: d.broker })));
-  const ownRealized = desks.filter((d) => d.ownRealized !== null && brokerInfo(d.broker).reportsRealizedPnl);
 
+  // Everything paid on every fill, open positions included — so this is not
+  // the same figure as `realizedCosts`, which is only what closed quantity cost.
   const commissions = trades.reduce((a, t) => a + Math.abs(t.commission || 0), 0);
   const unrealized = positions.reduce((a, p) => a + (p.pnl || 0), 0);
   const trips = wins + losses;
@@ -144,12 +193,15 @@ function Analysis() {
   const worst = symbols.length > 1 ? symbols[symbols.length - 1] : null;
 
   // ---- Today only ----
-  const todayKey = dayKey(Date.now());
   const todayTrades = trades.filter((t) => dayKey(t.time) === todayKey).sort((a, b) => b.time - a.time);
   const todayBuys = todayTrades.filter((t) => t.side === "BUY").length;
   const todayCommission = todayTrades.reduce((a, t) => a + Math.abs(t.commission || 0), 0);
   const todayGross = todayTrades.reduce((a, t) => a + Math.abs(t.netAmount || t.price * t.quantity), 0);
   const todayRealized = dayTotals.get(todayKey) ?? 0;
+  // Fills known from the order list alone (see provisionalFills): the trade is
+  // real, but its commission has not arrived, so the day reads a little high.
+  const isPending = (t: Trade) => t.orderRef === "provisional";
+  const todayPending = todayTrades.filter(isPending).length;
 
   const maxAbsSym = Math.max(1, ...symbols.map((s) => Math.abs(s.realized)));
   const maxAbsPos = Math.max(1, ...positions.map((p) => Math.abs(p.pnl || 0)));
@@ -186,10 +238,7 @@ function Analysis() {
           <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
           <div className="text-[11.5px] leading-snug">
             <span className="font-semibold">Not everything could be read.</span>{" "}
-            <span className="text-muted-foreground">
-              {missing.join("; ")}. What that broker holds in the archive is still counted, but its
-              live fills and open positions are not. Reconnect it and this page adds them in.
-            </span>
+            <span className="text-muted-foreground">{missing.join(" ")}</span>
           </div>
         </div>
       )}
@@ -203,15 +252,27 @@ function Analysis() {
             {many ? `, ${deskNames} together.` : ` at ${deskNames}.`}
           </p>
         </div>
-        {/* Per-desk realized, so the combined figures can always be taken apart. */}
-        {many && deskRealized.length > 0 && (
-          <div className="flex items-center gap-2">
-            {deskRealized.map((d) => (
-              <div key={d.broker} className="rounded-xl glass px-3 py-2.5">
+        {/* Per-desk realized, so the combined figures can always be taken apart:
+            today, the whole history, and — where the broker publishes one —
+            its own figure for today, to check ours against. */}
+        {figures.length > 0 && (
+          <div className="flex flex-wrap items-stretch gap-2 w-full sm:w-auto">
+            {figures.map((d) => (
+              <div key={d.broker} className="flex-1 sm:flex-none rounded-xl glass px-3 py-2.5">
                 <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-muted-foreground">
-                  <BrokerBadge broker={d.broker} /> realized
+                  <BrokerBadge broker={d.broker} /> realized today
                 </div>
-                <div className={`text-sm font-semibold num ${d.realized >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.realized)}</div>
+                <div className={`text-sm font-semibold num ${d.today >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.today)}</div>
+                <div className="text-[10px] text-muted-foreground mt-0.5">
+                  {d.firstMs !== null ? `since ${shortDate(d.firstMs)}` : "to date"}{" "}
+                  <span className={`num font-semibold whitespace-nowrap ${d.total >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.total)}</span>
+                </div>
+                {d.own !== null && (
+                  <div className="text-[10px] text-muted-foreground">
+                    {short(d.broker)}'s own figure{" "}
+                    <span className="num font-semibold text-foreground whitespace-nowrap">{signed(d.own)}</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -228,10 +289,22 @@ function Analysis() {
         </div>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
           <Tile label="Trades today" value={String(todayTrades.length)} tone="muted" sub={`${todayBuys} buys · ${todayTrades.length - todayBuys} sells`} />
-          <Tile label="Realized P&L today" value={signed(todayRealized)} tone={todayRealized >= 0 ? "bull" : "bear"} sub="closed round-trips" />
-          <Tile label="Commissions today" value={`$${fmtMoney(todayCommission)}`} tone="muted" sub={`deducted by ${deskNames}`} />
+          <Tile
+            label="Realized P&L today"
+            value={signed(todayRealized)}
+            tone={todayRealized >= 0 ? "bull" : "bear"}
+            sub={many ? `${figures.map((d) => `${short(d.broker)} ${signed(d.today)}`).join(" · ")} · after costs` : "closed round-trips, after costs"}
+          />
+          <Tile label="Commissions & fees today" value={`$${fmtMoney(todayCommission)}`} tone="muted" sub={`deducted by ${deskNames}`} />
           <Tile label="Gross traded today" value={`$${fmtMoney(todayGross, 0)}`} tone="muted" sub="buy + sell value" />
         </div>
+        {todayPending > 0 && (
+          <p className="text-[11px] text-muted-foreground -mt-1 mb-3">
+            {todayPending === 1 ? "One of today's fills is" : `${todayPending} of today's fills are`} known from the order
+            list only — the broker has not reported {todayPending === 1 ? "its" : "their"} commission yet, so today's
+            realized reads a little high until it does, usually within a few minutes.
+          </p>
+        )}
         {todayTrades.length === 0 ? (
           <div className="text-center text-xs text-muted-foreground py-3">No executions yet today.</div>
         ) : (
@@ -257,7 +330,7 @@ function Analysis() {
                   </div>
                   <div className="col-span-2 text-right num">{t.quantity}</div>
                   <div className="col-span-2 text-right num whitespace-nowrap">${fmtMoney(t.price)}</div>
-                  <div className="col-span-1 text-right num text-warn whitespace-nowrap">${fmtMoney(Math.abs(t.commission || 0))}</div>
+                  <div className="col-span-1 text-right num text-warn whitespace-nowrap">{isPending(t) ? "…" : `$${fmtMoney(Math.abs(t.commission || 0))}`}</div>
                   <div className="col-span-2 text-right num text-muted-foreground whitespace-nowrap">${fmtMoney(Math.abs(t.netAmount || t.price * t.quantity), 0)}</div>
                 </div>
               ))}
@@ -268,10 +341,10 @@ function Analysis() {
 
       {/* ---- Stat tiles (all-time archive) ---- */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Tile label={`Realized P&L (${sinceLabel})`} value={signed(realizedTotal)} tone={realizedTotal >= 0 ? "bull" : "bear"} sub={`${trips} trips · net ${signed(realizedTotal - commissions)} after comm.`} />
+        <Tile label={`Realized P&L (${sinceLabel})`} value={signed(realizedTotal)} tone={realizedTotal >= 0 ? "bull" : "bear"} sub={`${trips} trips · ${signed(realizedGross)} before $${fmtMoney(realizedCosts)} of costs`} />
         <Tile label="Unrealized P&L (open)" value={signed(unrealized)} tone={unrealized >= 0 ? "bull" : "bear"} sub={`${positions.length} open position${positions.length === 1 ? "" : "s"}`} />
         <Tile label="Win rate" value={winRate != null ? `${winRate.toFixed(0)}%` : "—"} tone={winRate != null && winRate >= 50 ? "bull" : "muted"} sub={trips > 0 ? `${wins}W · ${losses}L` : "no closed trades yet"} />
-        <Tile label={`Commissions (${sinceLabel})`} value={`$${fmtMoney(commissions)}`} tone="muted" sub={`deducted by ${deskNames}`} />
+        <Tile label={`Commissions & fees (${sinceLabel})`} value={`$${fmtMoney(commissions)}`} tone="muted" sub={`deducted by ${deskNames}, on every fill`} />
       </div>
 
       {isLoading ? (
@@ -291,7 +364,7 @@ function Analysis() {
                 <div className="rounded-2xl glass p-4 flex items-center gap-3">
                   <div className="h-9 w-9 rounded-lg bg-bull/15 grid place-items-center"><Trophy className="h-4 w-4 text-bull" /></div>
                   <div>
-                    <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Best trade ({sinceLabel})</div>
+                    <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Best stock ({sinceLabel})</div>
                     <div className="text-sm font-semibold">{best.symbol} <span className="num text-bull">{signed(best.realized)}</span></div>
                   </div>
                 </div>
@@ -300,7 +373,7 @@ function Analysis() {
                 <div className="rounded-2xl glass p-4 flex items-center gap-3">
                   <div className="h-9 w-9 rounded-lg bg-bear/15 grid place-items-center"><TrendingDown className="h-4 w-4 text-bear" /></div>
                   <div>
-                    <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Worst trade ({sinceLabel})</div>
+                    <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Worst stock ({sinceLabel})</div>
                     <div className="text-sm font-semibold">{worst.symbol} <span className="num text-bear">{signed(worst.realized)}</span></div>
                   </div>
                 </div>
@@ -312,7 +385,7 @@ function Analysis() {
           {daily.length > 0 && (
             <div className="rounded-2xl glass p-5">
               <div className="text-sm font-semibold mb-1">Daily Realized P&L</div>
-              <p className="text-[11px] text-muted-foreground mb-3">Green above the line = profitable day, red below = losing day.</p>
+              <p className="text-[11px] text-muted-foreground mb-3">Green above the line = profitable day, red below = losing day. Each day is after commissions and fees.</p>
               <div className="h-[220px]">
                 <ResponsiveContainer>
                   <BarChart data={daily} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
@@ -338,7 +411,7 @@ function Analysis() {
           {/* ---- Realized P&L per symbol ---- */}
           <div className="rounded-2xl glass p-5">
             <div className="text-sm font-semibold mb-1">Realized P&L by Stock</div>
-            <p className="text-[11px] text-muted-foreground mb-3">Only round-trips (buy AND sell inside the window) are counted — no guessed numbers.</p>
+            <p className="text-[11px] text-muted-foreground mb-3">Only round-trips (buy AND sell inside the history) are counted — no guessed numbers. Each figure is after commissions and fees.</p>
             {symbols.length === 0 ? (
               <div className="py-8 text-center text-muted-foreground text-sm">No closed round-trips yet.</div>
             ) : (
@@ -393,14 +466,12 @@ function Analysis() {
             )}
           </div>
 
-          {/* ---- The broker's own number, for reference ---- */}
+          {/* ---- How the realized figures are made ---- */}
           <p className="text-[11px] text-muted-foreground">
-            {ownRealized.map((d) => (
-              <span key={d.broker}>
-                {short(d.broker)} account realized P&L (today, their number): <span className={`num ${(d.ownRealized ?? 0) >= 0 ? "text-bull" : "text-bear"}`}>{signed(d.ownRealized ?? 0)}</span>.{" "}
-              </span>
-            ))}
-            Positions opened before the 7-day window can't be matched to a cost basis here and are excluded from the round-trip numbers.
+            Realized is what a trade made after its commissions and fees, matched against the position's average
+            cost — the way each broker reports it — and each broker is worked out on its own. Quantity opened
+            before the history here begins has no cost basis and is left out of the round-trip numbers rather
+            than guessed.
           </p>
         </>
       )}

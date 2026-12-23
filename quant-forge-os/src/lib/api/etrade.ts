@@ -21,6 +21,7 @@
 
 import { supabase } from "@/integrations/supabase/client";
 import { isRuntimeTradingAllowed, TRADING_DISABLED_MESSAGE } from "@/lib/trade-guard";
+import { feesForFilled } from "@/lib/trade-merge";
 
 const PROXY: string = (import.meta.env.VITE_BROKER_API_URL ?? "").replace(/\/$/, "");
 
@@ -549,7 +550,12 @@ export async function getOrders() {
   // At 104 orders this account lost the four that opened an NVDA short, and
   // every later NVDA fill was matched against a long 200 that never existed —
   // $983 of invented loss, a +$803 day shown as -$180.
-  const raw = await api<any[]>(`/api/accounts/${await requireAccount()}/orders?count=1000`);
+  return readOrders(await requireAccount(), "count=1000");
+}
+
+/** One read of the order book, in the shape the rest of the app uses. */
+async function readOrders(account: string, query: string) {
+  const raw = await api<any[]>(`/api/accounts/${account}/orders?${query}`);
   return (raw ?? []).map((o) => {
     const sym = String(o.symbol ?? "").toUpperCase();
     const isOption = o.securityType === "OPTN";
@@ -578,7 +584,10 @@ export async function getOrders() {
       // and nothing on the page distinguished them, which is the very thing that
       // went wrong when one was refused.
       session: String(o.marketSession ?? ""),
-      fees: num(o.estimatedFees) || num(o.estimatedCommission),
+      // Both, added: a stock sale carries fees and no commission, and an order
+      // that carried both would have lost one of them to an "or". For the
+      // whole order as placed — see feesForFilled for what a part fill owes.
+      fees: num(o.estimatedFees) + num(o.estimatedCommission),
       type: String(o.priceType ?? ""),
       quantity: num(o.quantity),
       filled: num(o.filledQuantity),
@@ -974,6 +983,71 @@ function derivedFee(quantity: number, price: number, netAmount: number): number 
   return Math.round(fee * 100) / 100;
 }
 
+// ---------------------------------------------------------------------------
+// The order book, as far back as E*TRADE keeps it
+// ---------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
+/** Asked without dates, the order book reaches back about this far and no further. */
+const RECENT_BOOK_DAYS = 25;
+/** "History is available for two years." One day inside it, to be safe at the edge. */
+const BOOK_DAYS_MAX = 729;
+/** The proxy pages a hundred at a time and stops at twenty-five pages. */
+const BOOK_COUNT_MAX = 2500;
+/** How often the old part of the book is read again. */
+const BOOK_REFRESH_MS = 10 * 60_000;
+
+/** MMDDYYYY in New York, which is the form and the calendar E*TRADE's dates use. */
+function bookDate(ms: number): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${part("month")}${part("day")}${part("year")}`;
+}
+
+type BookOrder = Awaited<ReturnType<typeof readOrders>>[number];
+let wholeBook: { at: number; account: string; orders: BookOrder[] } | null = null;
+
+/**
+ * Every order E*TRADE still has, for building history.
+ *
+ * getOrders() asks without a date range, and E*TRADE then answers with about
+ * the last thirty days and says nothing about the rest. On 23 Dec 2026 that
+ * was 148 orders, from 23 Nov on. Given `fromDate` and `toDate` the same
+ * account answers with 212, from 17 Nov on — identical on the 148 they share.
+ *
+ * The 64 orders it left out were not old news. Realized P&L is a walk through
+ * every fill in order, and those were the first three days this account
+ * traded: 38 fills that between them made +3,211.87. Without them the walk
+ * comes to −5,520.03 where the whole book says −2,308.16 — and each day
+ * another day's worth of the oldest orders drops out of the answer, so an
+ * "all-time" figure built on it moves on days when nothing was traded. Every
+ * symbol still closes flat either way, which is why the check against open
+ * positions has nothing to object to.
+ *
+ * The old part of the book does not change, so it is read in full only every
+ * ten minutes; in between, the recent orders are read fresh and laid over it.
+ * (An order resting for more than a month that fills today is therefore picked
+ * up within ten minutes rather than at once.)
+ */
+async function ordersForHistory(): Promise<BookOrder[]> {
+  const account = await requireAccount();
+  const now = Date.now();
+  if (!wholeBook || wholeBook.account !== account || now - wholeBook.at > BOOK_REFRESH_MS) {
+    const range = `fromDate=${bookDate(now - BOOK_DAYS_MAX * DAY_MS)}&toDate=${bookDate(now + DAY_MS)}`;
+    const orders = await readOrders(account, `count=${BOOK_COUNT_MAX}&${range}`);
+    wholeBook = { at: now, account, orders };
+    return orders;
+  }
+  const recent = await readOrders(account, "count=1000");
+  const fresh = new Set(recent.map((o) => o.orderId));
+  return [...recent, ...wholeBook.orders.filter((o) => !fresh.has(o.orderId))];
+}
+
 /**
  * Executed trades.
  *
@@ -993,7 +1067,7 @@ function derivedFee(quantity: number, price: number, netAmount: number): number 
  * difference being exactly the $7.25 of regulatory fees on $345k of sales.
  */
 export async function getTrades(days = 6): Promise<Trade[]> {
-  const orders = await getOrders();
+  const orders = days > RECENT_BOOK_DAYS ? await ordersForHistory() : await getOrders();
   const cutoff = Date.now() - days * 86_400_000;
 
   return orders
@@ -1015,8 +1089,9 @@ export async function getTrades(days = 6): Promise<Trade[]> {
       // column read $14.09 against $28.05 of fees the cash actually paid.
       // E*TRADE charges no commission on US stocks — this is the sell-side
       // regulatory fee — and summed across the whole history it comes to
-      // $28.01, four cents off what the account lost to it.
-      commission: o.fees,
+      // $28.01, four cents off what the account lost to it. The order carries
+      // the fee for everything it asked for; a part fill owes only its share.
+      commission: feesForFilled(o.fees, o.filled, o.quantity),
       netAmount: o.avgPrice * o.filled,
       orderRef: String(o.orderId),
     }))

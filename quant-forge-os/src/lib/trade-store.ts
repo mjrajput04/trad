@@ -5,6 +5,7 @@
 
 import { supabase } from "@/integrations/supabase/client";
 import { activeBroker, BROKERS, type BrokerId } from "./broker";
+import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "./trade-merge";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
 import { getTrades, type Trade } from "./api/broker";
@@ -12,7 +13,7 @@ import { getTrades, type Trade } from "./api/broker";
 /**
  * Ask each broker for everything it has, and let the broker layer clamp to
  * what its own source can reach — IBKR stops at a week, E*TRADE's order book
- * goes back to the first trade.
+ * goes back two years.
  *
  * This used to ask for 7 days flat, on the assumption that the archive held
  * the rest. Where the archive does not exist, that assumption quietly deletes
@@ -21,8 +22,12 @@ import { getTrades, type Trade } from "./api/broker";
  * an actual +8,974.29. Not an error, not a gap on the page — just $3,211.87
  * less than the truth, with every symbol still closing flat so even the
  * leftover check had nothing to object to.
+ *
+ * (Asking for more days was half of that fix. The other half is in etrade.ts:
+ * the order book itself only answers with a month unless it is given dates,
+ * and the same 38 fills went missing again as soon as they were a month old.)
  */
-const FULL_HISTORY_DAYS = 365;
+const FULL_HISTORY_DAYS = 730;
 // The combined view reads BOTH brokers at once, so it cannot go through the
 // facade — that one follows whichever broker is selected. Each module keeps its
 // own account and session, so asking both is safe whichever one is on screen.
@@ -85,15 +90,43 @@ const rowToTrade = (r: any): Trade => ({
   time: +new Date(r.traded_at),
 });
 
-/** One named broker's saved archive, newest first. */
+/**
+ * One named broker's saved archive, newest first — and only that broker's.
+ *
+ * The table is read whole and sorted out here (see keepArchivedRow for why a
+ * table can hold rows that are not this desk's). Whole means paged: the
+ * database hands back a thousand rows a request however many are asked for,
+ * so a single read would stop at the newest thousand and the walk would start
+ * mid-position without anything on the page saying so.
+ */
 async function archivedFor(broker: BrokerId): Promise<Trade[]> {
-  const { data, error } = await (supabase as any)
-    .from(tableFor(broker))
-    .select("*")
-    .order("traded_at", { ascending: false })
-    .limit(10000);
-  if (error) throw error;
-  return (data ?? []).map(rowToTrade);
+  const table = tableFor(broker);
+  let rows: any[];
+  try {
+    rows = await readAllRows(async (from, to) => {
+      const { data, error, count } = await (supabase as any)
+        .from(table)
+        .select("*", { count: "exact" })
+        .order("traded_at", { ascending: false })
+        .order("execution_id", { ascending: true })
+        .range(from, to);
+      if (error) throw error;
+      return { rows: data ?? [], total: typeof count === "number" ? count : null };
+    });
+  } catch (e: any) {
+    // A table that is not there will not be there for a simpler question either.
+    if (e?.code === "PGRST205" || e?.code === "42P01") throw e;
+    // Anything else: the read as it always was. If that fails too, the caller
+    // hears about it.
+    const { data, error } = await (supabase as any)
+      .from(table)
+      .select("*")
+      .order("traded_at", { ascending: false })
+      .limit(10000);
+    if (error) throw error;
+    rows = data ?? [];
+  }
+  return rows.filter((r) => keepArchivedRow(r, broker)).map(rowToTrade);
 }
 
 /** The full saved archive, newest first. */
@@ -115,37 +148,9 @@ async function getProvisionalFills(real: Trade[], broker: BrokerId = activeBroke
   // (see getTrades there), so an order can never be ahead of its own trade.
   // Running it anyway only risks counting the same fill twice.
   if (broker === "etrade") return [];
-  const orders = await ibkrApi.getOrders().catch(() => [] as any[]);
-  const today = etDay(Date.now());
-  const out: Trade[] = [];
-  for (const o of orders as any[]) {
-    if (o.status !== "Filled" || !(o.filled > 0)) continue;
-    // STRICT: only orders with a REAL execution timestamp, and only TODAY's.
-    // (A missing timestamp used to default to "now", which dodged the dedup
-    // window and duplicated old trades in the day's numbers.)
-    const t = Number(o.timeMs) || 0;
-    if (!t || etDay(t) !== today) continue;
-    // real executions already covering this order: same symbol+side, same ET day
-    const realQty = real
-      .filter((r) => r.symbol === o.symbol && r.side === o.side && etDay(r.time) === today)
-      .reduce((a, r) => a + r.quantity, 0);
-    const remaining = o.filled - realQty;
-    if (remaining <= 0) continue;
-    const px = o.avgPrice || o.price || 0;
-    if (!(px > 0)) continue;
-    out.push({
-      executionId: `ord-${o.orderId}`,
-      symbol: o.symbol,
-      side: o.side,
-      quantity: remaining,
-      price: px,
-      time: t,
-      commission: 0,
-      netAmount: px * remaining,
-      orderRef: "provisional",
-    });
-  }
-  return out;
+  const orders = await ibkrApi.getOrders().catch(() => []);
+  // Which order each known execution belongs to is worked out in trade-merge.
+  return provisionalFills(orders, real, etDay(Date.now()), etDay);
 }
 
 /**
@@ -157,8 +162,7 @@ export async function getTradesAllTime(): Promise<Trade[]> {
   const recent = await getTrades(FULL_HISTORY_DAYS).catch(() => [] as Trade[]);
   if (recent.length) await syncTrades(recent).catch(() => 0);
   const archived = await getArchivedTrades().catch(() => [] as Trade[]);
-  const seen = new Set(archived.map((t) => t.executionId));
-  const merged = [...archived, ...recent.filter((t) => !seen.has(t.executionId))];
+  const merged = mergeHistory(archived, recent);
   // instant-visibility layer: filled orders IBKR hasn't reported as trades yet
   const provisional = await getProvisionalFills(merged).catch(() => [] as Trade[]);
   return [...provisional, ...merged].sort((a, b) => b.time - a.time);
@@ -269,12 +273,11 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
 
   if (!archiveOk && !error) error = "the archive could not be read";
 
-  const seen = new Set(archived.map((t) => t.executionId));
   return {
     broker,
-    trades: [...archived, ...recent.filter((t) => !seen.has(t.executionId))].sort(
-      (a, b) => b.time - a.time,
-    ),
+    // Where both hold a row the broker's own stands: the archive is written
+    // once, and what it caught is not always what the row became.
+    trades: mergeHistory(archived, recent),
     liveOk,
     archiveOk,
     error,

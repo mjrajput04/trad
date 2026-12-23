@@ -198,9 +198,12 @@ function Combined() {
             <span className="font-semibold">This total is not complete.</span>{" "}
             <span className="text-muted-foreground">
               {incomplete
-                .map((s) => `${s.short} — ${s.error ?? (s.liveOk ? "archive unavailable" : "no session")}`)
-                .join("; ")}
-              . Reconnect that broker and this page will add it in.
+                .map((s) =>
+                  s.liveOk
+                    ? `${s.short} — its saved history could not be read (${s.error ?? "archive unavailable"}). What ${s.short} itself still reports is counted; anything older than that is not.`
+                    : `${s.short} — ${s.error ?? "no session"}. Reconnect it and this page will add it in.`,
+                )
+                .join(" ")}
             </span>
           </div>
         </div>
@@ -211,7 +214,7 @@ function Combined() {
           label="Realized to date"
           value={signed(realized)}
           valueTone={tone(realized)}
-          sub={`${trips} round trip${trips === 1 ? "" : "s"} across ${sides.length} brokers`}
+          sub={`${trips} round trip${trips === 1 ? "" : "s"} across ${sides.length} brokers, after costs`}
         />
         <Tile
           label="Open P&L"
@@ -249,7 +252,7 @@ function Combined() {
               </div>
               {!s.liveOk || !s.archiveOk ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-warn/15 text-warn font-semibold shrink-0">
-                  {s.liveOk ? "archive only" : "not connected"}
+                  {s.liveOk ? "no saved history" : "not connected"}
                 </span>
               ) : (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-bull/15 text-bull font-semibold shrink-0">
@@ -353,8 +356,9 @@ function Combined() {
 
       <p className="text-[11px] text-muted-foreground">
         Realized counts only quantity that was both opened and closed in what the brokers and the
-        archive hold, matched against the position's average cost — the way a broker reports it.
-        Anything opened before that has no cost basis here and is left out rather than guessed.
+        archive hold, matched against the position's average cost and after commissions and fees —
+        the way a broker reports it. Each broker is worked out on its own and only the results are
+        added. Anything opened before that has no cost basis here and is left out rather than guessed.
       </p>
     </div>
   );

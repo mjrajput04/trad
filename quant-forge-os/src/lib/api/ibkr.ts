@@ -535,6 +535,29 @@ export async function getAccountSummary() {
   };
 }
 
+/**
+ * What IBKR itself says this account has realized today, after commissions —
+ * or null when it does not say.
+ *
+ * From the LEDGER, not the summary. `realizedPnl` above reads a `realizedpnl`
+ * key that the summary does not have (133 keys on 23 Dec 2026, none of them a
+ * P&L), so it is always 0 — and the Analysis page printed that 0 as "IBKR
+ * account realized P&L (today, their number): +$0.00" on a morning the account
+ * had made $336.85. The ledger carries the figure, per currency and in base.
+ *
+ * null rather than 0 when the key is missing, so a page can tell "IBKR says
+ * nothing" from "IBKR says nothing was made".
+ */
+export async function getRealizedToday(): Promise<number | null> {
+  const data = await ibkr<Record<string, { realizedpnl?: unknown } | undefined>>(
+    `/portfolio/${CURRENT_ACCOUNT}/ledger`
+  );
+  const raw = data?.BASE?.realizedpnl ?? data?.USD?.realizedpnl;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = typeof raw === "number" ? raw : parseIBKRNum(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 export interface Position {
   conid: number;
   symbol: string;
@@ -645,6 +668,13 @@ export async function getOrders() {
     session: o.outsideRth ? "EXTENDED" : "REGULAR",
     // Commission arrives with the execution, not the order.
     fees: 0,
+    // The reference this app (nova-…) or the auto-trader (auto-…) put on the
+    // order. Its executions carry the same one, which is how a fill is traced
+    // back to its order when the execution has not been seen live.
+    orderRef: String(o.order_ref ?? ""),
+    // NOT always when it filled: for an order that rested before trading this
+    // is when it was submitted (a limit sale placed 00:54 ET and filled 03:14
+    // says 00:54). Good enough to say which day, not to order fills by.
     timeMs: Number(o.lastExecutionTime_r) || 0,
     time: new Date(o.lastExecutionTime_r ?? Date.now()).toLocaleTimeString(
       "en-US",
@@ -962,22 +992,34 @@ export interface Trade {
   commission: number;
   netAmount: number;
   orderRef: string;
+  /**
+   * The broker's own id for the order this execution belongs to. Only on rows
+   * that came straight from the broker — the archive does not keep it — so it
+   * is a help where present and never something to rely on.
+   */
+  orderId?: string;
 }
 
-/** Executed trades for the last few days (IBKR keeps ~1 week). */
 /**
  * IBKR's executions endpoint only reaches back about a week, whatever is
- * asked of it. Clamp here so callers can ask for "everything" without caring
- * which broker they are talking to, and get this broker's everything.
- * The archive is what carries IBKR history past that.
+ * asked of it. Callers can ask for "everything" without caring which broker
+ * they are talking to, and get this broker's everything. The archive is what
+ * carries IBKR history past that.
  */
 const IBKR_TRADE_DAYS_MAX = 7;
 
-export async function getTrades(days = 6): Promise<Trade[]> {
-  const data = await ibkr<any[]>(
-    `/iserver/account/trades?days=${Math.min(days, IBKR_TRADE_DAYS_MAX)}`,
-  );
-  return (data ?? []).map((t) => ({
+// The endpoint takes one question every five seconds. Ask sooner and the
+// gateway starts refusing, and it does not forgive quickly.
+const TRADES_ASK_AGAIN_MS = 5_200;
+// How long the last real answer may stand in for an empty one (see getTrades).
+const TRADES_STAND_IN_MS = 120_000;
+
+let tradesKept: { at: number; account: string; rows: Trade[] } | null = null;
+let tradesAsking: Promise<Trade[]> | null = null;
+
+async function askTradesOnce(): Promise<Trade[]> {
+  const data = await ibkr<any[]>(`/iserver/account/trades?days=${IBKR_TRADE_DAYS_MAX}`);
+  return (Array.isArray(data) ? data : []).map((t) => ({
     executionId: String(t.execution_id ?? t.exec_id ?? ""),
     symbol: t.symbol ?? t.ticker ?? t.contract_description_1 ?? "",
     side: t.side === "B" || t.side === "BUY" ? ("BUY" as const) : ("SELL" as const),
@@ -987,7 +1029,69 @@ export async function getTrades(days = 6): Promise<Trade[]> {
     commission: parseIBKRNum(t.commission),
     netAmount: parseIBKRNum(t.net_amount),
     orderRef: String(t.order_ref ?? ""),
+    orderId: t.order_id !== undefined && t.order_id !== null ? String(t.order_id) : undefined,
   }));
+}
+
+async function askTrades(): Promise<Trade[]> {
+  const keep = (rows: Trade[]) => {
+    tradesKept = { at: Date.now(), account: CURRENT_ACCOUNT, rows };
+    return rows;
+  };
+
+  let rows = await askTradesOnce();
+  if (rows.length) return keep(rows);
+
+  // Nothing. Either nothing traded this week, or the gateway was asked for a
+  // different window a moment ago (see getTrades). If a real answer is recent
+  // enough, it still holds: executions do not un-happen.
+  const kept = tradesKept;
+  if (kept && kept.account === CURRENT_ACCOUNT && Date.now() - kept.at < TRADES_STAND_IN_MS) {
+    // An empty answer after a confirmed-empty one is not news; do not go
+    // round the retries again every two minutes for a week with no trades.
+    if (!kept.rows.length) kept.at = Date.now();
+    return kept.rows;
+  }
+
+  // Nothing to stand on, so ask again — the same question twice running is
+  // what the gateway answers properly. Twice at most: if the other reader got
+  // in between both times, the archive and the order list carry this poll.
+  for (let i = 0; i < 2 && !rows.length; i++) {
+    await new Promise((r) => setTimeout(r, TRADES_ASK_AGAIN_MS));
+    rows = await askTradesOnce();
+  }
+  return keep(rows);
+}
+
+/**
+ * Executions for the last week.
+ *
+ * ALWAYS the same window, whatever `days` says, because of how the gateway
+ * behaves: it answers /iserver/account/trades with an EMPTY list whenever the
+ * `days` it is given differs from the one in the request before — from anyone
+ * on the same session. Measured on 23 Dec 2026, asking days=7,7,7,1,1,1,7,7:
+ * 0, 25, 25, 0, 20, 20, 0, 25 executions. The mailer asks for days=1 every
+ * minute, so this page's next question after it comes back empty — and an
+ * empty answer is indistinguishable from a week without trades. That poll
+ * then had only the archive and the order list to go on.
+ *
+ * So: one window for every caller here, the last real answer stands in for an
+ * empty one for a couple of minutes, and with nothing to stand on the question
+ * is put again. A shorter `days` is cut from the week afterwards.
+ */
+export async function getTrades(days = 6): Promise<Trade[]> {
+  // One question at a time: two pages asking together would be two requests
+  // inside the endpoint's five seconds.
+  if (!tradesAsking) {
+    tradesAsking = askTrades().finally(() => {
+      tradesAsking = null;
+    });
+  }
+  const rows = await tradesAsking;
+  if (days >= IBKR_TRADE_DAYS_MAX) return rows;
+  // "Today and the `days` before it", as the gateway counts.
+  const cutoff = Date.now() - (days + 1) * 86_400_000;
+  return rows.filter((t) => t.time >= cutoff);
 }
 
 export async function cancelOrder(orderId: string) {
