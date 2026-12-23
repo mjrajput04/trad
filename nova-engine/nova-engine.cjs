@@ -2423,6 +2423,27 @@ async function autoCloseManual(why = "manual", desk, t = et()) {
   const mine = Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0);
   const sellQty = Math.min(pos.qty, Math.max(0, Math.round(mine)));
 
+  // Price the exit BEFORE anything is cancelled.
+  //
+  // Outside regular hours IBKR rejects a market order, so the close has to be
+  // a marketable limit — and a limit needs a price. Without a quote there was
+  // a fallback to MKT, which outside RTH is an order that cannot fill, sent
+  // AFTER the protective stop has already been cancelled: the one sequence
+  // that leaves a live position with no exit order of any kind.
+  //
+  // So the refusal happens here, while the stop is still resting. Not closing
+  // is a bad outcome; not closing AND having thrown the stop away is a worse
+  // one, and it is the one that used to happen.
+  const outside = sessionNow(t) !== "rth";
+  const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
+  if (outside && !(ref > 0)) {
+    throw new Error(
+      `No quote for ${pos.symbol}, and outside regular hours IBKR takes no market order — ` +
+      `nothing was cancelled and the profit stop is still in place. Try again when a quote ` +
+      `returns, or close it with a limit in TWS.`
+    );
+  }
+
   if (pos.orders.trailId || pos.orders.trail) await cancelOrder(pos.orders.trailId || pos.orders.trail);
   if (pos.orders.tpId || pos.orders.tp) await cancelOrder(pos.orders.tpId || pos.orders.tp);
   if (pos.status === "pending" && (pos.orders.parentId || pos.orders.parent)) {
@@ -2435,16 +2456,14 @@ async function autoCloseManual(why = "manual", desk, t = et()) {
   }
 
   const cOID = `${pos.id}x${Date.now() % 100000}`.slice(0, 40);
-  // Same rule as the entry: outside regular hours a MKT close is rejected and
-  // the position would sit with its profit stop already cancelled. Close with
-  // a marketable limit through the quote instead, and say what it was priced
-  // at so an unfilled close is readable in the log.
+  // Same rule as the entry: outside regular hours every order is a marketable
+  // limit carrying the outside-RTH flag. `outside` and `ref` were settled
+  // above, before the cancels, so by here a limit price is guaranteed to
+  // exist whenever one is needed.
   const side = pos.dir > 0 ? "SELL" : "BUY";
-  const outside = sessionNow(t) !== "rth";
-  const ref = pos.last > 0 ? pos.last : pos.entry || pos.ref;
   const limit = round2(ref * (1 - pos.dir * state.config.autoLimitSlipPct / 100));
   await submit([
-    outside && ref > 0
+    outside
       ? {
           acctId: gwStatus.account, conid: pos.conid, cOID,
           orderType: "LMT", price: limit,
@@ -2455,7 +2474,7 @@ async function autoCloseManual(why = "manual", desk, t = et()) {
           side, quantity: sellQty, tif: "DAY",
         },
   ]);
-  pos.closeLimit = outside && ref > 0 ? limit : null;
+  pos.closeLimit = outside ? limit : null;
   pos.closing = true;
   pos.closeWhy = why;
   pos.orders.close = cOID;

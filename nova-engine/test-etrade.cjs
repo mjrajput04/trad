@@ -32,7 +32,8 @@ Object.assign(process.env, {
 
 // ------------------------------------------------------------------ fake IBKR
 const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map(),
-  summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0 };
+  summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0,
+  cancels: [], holdings: new Map() };
 // A quote as IBKR's snapshot sends it. By default an operating company
 // ("Technology"), holding its high, on ten times its normal volume.
 function quote(conid, last, prevClose, o = {}) {
@@ -78,6 +79,8 @@ global.fetch = async (url, opts = {}) => {
       const ids = (u.searchParams.get("conids") || "").split(",").map(Number);
       return json(ids.map((c) => ibkr.quotes.get(c)).filter(Boolean));
     }
+    const del = p.match(/^\/iserver\/account\/U1\/order\/(.+)$/);
+    if (del && method === "DELETE") { ibkr.cancels.push(del[1]); return json({ msg: "cancelled" }); }
     if (/^\/iserver\/account\/U1\/orders$/.test(p) && method === "POST") {
       // The live gateway's answer to a stop order outside regular hours. It is
       // a refusal, not an outage: retrying cannot make it work.
@@ -89,7 +92,12 @@ global.fetch = async (url, opts = {}) => {
       return json([{ order_id: String(9000 + ibkr.orders.length) }]);
     }
     if (p === "/iserver/account/orders") return json({ orders: [] });
-    if (/^\/portfolio\/U1\/position\//.test(p)) return json([]);
+    const hold = p.match(/^\/portfolio\/U1\/position\/(\d+)$/);
+    if (hold) {
+      const conid = Number(hold[1]);
+      const q = ibkr.holdings.get(conid);
+      return json(q ? [{ conid, position: q }] : []);
+    }
     if (p === "/portfolio/accounts") { ibkr.portfolioPrimed++; return json([{ id: "U1", accountId: "U1" }]); }
     if (/^\/portfolio\/U1\/summary$/.test(p)) {
       ibkr.summaryCalls++;
@@ -177,6 +185,7 @@ ibkr.movers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "J
 function fresh(symbol, conid, last, prev, o) {
   E.state.auto.positions.ibkr = null;
   E.state.auto.positions.etrade = null;
+  ibkr.holdings.clear();
   E.state.auto.lastScanAt = {};
   E.state.auto.lastEntryKey = {};
   for (const m of ibkr.movers) quote(m.conid, 10, 10); // flat: under autoMinMovePct
@@ -190,6 +199,20 @@ function fresh(symbol, conid, last, prev, o) {
 function fillIbkrEntry(p) {
   p.entry = p.ref;
   p.status = "open";
+  // A filled entry means the shares are in the account. Without this the
+  // close computes "nothing held" and books the position out without ever
+  // sending an order, which would make an order-shape test pass vacuously.
+  ibkr.holdings.set(p.conid, p.qty);
+  return p;
+}
+
+// The E*TRADE equivalent: mark the entry filled so the position is "open"
+// without driving a whole order-book round trip.
+function fillEtradeEntry(p) {
+  p.entry = p.ref;
+  p.status = "open";
+  p.etCheckAt = Date.now();   // skip the 5 s broker re-read on the next manage
+  et.positions = [{ symbol: p.symbol, quantity: p.qty }];
   return p;
 }
 
@@ -1105,6 +1128,91 @@ async function test(name, fn) {
         assert.ok(level > 0, `peak $${peak} gave a losing exit: $${level}`);
       }
     }
+  });
+
+  // ---- outside regular hours, a sell is a LIMIT or it is nothing ----------
+  //
+  // Pre-market and after-hours both brokers reject a market order. Every sell
+  // AUTO can send - the profit stop, a hand close, the kill switch - has to
+  // respect that, and the cost of getting it wrong is specific: the exit
+  // order is cancelled first, so a rejected replacement leaves a live
+  // position with no exit of any kind.
+
+  await test("outside regular hours an IBKR close goes as a marketable LIMIT, never MKT", async () => {
+    E.setConfig({ autoBroker: "ibkr", autoPaper: false });
+    E.state.config.autoEnabled = true;
+    fresh("GGG", 1007, 100, 95);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    assert.ok(p);
+    quote(1007, 104, 95);
+
+    await E.autoCloseManual("manual", "ibkr", T(5 * 60));   // 05:00 ET
+    const sent = ibkr.orders.at(-1).orders[0];
+    assert.strictEqual(sent.orderType, "LMT", "a MKT close is rejected before the bell");
+    assert.strictEqual(sent.outsideRTH, true, "and a plain limit would just sit there");
+    assert.strictEqual(sent.side, "SELL");
+    assert.ok(sent.price > 0, `priced through the quote: ${sent.price}`);
+    p.closing = false;
+    await E.autoCloseManual("manual", "ibkr", T(600));
+  });
+
+  await test("in regular hours it is a plain MKT", async () => {
+    E.state.config.autoEnabled = true;
+    fresh("HHH", 1008, 100, 95);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    quote(1008, 104, 95);
+    await E.autoCloseManual("manual", "ibkr", T(600));      // 10:00 ET
+    const sent = ibkr.orders.at(-1).orders[0];
+    assert.strictEqual(sent.orderType, "MKT");
+    p.closing = false;
+  });
+
+  await test("no quote outside regular hours: it refuses BEFORE cancelling the stop", async () => {
+    // The sequence that used to strip a live position of every exit order:
+    // cancel the profit stop, then send a MKT that cannot be accepted before
+    // the bell. The refusal now happens while the stop is still resting.
+    E.state.config.autoEnabled = true;
+    fresh("III", 1009, 100, 95);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    p.orders.trailId = "9999";
+    p.trailArmed = true;
+    p.last = 0; p.entry = 0; p.ref = 0;      // every price source gone
+
+    const orders = ibkr.orders.length;
+    const cancels = ibkr.cancels.length;
+    await assert.rejects(
+      () => E.autoCloseManual("manual", "ibkr", T(5 * 60)),
+      /outside regular hours IBKR takes no market order/,
+    );
+    assert.strictEqual(ibkr.cancels.length, cancels, "the profit stop must still be resting");
+    assert.strictEqual(ibkr.orders.length, orders, "and nothing doomed was sent");
+    assert.ok(!p.closing, "the position is not left believing a close is in flight");
+
+    p.last = 104; p.entry = 100; p.ref = 100;
+    await E.autoCloseManual("manual", "ibkr", T(600));
+  });
+
+  await test("outside regular hours an E*TRADE close goes as an EXTENDED LIMIT", async () => {
+    E.setConfig({ autoBroker: "etrade" });
+    E.state.config.autoEnabled = true;
+    fresh("JJJ", 1010, 100, 95);
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p, "an E*TRADE position");
+    fillEtradeEntry(p);
+    quote(1010, 104, 95);
+
+    const before = et.submits.length;
+    await E.autoCloseManual("manual", "etrade", T(5 * 60));  // 05:00 ET
+    assert.ok(et.submits.length > before, "a close was sent");
+    const sent = et.submits.at(-1);
+    assert.strictEqual(sent.priceType, "LIMIT", "E*TRADE takes limit orders only in extended hours");
+    assert.strictEqual(sent.marketSession, "EXTENDED");
+    assert.strictEqual(sent.action, "SELL");
+    assert.ok(sent.limitPrice > 0, `priced: ${sent.limitPrice}`);
   });
 
   quiet.log(`\n${passed} passed`);
