@@ -642,6 +642,19 @@ async function test(name, fn) {
     bothDesks();
   });
 
+  await test("with the market shut, the desks still say where they stand", async () => {
+    // The tick stops before autoDecide when no session is open, so the note
+    // has to be written on the way there — overnight is exactly when someone
+    // opens the page to check the thing is alive.
+    bothDesks();
+    fresh("AAA", 1001, 10, 10);
+    E.autoSayState(T(2 * 60));   // 02:00 ET — every session closed
+    for (const desk of ["ibkr", "etrade"]) {
+      assert.match(noteFor(desk).text, /Market closed/, desk);
+      assert.match(noteFor(desk).text, /next session opens/, desk);
+    }
+  });
+
   await test("the armed clock is only reported while it is armed", async () => {
     const t0 = Date.now() - 90 * 60000;
     E.state.auto.armedAt = t0;

@@ -1451,14 +1451,19 @@ async function autoScan(session, t = et()) {
  * answer that is identical both times. The ranked list is built once and each
  * desk takes the best name still free.
  */
-async function autoDecide(t) {
+/**
+ * Where each desk stands, in one line each.
+ *
+ * This is called from the tick on EVERY pass, including the one that goes no
+ * further because the market is shut — which is exactly when someone opens the
+ * page and wants to know the thing is alive. Leaving it inside autoDecide left
+ * it unreachable overnight, and a status that only exists while the market is
+ * open is no status at all.
+ */
+function autoSayState(t) {
   const cfg = state.config;
   const session = autoSession(t);
   const open = sessionNow(t);
-
-  // Before any decision, every desk says where it stands. A desk that is
-  // holding something is doing that whatever the clock says, so that comes
-  // first; the rest explain why nothing is being opened.
   for (const desk of DESKS) {
     const pos = autoPos(desk);
     if (pos && pos.status !== "closed") {
@@ -1471,9 +1476,17 @@ async function autoDecide(t) {
     else if (!session) {
       autoSay(desk, open
         ? `The ${SESSION_LABEL[open]} session is switched off for the auto-trader`
-        : "Market closed — waiting for the next session");
+        : `Market closed — the next session opens ${nextSessionAt(t) || "04:00"} ET`);
     } else autoSay(desk, "Looking for a trade");
   }
+}
+
+async function autoDecide(t) {
+  const cfg = state.config;
+  const session = autoSession(t);
+
+  // Before any decision, every desk says where it stands.
+  autoSayState(t);
   if (!cfg.autoEnabled || !session) return;
 
   const ready = [];
@@ -2398,6 +2411,9 @@ async function tick() {
     const marketWindow = !!session;
     if (Date.now() - lastGwCheck > (marketWindow ? 20000 : 120000)) { lastGwCheck = Date.now(); await checkGateway(); }
     if (Date.now() - lastEtCheck > (marketWindow ? 20000 : 120000)) { lastEtCheck = Date.now(); etradeSeen = await etrade.status(true); }
+    // Say where each desk stands first — this pass may stop right here, and
+    // "closed" is precisely when someone checks whether the thing is alive.
+    autoSayState(t);
     if (!marketWindow) {
       day.phase = "closed";
       return;
@@ -2739,6 +2755,6 @@ if (require.main === module) {
 module.exports = {
   state, newDay, scan, decide, manage, flattenAll, checkGateway, server, status, et, enter, snapshot,
   // AUTO, for test-etrade.cjs: the E*TRADE desk is swapped for a fake there.
-  autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan,
+  autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan, autoSayState,
   _setEtradeDesk: (d) => { etrade = d; },
 };
