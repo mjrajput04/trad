@@ -61,6 +61,46 @@ final novaColorsProvider = Provider<NovaColors>(
   (ref) => ref.watch(themeProvider) ? NovaColors.light : NovaColors.dark,
 );
 
+/* ----------------------------------------------------------- active desk */
+
+/// WHICH DESK the app is pointed at, remembered between launches.
+///
+/// There are two funded accounts at two firms. The web keeps this choice in
+/// localStorage (lib/broker.ts, activeBroker) and every ticket opens on it.
+/// The phone had no equivalent: `showQuickTrade` defaulted to BrokerId.ibkr
+/// and not one call site passed anything else, so every ticket opened at IBKR
+/// whatever row it came from — including a position held at E*TRADE, and
+/// including the hours when IBKR is the desk that cannot trade.
+class ActiveDeskCtl extends StateNotifier<BrokerId> {
+  static const _key = 'nova_active_desk';
+
+  ActiveDeskCtl() : super(BrokerId.ibkr) {
+    _load();
+  }
+
+  Future<void> _load() async {
+    final p = await SharedPreferences.getInstance();
+    final saved = p.getString(_key);
+    state = BrokerId.values.firstWhere(
+      (b) => b.name == saved,
+      orElse: () => BrokerId.ibkr,
+    );
+  }
+
+  /// Remember a desk. Called when the ticket's picker is used, so the next
+  /// ticket opens where the last order went.
+  Future<void> select(BrokerId desk) async {
+    if (state == desk) return;
+    state = desk;
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_key, desk.name);
+  }
+}
+
+final activeDeskProvider = StateNotifierProvider<ActiveDeskCtl, BrokerId>(
+  (ref) => ActiveDeskCtl(),
+);
+
 /* ------------------------------------------------------------------ auth */
 
 /// The Supabase session, as auth-context.tsx exposes it.

@@ -39,7 +39,11 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
   double _price = 0;
   double _stop = 0;
   double _tp = 0;
-  late bool _afterHours = inExtendedHours();
+  // IBKR explicitly, because this screen sends to IBKR and nothing else: it
+  // has no desk picker yet, unlike the web's Broker page and unlike
+  // quick_trade.dart. Saying BrokerId.ibkr here keeps the hours shown honest
+  // about where the order actually goes.
+  late bool _afterHours = inExtendedHours(BrokerId.ibkr);
   String _tif = 'GTC';
 
   bool _placing = false;

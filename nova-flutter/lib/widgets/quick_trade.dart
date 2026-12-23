@@ -29,8 +29,12 @@ class QuickTradeDefaults {
 /// Is an outside-RTH LIMIT order the right default right now? IBKR trades US
 /// stocks 23x5 since 2026-12-06 — pre-market, after-hours AND the 9 PM–4 AM
 /// night session. Regular-hours MKT orders don't work in any of them.
-/// See util/session.dart.
-bool inExtendedHours() => extendedSessionNow();
+///
+/// It takes the DESK, because the two do not keep the same hours: at 05:00
+/// IBKR is an hour into pre-market and E*TRADE does not open until 07:00.
+/// This used to take no argument at all and answer for IBKR whatever desk the
+/// ticket was pointed at. See util/session.dart.
+bool inExtendedHours(BrokerId broker) => extendedSessionNow(broker: broker);
 
 /// One-tap trade ticket, used by the alert cards — a port of
 /// components/QuickTradeModal.tsx.
@@ -45,7 +49,9 @@ Future<void> showQuickTrade(
   required String side,
   double ownedQty = 0,
   QuickTradeDefaults? defaults,
-  BrokerId broker = BrokerId.ibkr,
+  /// Leave null to open on the remembered desk (activeDeskProvider). Pass one
+  /// only when the row itself names a desk — an E*TRADE holding, say.
+  BrokerId? broker,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -73,7 +79,7 @@ class QuickTradeSheet extends ConsumerStatefulWidget {
 
   /// Which desk the ticket opens on. A row that came from a desk opens on that
   /// desk; anywhere else it starts at IBKR and can be switched.
-  final BrokerId broker;
+  final BrokerId? broker;
 
   const QuickTradeSheet({
     super.key,
@@ -81,7 +87,7 @@ class QuickTradeSheet extends ConsumerStatefulWidget {
     required this.initialSide,
     this.ownedQty = 0,
     this.defaults,
-    this.broker = BrokerId.ibkr,
+    this.broker,
   });
 
   @override
@@ -92,7 +98,9 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   /// The desk this order goes to. There are two live accounts at two firms
   /// with two balances; an order has to name one, and the app used to send
   /// every order to IBKR without ever saying so.
-  late BrokerId _broker = widget.broker;
+  /// Set in initState: it falls back to the REMEMBERED desk, which needs a
+  /// ref, and the two fields below are derived from it.
+  late BrokerId _broker;
 
   /// E*TRADE's session and balance, fetched only once that desk is chosen.
   /// Its session expires at midnight ET and only a person can renew it, so an
@@ -104,10 +112,15 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   bool _etLoading = false;
 
   late String _side = widget.initialSide;
-  late bool _afterHours = inExtendedHours();
+
+  /// Both of these follow _broker and are recomputed when the desk changes —
+  /// they were evaluated once at init, so switching desks left the ticket
+  /// holding the other desk's answer. Switching E*TRADE -> IBKR at 05:00 left
+  /// MKT selected, and IBKR rejects a MKT outside regular hours.
+  late bool _afterHours;
 
   // Extended hours accepts LMT only — default accordingly.
-  late String _type = inExtendedHours() ? 'LMT' : 'MKT';
+  late String _type;
 
   // GTC by default: a DAY limit dies at the close, and "my order was gone the
   // day the price finally touched" is exactly the trap that costs money.
@@ -156,6 +169,11 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
   @override
   void initState() {
     super.initState();
+    // The desk the ticket opens on: the one this row named, else the one the
+    // app is pointed at. It was hard-coded to IBKR and no caller overrode it.
+    _broker = widget.broker ?? ref.read(activeDeskProvider);
+    _afterHours = inExtendedHours(_broker);
+    _type = _afterHours ? 'LMT' : 'MKT';
     if (_broker == BrokerId.etrade) _loadEtrade();
     if (widget.defaults?.takeProfit != null) {
       _tpCtl.text = widget.defaults!.takeProfit!.toStringAsFixed(2);
@@ -523,7 +541,16 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
                               // worked out for, so start them again here.
                               _qtyCtl.clear();
                               _seeded = false;
+                              // So does the session. The new desk may be shut
+                              // while the old one trades, and a MKT order the
+                              // new desk cannot accept is moved to one it can
+                              // — a workable choice is left alone. Same rule
+                              // as components/QuickTradeModal.tsx.
+                              _afterHours = inExtendedHours(b);
+                              if (_afterHours && _type == 'MKT') _type = 'LMT';
                             });
+                            // Remember it, so the next ticket opens here.
+                            ref.read(activeDeskProvider.notifier).select(b);
                             if (b == BrokerId.etrade) _loadEtrade();
                           },
                         ),
@@ -641,7 +668,7 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
                 _Check(
                   value: _afterHours,
                   label: 'After-hours execution',
-                  hint: extendedHintIbkr,
+                  hint: extendedHint(_broker),
                   onChanged: (v) => setState(() {
                     _afterHours = v;
                     if (v) _type = 'LMT';

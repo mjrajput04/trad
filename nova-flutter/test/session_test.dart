@@ -5,6 +5,7 @@
 // comment, so a wrong DST offset shows up as a wrong session, not a silent pass.
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:nova/models/broker.dart';
 import 'package:nova/util/session.dart';
 
 UsSession at(String iso) => usSession(DateTime.parse(iso));
@@ -75,15 +76,31 @@ void main() {
     test('IBKR trades the night session, E*TRADE does not', () {
       final night = DateTime.parse('2027-01-12T02:00:00Z'); // Mon 21:00 ET
       expect(extendedSessionNow(now: night), isTrue);
-      expect(extendedSessionNow(broker: 'etrade', now: night), isFalse);
+      expect(extendedSessionNow(broker: BrokerId.etrade, now: night), isFalse);
     });
 
-    test('both trade pre-market and after-hours', () {
-      for (final iso in ['2027-01-12T09:00:00Z', '2027-01-11T21:00:00Z']) {
-        final t = DateTime.parse(iso);
-        expect(extendedSessionNow(now: t), isTrue, reason: iso);
-        expect(extendedSessionNow(broker: 'etrade', now: t), isTrue, reason: iso);
+    test('E*TRADE pre-market opens at 07:00, IBKR at 04:00', () {
+      // The three hours that were wrong: this said both desks were trading
+      // from 04:00, so an E*TRADE ticket at 05:00 defaulted to an extended
+      // LIMIT at a desk that was shut. January is EST, so ET = UTC-5.
+      final four = DateTime.parse('2027-01-12T09:00:00Z');   // Tue 04:00 ET
+      final sixFiftyNine = DateTime.parse('2027-01-12T11:59:00Z'); // 06:59 ET
+      final seven = DateTime.parse('2027-01-12T12:00:00Z');  // Tue 07:00 ET
+      for (final t in [four, sixFiftyNine]) {
+        expect(extendedSessionNow(now: t), isTrue, reason: 'IBKR $t');
+        expect(extendedSessionNow(broker: BrokerId.etrade, now: t), isFalse,
+            reason: 'E*TRADE is shut until 07:00 — $t');
       }
+      expect(extendedSessionNow(broker: BrokerId.etrade, now: seven), isTrue);
+      expect(brokerSession(broker: BrokerId.etrade, now: four), UsSession.closed);
+      expect(brokerSession(broker: BrokerId.ibkr, now: four), UsSession.pre);
+      expect(brokerSession(broker: BrokerId.etrade, now: seven), UsSession.pre);
+    });
+
+    test('both trade after-hours', () {
+      final t = DateTime.parse('2027-01-11T21:00:00Z'); // Mon 16:00 ET
+      expect(extendedSessionNow(now: t), isTrue);
+      expect(extendedSessionNow(broker: BrokerId.etrade, now: t), isTrue);
     });
 
     test('neither in regular hours, the pause or the weekend', () {
@@ -94,8 +111,24 @@ void main() {
       ]) {
         final t = DateTime.parse(iso);
         expect(extendedSessionNow(now: t), isFalse, reason: iso);
-        expect(extendedSessionNow(broker: 'etrade', now: t), isFalse, reason: iso);
+        expect(extendedSessionNow(broker: BrokerId.etrade, now: t), isFalse,
+            reason: iso);
       }
+    });
+
+    test('each desk says when it next opens, and they differ', () {
+      final night = DateTime.parse('2027-01-12T02:00:00Z'); // Mon 21:00 ET
+      final pause = DateTime.parse('2027-01-12T01:30:00Z'); // Mon 20:30 ET
+      final rth = DateTime.parse('2027-01-11T17:00:00Z');   // Mon 12:00 ET
+      // IBKR is trading the night; E*TRADE will not open until 07:00.
+      expect(brokerOpensAt(now: night), isNull);
+      expect(brokerOpensAt(broker: BrokerId.etrade, now: night), '07:00');
+      // In the pause both are shut, and each names its own hour.
+      expect(brokerOpensAt(now: pause), '21:00');
+      expect(brokerOpensAt(broker: BrokerId.etrade, now: pause), '07:00');
+      // Regular hours: both open, nothing to wait for.
+      expect(brokerOpensAt(now: rth), isNull);
+      expect(brokerOpensAt(broker: BrokerId.etrade, now: rth), isNull);
     });
   });
 

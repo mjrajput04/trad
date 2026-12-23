@@ -9,6 +9,7 @@
 // pre-market / after-hours window.
 // Exchange holidays and half days are not modelled.
 
+import '../models/broker.dart';
 import 'market_clock.dart';
 
 enum UsSession { overnight, pre, open, after, pause, closed }
@@ -41,17 +42,49 @@ UsSession usSession([DateTime? now]) {
   return UsSession.closed;
 }
 
-/// Does an outside-RTH LIMIT order trade at this broker right now? The default
-/// for the ticket's checkbox.
+/// E*TRADE's pre-market opens at 07:00 ET. IBKR's opens at 04:00, and only
+/// IBKR routes the 23x5 night session — so between 20:00 and 07:00 one desk is
+/// trading and the other is shut.
+const etradePreOpenMin = 7 * 60;
+
+/// Which session is running AT ONE DESK — not the same question as
+/// [usSession], which answers for the market.
 ///
-/// NOVA on mobile trades IBKR only; the broker argument keeps the signature the
-/// same as the web's, where E*TRADE is the other option.
-bool extendedSessionNow({String broker = 'ibkr', DateTime? now}) {
+/// Nine hours of every weekday night the two answers differ, and a ticket that
+/// shows a desk the market-wide session tells it that it is open when it
+/// cannot take an order. Ask this one whenever a desk is in hand. A port of
+/// brokerSession() in quant-forge-os/src/lib/session.ts — the two must agree,
+/// because phone and web drifting apart is the bug this came from.
+UsSession brokerSession({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
   final s = usSession(now);
-  if (broker == 'ibkr') {
-    return s == UsSession.pre || s == UsSession.after || s == UsSession.overnight;
+  if (broker == BrokerId.ibkr) return s;
+  // E*TRADE keeps the classic window: no night session, and pre-market only
+  // from 07:00. Anything else is simply shut at this desk.
+  if (s == UsSession.open || s == UsSession.after) return s;
+  if (s == UsSession.pre && etClock(now).mins >= etradePreOpenMin) {
+    return UsSession.pre;
   }
-  return s == UsSession.pre || s == UsSession.after;
+  return UsSession.closed;
+}
+
+/// When this desk next opens, as 'HH:MM', or null while it is open.
+///
+/// One constant each, and that is not a shortcut: every closed stretch of
+/// IBKR's week — the 8–9 PM pause, the weekend, a holiday — ends at the next
+/// 9 PM, and every one of E*TRADE's ends at the next 7 AM.
+String? brokerOpensAt({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
+  final s = brokerSession(broker: broker, now: now);
+  if (s != UsSession.closed && s != UsSession.pause) return null;
+  return broker == BrokerId.ibkr ? '21:00' : '07:00';
+}
+
+/// Does an outside-RTH LIMIT order trade at this desk right now? The default
+/// for the ticket's checkbox — and it must follow the desk the ticket is
+/// pointed at, not a global one. At 05:00 IBKR is in pre-market and E*TRADE
+/// has not opened; one answer for both is wrong for one of them.
+bool extendedSessionNow({BrokerId broker = BrokerId.ibkr, DateTime? now}) {
+  final s = brokerSession(broker: broker, now: now);
+  return s == UsSession.pre || s == UsSession.after || s == UsSession.overnight;
 }
 
 const extendedHintIbkr =
@@ -61,11 +94,12 @@ const extendedHintIbkr =
     'pan fill thai shake; stop-loss fakt 9:30–4:00 ma trigger thay.';
 
 const extendedHintEtrade =
-    'pre-market 4:00–9:30 / after-hours 16:00–20:00 ET. LIMIT only; '
-    'liquidity patlu, limit price barabar mukvo.';
+    'pre-market 7:00–9:30 / after-hours 16:00–20:00 ET — IBKR 4:00 thi chalu '
+    'thay, E*TRADE 7:00 thi. Raat nu 23x5 session (21:00–4:00) ahiya nathi, e '
+    'fakt IBKR ma. LIMIT only; liquidity patlu, limit price barabar mukvo.';
 
-String extendedHint([String broker = 'ibkr']) =>
-    broker == 'ibkr' ? extendedHintIbkr : extendedHintEtrade;
+String extendedHint([BrokerId broker = BrokerId.ibkr]) =>
+    broker == BrokerId.ibkr ? extendedHintIbkr : extendedHintEtrade;
 
 const sessionLabel = <UsSession, String>{
   UsSession.open: 'Market Open',
