@@ -77,11 +77,25 @@ const DEFAULT_CONFIG = {
   // Note the broker enforces FINRA 4210 regardless of what is set here.
   minEquityUsd: 0,
   autoEnabled: false,       // the on/off switch the control account owns
-  // Which desk AUTO trades at: "etrade" or "ibkr". This decides where the
-  // ORDERS go and whose CASH sizes them; the scanner, quotes and bars come
-  // from IBKR either way. E*TRADE is the default because it holds the account
-  // above the $25k PDT line. An open position always stays with the desk it
-  // was opened at (pos.broker), so switching this never strands one.
+
+  // ---- which desks AUTO trades at ------------------------------------
+  //
+  // BOTH, INDEPENDENTLY. These used to be one setting, autoBroker, holding
+  // either "ibkr" or "etrade" — so turning one desk on turned the other off,
+  // and the money at the quiet desk sat idle. They are two accounts at two
+  // firms with two balances; there is no reason one has to wait for the
+  // other. Each desk gets its own switch and its own position slot, and
+  // sizes from its own free cash.
+  //
+  // What stays true per desk: ONE trade at a time. And no two desks are put
+  // into the same stock at once — that is one bigger position wearing two
+  // hats, and it doubles the concentration the one-at-a-time rule exists to
+  // avoid. The scanner, quotes and bars come from IBKR whichever desk trades.
+  autoDeskIbkr: true,
+  autoDeskEtrade: true,
+  // Legacy, kept so an older client and the E*TRADE test suite still work.
+  // Setting it turns ONE desk on and the other off; the two switches above
+  // are what the engine actually reads.
   autoBroker: "etrade",
   autoPaper: false,         // true = simulate instead of sending real orders.
                             // Not on the Engine page: AUTO is meant to be one
@@ -162,15 +176,44 @@ const state = {
   // AUTO lives OUTSIDE state.day on purpose. Its position is held until the
   // target fills, which may be weeks — a day-scoped array would lose it at the
   // next rollover, and flattenAll() would close it at 15:55.
-  auto: { position: null, closed: [], lastEntryKey: null, lastScanAt: 0, warnedAt: 0 },
+  // ONE SLOT PER DESK. It was a single `position`, which is what made the
+  // desks exclusive: whichever one was chosen owned the only slot there was.
+  // lastEntryKey and lastScanAt are per desk for the same reason — IBKR
+  // having just entered must not hold E*TRADE's next scan back.
+  auto: {
+    positions: { ibkr: null, etrade: null },
+    closed: [], lastEntryKey: {}, lastScanAt: {}, warnedAt: 0,
+  },
   log: [],
 };
 try {
   const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
   Object.assign(state, s, {
     config: { ...DEFAULT_CONFIG, ...(s.config || {}) },
-    auto: { position: null, closed: [], lastEntryKey: null, lastScanAt: 0, warnedAt: 0, ...(s.auto || {}) },
+    auto: {
+      positions: { ibkr: null, etrade: null },
+      closed: [], lastEntryKey: {}, lastScanAt: {}, warnedAt: 0,
+      ...(s.auto || {}),
+    },
   });
+  // Carry a position saved under the old single slot into its desk's slot.
+  // Doing this before anything else runs means no code path ever has to know
+  // the old shape — and a live trade is never dropped by an upgrade.
+  const legacy = state.auto.position;
+  if (legacy && legacy.status !== "closed") {
+    const d = legacy.broker === "etrade" ? "etrade" : "ibkr";
+    if (!state.auto.positions[d]) state.auto.positions[d] = legacy;
+  }
+  delete state.auto.position;
+  if (!state.auto.positions || typeof state.auto.positions !== "object") {
+    state.auto.positions = { ibkr: null, etrade: null };
+  }
+  for (const d of ["ibkr", "etrade"]) {
+    if (!(d in state.auto.positions)) state.auto.positions[d] = null;
+  }
+  // The two timers were single numbers under the old shape.
+  if (typeof state.auto.lastEntryKey !== "object" || state.auto.lastEntryKey === null) state.auto.lastEntryKey = {};
+  if (typeof state.auto.lastScanAt !== "object" || state.auto.lastScanAt === null) state.auto.lastScanAt = {};
 } catch (_) {}
 // One-time move off the opening-bell settings. AUTO ran once a day at 09:45
 // because that was the only moment its candidate list existed; it scans for
@@ -185,6 +228,16 @@ if (!state.config.autoSchemaV2) {
 
 // AUTO is long-only whatever an older saved state says.
 state.config.autoLongOnly = true;
+
+// One-time move off the single-desk setting. A saved config that only knew
+// autoBroker had exactly one desk working and the other idle; both are turned
+// on, which is the point of the change. Anyone who wants one desk only can
+// switch the other off afterwards and that choice sticks.
+if (!state.config.autoDesksV1) {
+  state.config.autoDesksV1 = true;
+  state.config.autoDeskIbkr = true;
+  state.config.autoDeskEtrade = true;
+}
 
 // Never come back up in LIVE after a crash/restart — a human re-arms it.
 if (state.mode === "live") state.mode = "paper";
@@ -1097,12 +1150,35 @@ try {
   notify = { entered() {}, exited() {}, underwater() {}, closeFailed() {} };
 }
 
+// ---------------------------------------------------------------------------
+// The desks
+// ---------------------------------------------------------------------------
+const DESKS = ["ibkr", "etrade"];
+
+/** This desk's open position, or null. */
+const autoPos = (desk) => state.auto.positions[desk] || null;
+const setAutoPos = (desk, pos) => { state.auto.positions[desk] = pos; };
+/** Every position that is not finished, in desk order. */
+const autoOpenPositions = () =>
+  DESKS.map((d) => autoPos(d)).filter((p) => p && p.status !== "closed");
+
 // A position with a close order in flight is deliberately NOT flat: the shares
-// may still be at the broker, so the slot stays taken until IBKR confirms.
-function autoFlat() {
-  const pos = state.auto.position;
+// may still be at the broker, so the slot stays taken until the broker confirms.
+function autoFlat(desk) {
+  if (desk === undefined) return DESKS.every((d) => autoFlat(d));
+  const pos = autoPos(desk);
   return !pos || (pos.status === "closed" && !pos.closing);
 }
+
+/** The desks AUTO is switched on for, in order. */
+function autoEnabledDesks() {
+  const c = state.config;
+  return DESKS.filter((d) => (d === "ibkr" ? c.autoDeskIbkr : c.autoDeskEtrade));
+}
+
+/** Symbols AUTO already holds anywhere — no desk opens a second lot of one. */
+const autoHeldSymbols = () =>
+  new Set(autoOpenPositions().map((p) => String(p.symbol || "").toUpperCase()));
 
 /** Is the auto-trader allowed to open something right now? */
 /** Is AUTO trading for real right now? Armed means live unless autoPaper. */
@@ -1110,10 +1186,23 @@ function autoLive() {
   return !state.config.autoPaper;
 }
 
-/** The desk NEW auto trades go to (state.config.autoBroker). */
+/**
+ * The single desk label older callers still ask for.
+ *
+ * There is no "the" desk any more — both can be on at once. This answers with
+ * the one that is on when exactly one is, and otherwise with the legacy
+ * setting, purely so log lines and old clients have something to print.
+ */
 function autoDesk() {
-  return state.config.autoBroker === "etrade" ? "etrade" : "ibkr";
+  const on = autoEnabledDesks();
+  if (on.length === 1) return on[0];
+  return state.config.autoBroker === "ibkr" ? "ibkr" : "etrade";
 }
+/** How to say which desks are working, for a log line. */
+const deskList = () => {
+  const on = autoEnabledDesks();
+  return on.length ? on.map(deskName).join(" + ") : "no desk";
+};
 /** The desk an existing position lives at. Anything opened before E*TRADE support is IBKR's. */
 const posBroker = (pos) => (pos && pos.broker === "etrade" ? "etrade" : "ibkr");
 const deskName = (b) => (b === "etrade" ? "E*TRADE" : "IBKR");
@@ -1134,9 +1223,14 @@ function autoSession(t) {
   return s;
 }
 
-function autoArmed(t) {
+function autoArmed(t, desk) {
   const cfg = state.config;
   if (!cfg.autoEnabled) return false;
+  if (desk !== undefined) {
+    if (!autoEnabledDesks().includes(desk)) return false;
+    if (!autoFlat(desk)) return false;
+    return !!autoSession(t);
+  }
   // AUTO is deliberately INDEPENDENT of the day engine's off/paper/live mode.
   // They are two different strategies sharing one process, and requiring the
   // day engine to be switched on before AUTO could trade meant two switches
@@ -1327,33 +1421,72 @@ async function autoScan(session, t = et()) {
  * loss, just one chosen by the broker instead of by you. autoScan() only ever
  * returns risers, and this filters again so nothing upstream can change that.
  */
+/**
+ * Look for a trade at every desk that is switched on, flat and ready.
+ *
+ * THE SCAN RUNS ONCE. It is a scanner sweep plus a snapshot of a hundred-odd
+ * names, so running it per desk would double the load on the gateway for an
+ * answer that is identical both times. The ranked list is built once and each
+ * desk takes the best name still free.
+ */
 async function autoDecide(t) {
-  const cfg = state.config;
-  const day = state.day;
-  if (!autoArmed(t)) return;
   const session = autoSession(t);
   if (!session) return;
-  if (cfg.autoReentryMinutes <= 0 && state.auto.lastEntryKey === day.key) return;
-  if (cfg.autoReentryMinutes > 0 && Date.now() - state.auto.lastScanAt < cfg.autoReentryMinutes * 60000) return;
-  const desk = autoDesk();
-  if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) return;
-  if (desk === "etrade" && autoLive()) {
-    // E*TRADE's session expires at midnight ET and needs a person to renew it.
-    // Until then there is nowhere to send an order, so do not even scan.
-    const es = await etrade.status();
-    if (!es.connected) {
-      if (Date.now() - (state.auto.etradeWarnAt || 0) > 30 * 60000) {
-        state.auto.etradeWarnAt = Date.now();
-        log("warn", `AUTO waiting: E*TRADE is ${es.state} — authorise it on the Broker page`);
+
+  const ready = [];
+  for (const desk of autoEnabledDesks()) {
+    if (!autoArmed(t, desk)) continue;
+    if (!autoReentryReady(desk, t)) continue;
+    if (desk === "etrade" && session === "pre" && t.min < ETRADE_PRE_OPEN_MIN) continue;
+    if (desk === "etrade" && autoLive()) {
+      // E*TRADE's session expires at midnight ET and needs a person to renew
+      // it. Until then there is nowhere to send an order, so do not even scan.
+      const es = await etrade.status();
+      if (!es.connected) {
+        if (Date.now() - (state.auto.etradeWarnAt || 0) > 30 * 60000) {
+          state.auto.etradeWarnAt = Date.now();
+          log("warn", `AUTO waiting: E*TRADE is ${es.state} — authorise it on the Broker page`);
+        }
+        continue;
       }
-      return;
     }
+    ready.push(desk);
   }
-  state.auto.lastScanAt = Date.now();
+  if (!ready.length) return;
+
+  for (const desk of ready) state.auto.lastScanAt[desk] = Date.now();
 
   let picks = await autoScan(session, t);
   picks = picks.filter((c) => c.dir > 0);
-  const p = picks[0];
+  if (!picks.length) return;
+
+  for (const desk of ready) {
+    // Re-read flatness each time round: the desk before this one may have
+    // just filled a slot, and a desk that lost its own slot mid-loop must not
+    // open a second trade.
+    if (!autoFlat(desk)) continue;
+    await autoEnterDesk(t, desk, session, picks)
+      .catch((e) => log("error", `autoDecide ${deskName(desk)}: ${e.message}`));
+  }
+}
+
+/** Has this desk waited out the re-entry spacing since its last look? */
+function autoReentryReady(desk, t) {
+  const cfg = state.config;
+  const day = state.day;
+  if (cfg.autoReentryMinutes <= 0) return state.auto.lastEntryKey[desk] !== day.key;
+  return Date.now() - (state.auto.lastScanAt[desk] || 0) >= cfg.autoReentryMinutes * 60000;
+}
+
+async function autoEnterDesk(t, desk, session, picks) {
+  const cfg = state.config;
+  const day = state.day;
+
+  // No two desks in the same stock. Holding one name at both firms is one
+  // bigger position with extra steps, and it doubles the concentration that
+  // one-trade-at-a-time exists to limit.
+  const taken = autoHeldSymbols();
+  const p = picks.find((c) => !taken.has(String(c.symbol || "").toUpperCase()));
   if (!p) return;
 
   // Price off the side we have to cross, from the scan's own quote.
@@ -1410,8 +1543,8 @@ async function autoDecide(t) {
     status: "pending", opened: Date.now(), openedKey: day.key,
     closed: null, exit: null, why: "", pnl: 0, last: ref, orders: {},
   };
-  state.auto.position = pos;
-  state.auto.lastEntryKey = day.key;
+  setAutoPos(desk, pos);
+  state.auto.lastEntryKey[desk] = day.key;
 
   if (pos.kind === "paper") {
     pos.entry = round2(ref + p.dir * 0.01);
@@ -1434,7 +1567,7 @@ async function autoDecide(t) {
       pos.status = "closed";
       pos.why = `submit error: ${e.message.slice(0, 60)}`;
       pos.closed = Date.now();
-      state.auto.position = null;
+      setAutoPos(desk, null);
       log("error", `auto ${p.symbol} entry: ${e.message}`);
       save();
       return;
@@ -1651,9 +1784,26 @@ async function autoTrailEtrade(pos, want, price) {
 }
 
 /** Watch the open auto position: fills, P&L, and the underwater warning. */
+/**
+ * Walk every desk's open position.
+ *
+ * Each is managed on its own: a gateway outage at one desk must not stop the
+ * other's stop from being raised, and an error in one must not skip the next.
+ */
 async function autoManage() {
-  const pos = state.auto.position;
-  if (!pos || pos.status === "closed") return;
+  for (const desk of DESKS) {
+    const pos = autoPos(desk);
+    if (!pos || pos.status === "closed") continue;
+    // A paper trade needs nothing live. An E*TRADE position is managed even
+    // with IBKR down — its fills, its stop and its close are E*TRADE's, and
+    // only the mark-to-market price goes stale.
+    const reachable = pos.kind === "paper" || desk === "etrade" || gwStatus.authenticated;
+    if (!reachable) continue;
+    await autoManageOne(pos).catch((e) => log("error", `autoManage ${deskName(desk)}: ${e.message}`));
+  }
+}
+
+async function autoManageOne(pos) {
   const cfg = state.config;
 
   const q = (await snapshot([pos.conid])).get(pos.conid);
@@ -1718,7 +1868,7 @@ async function autoManage() {
           pos.status = "closed";
           pos.why = `entry ${parent.status}`;
           pos.closed = Date.now();
-          state.auto.position = null;
+          setAutoPos(posBroker(pos), null);
           log("warn", `AUTO ${pos.symbol} entry ${parent.status}`);
           save();
           return;
@@ -1835,7 +1985,7 @@ async function autoManageEtrade(pos) {
       pos.status = "closed";
       pos.why = `submit error: ${pos.lostSubmit.error.slice(0, 60)}`;
       pos.closed = Date.now();
-      state.auto.position = null;
+      setAutoPos(posBroker(pos), null);
       log("error", `AUTO ${pos.symbol} E*TRADE entry never reached the order book (${pos.lostSubmit.error}) — slot freed`);
       save();
       return true;
@@ -1861,7 +2011,7 @@ async function autoManageEtrade(pos) {
       pos.status = "closed";
       pos.why = `entry ${parent.rawStatus}`;
       pos.closed = Date.now();
-      state.auto.position = null;
+      setAutoPos(posBroker(pos), null);
       log("warn", `AUTO ${pos.symbol} E*TRADE entry ${parent.rawStatus}`);
       save();
       return true;
@@ -1909,7 +2059,7 @@ function autoClosePos(pos, px, why) {
   pos.pnl = round2(pos.dir * (pos.exit - (pos.entry ?? pos.ref)) * pos.qty - costs(pos.qty, pos.entry ?? pos.ref, pos.exit, pos.dir));
   state.auto.closed.unshift(pos);
   state.auto.closed = state.auto.closed.slice(0, 200);
-  state.auto.position = null;
+  setAutoPos(posBroker(pos), null);
   state.auto.warnedAt = 0;
   log("trade", `AUTO ${pos.symbol} closed (${why}) @ ${pos.exit} → ${pos.pnl >= 0 ? "+" : "−"}$${Math.abs(pos.pnl).toFixed(2)}`);
   notify.exited(pos);
@@ -1927,9 +2077,23 @@ function autoClosePos(pos, px, why) {
  * `closing` position still fails autoFlat(), so no second trade can open while
  * a close is unconfirmed.
  */
-async function autoCloseManual(why = "manual") {
-  const pos = state.auto.position;
-  if (!pos || pos.status === "closed") throw new Error("No open auto position");
+/**
+ * Close one desk's position by hand. With no stop loss this is the only exit
+ * from a loser, so it names its desk rather than guessing: closing "the"
+ * position when two are open would be a coin flip with real money.
+ */
+async function autoCloseManual(why = "manual", desk) {
+  if (desk === undefined) {
+    const open = autoOpenPositions();
+    if (!open.length) throw new Error("No open auto position");
+    if (open.length > 1) {
+      throw new Error(`Two positions are open (${open.map((o) => `${deskName(posBroker(o))} ${o.symbol}`).join(", ")}) — say which desk to close`);
+    }
+    desk = posBroker(open[0]);
+  }
+  if (!DESKS.includes(desk)) throw new Error(`Unknown desk ${desk}`);
+  const pos = autoPos(desk);
+  if (!pos || pos.status === "closed") throw new Error(`No open auto position at ${deskName(desk)}`);
   if (pos.closing) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
 
   if (pos.kind === "paper") { autoClosePos(pos, pos.last, why); return pos; }
@@ -2075,8 +2239,23 @@ async function autoCloseEtrade(pos, why) {
   return pos;
 }
 
+/** One position, dressed for the page. */
+function autoPosView(pos) {
+  if (!pos) return null;
+  return {
+    ...pos,
+    heldDays: Math.max(0, Math.round((Date.now() - pos.opened) / 86400000)),
+    downPct: pos.entry ? round2(pos.dir * (pos.last / pos.entry - 1) * -100) : 0,
+  };
+}
+
 function autoStatus() {
-  const pos = state.auto.position;
+  // `pos` is kept for clients that still read a single position — the Flutter
+  // app, and anything else written before the desks became independent. It is
+  // whichever one is open, or the first of two. Everything current reads
+  // `positions` and `desks` instead.
+  const open = autoOpenPositions();
+  const pos = open[0] || null;
   const cfg = state.config;
   const closed = state.auto.closed;
   const wins = closed.filter((p) => p.pnl > 0).length;
@@ -2090,9 +2269,16 @@ function autoStatus() {
     bigProfitUsd: cfg.autoBigProfitUsd,
     bigTrailPct: cfg.autoBigTrailPct,
     sizing: "cash-only",     // stated so no UI can imply leverage is used
-    // Where new trades go, and whether that desk can take one. The open
-    // position (below) carries its own broker.
+    // Where new trades go. Both desks can be on at once and each carries its
+    // own position, so this is a list — `broker` is the legacy single answer.
     broker: autoDesk(),
+    desks: DESKS.map((d) => ({
+      id: d,
+      name: deskName(d),
+      enabled: autoEnabledDesks().includes(d),
+      flat: autoFlat(d),
+      position: autoPosView(autoPos(d)),
+    })),
     etrade: {
       state: etradeSeen.state,
       connected: !!etradeSeen.connected,
@@ -2116,13 +2302,11 @@ function autoStatus() {
     stopLoss: null,          // stated explicitly so no UI can imply one exists
     flat: autoFlat(),
     closing: !!pos?.closing, // a hand close is sent but not confirmed filled
-    position: pos
-      ? {
-          ...pos,
-          heldDays: Math.max(0, Math.round((Date.now() - pos.opened) / 86400000)),
-          downPct: pos.entry ? round2(pos.dir * (pos.last / pos.entry - 1) * -100) : 0,
-        }
-      : null,
+    position: autoPosView(pos),
+    positions: {
+      ibkr: autoPosView(autoPos("ibkr")),
+      etrade: autoPosView(autoPos("etrade")),
+    },
     closed: closed.slice(0, 50),
     trades: closed.length,
     wins,
@@ -2160,12 +2344,9 @@ async function tick() {
 
     // MANAGE FIRST, ALWAYS. An open position is money at risk; finding the
     // next trade is not. If one of them has to be skipped because the gateway
-    // is slow, it must never be this one.
-    // A position at E*TRADE is managed even with IBKR down: its fills, its stop
-    // and its close are E*TRADE's, and only the mark-to-market price goes stale.
-    if (gwStatus.authenticated || state.auto.position?.kind === "paper" || posBroker(state.auto.position) === "etrade") {
-      await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
-    }
+    // is slow, it must never be this one. autoManage decides per desk whether
+    // that desk is reachable, so there is nothing to gate out here.
+    await autoManage().catch((e) => log("error", `autoManage: ${e.message}`));
     // Then look for an entry. autoDecide re-checks the session, the arm switch
     // and the re-entry spacing for itself, so this stays one call.
     if (gwStatus.authenticated) {
@@ -2311,14 +2492,24 @@ function setConfig(body) {
   }
   // The session switches are booleans, so LIMITS (a numeric range check) has
   // nothing to say about them.
-  for (const k of ["autoPremarket", "autoAfterHours"]) {
+  for (const k of ["autoPremarket", "autoAfterHours", "autoDeskIbkr", "autoDeskEtrade"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
   // Long only is not a switch. Asking for shorts is refused, not ignored.
   if (body.autoLongOnly === false) throw new Error("AUTO is long-only; shorts cannot be turned on");
+  // Legacy single-desk setting. It still means what it used to — THIS desk
+  // and not the other — so an older client keeps behaving the way it reads.
+  // New clients send autoDeskIbkr / autoDeskEtrade and can have both.
   if (body.autoBroker !== undefined) {
     if (!["ibkr", "etrade"].includes(body.autoBroker)) throw new Error("autoBroker must be ibkr or etrade");
     next.autoBroker = body.autoBroker;
+    if (body.autoDeskIbkr === undefined) next.autoDeskIbkr = body.autoBroker === "ibkr";
+    if (body.autoDeskEtrade === undefined) next.autoDeskEtrade = body.autoBroker === "etrade";
+  }
+  // Both desks off is not a setting, it is AUTO switched off while claiming
+  // to be on. Refuse it and say so rather than leaving a silent dead end.
+  if (next.autoDeskIbkr === false && next.autoDeskEtrade === false) {
+    throw new Error("At least one desk must stay on — turn AUTO off instead");
   }
   state.config = next;
   log("info", `config updated: ${JSON.stringify(body)}`);
@@ -2413,19 +2604,25 @@ const server = http.createServer(async (req, res) => {
       }
       state.config.autoEnabled = on;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · trades at ${deskName(autoDesk())} · ${state.config.autoFundsPct}% of free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
       save();
       return send(200, status());
     }
     // Close the auto position by hand. With no stop this is the only way out
     // of a loser, so it is a first-class route, not buried in /close.
     if (req.method === "POST" && p === "/auto/close") {
+      // `broker` says which desk to close. It is optional only while exactly
+      // one position is open; with two, autoCloseManual refuses rather than
+      // picking one, because picking one would be a coin flip with real money.
+      const b = await readBody(req).catch(() => ({}));
+      const desk = b && b.broker !== undefined ? String(b.broker) : undefined;
+      let closed;
       try {
-        await autoCloseManual("manual");
+        closed = await autoCloseManual("manual", desk);
       } catch (e) {
         return send(400, { error: e.message });
       }
-      log("warn", `AUTO position closed by hand (${email})`);
+      log("warn", `AUTO ${deskName(posBroker(closed))} ${closed.symbol} closed by hand (${email})`);
       return send(200, status());
     }
     if (req.method === "POST" && p === "/kill") {
@@ -2436,8 +2633,13 @@ const server = http.createServer(async (req, res) => {
       // A kill switch that left a naked no-stop position open would be a kill
       // switch in name only.
       state.config.autoEnabled = false;
-      if (state.auto.position && state.auto.position.status !== "closed") {
-        await autoCloseManual("kill switch").catch((e) => log("error", `auto kill: ${e.message}`));
+      // Every desk, not "the" desk: a kill switch that closed one of two open
+      // positions and left the other naked would be a kill switch in name only.
+      for (const d of DESKS) {
+        const ap = autoPos(d);
+        if (ap && ap.status !== "closed") {
+          await autoCloseManual("kill switch", d).catch((e) => log("error", `auto kill ${deskName(d)}: ${e.message}`));
+        }
       }
       save();
       return send(200, status());

@@ -140,7 +140,11 @@ E._setEtradeDesk(createDesk({ base: "http://etrade.test", token: () => TOKEN, po
 const T = (min) => ({ key: "2026-12-21", min, sec: 0, wd: "Mon" });
 const order = (id) => et.orders.find((o) => o.orderId === String(id));
 const fill = (id, px, qty) => Object.assign(order(id), { status: "EXECUTED", avgExecutionPrice: px, filledQuantity: qty ?? order(id).quantity });
-const pos = () => E.state.auto.position;
+// One slot per desk now. Most tests run with a single desk switched on, so
+// pos() still means "the position" for them; posAt() names a desk when both
+// are working.
+const posAt = (desk) => E.state.auto.positions[desk];
+const pos = () => posAt("ibkr") || posAt("etrade");
 async function manage() {
   if (pos()) pos().etCheckAt = 0;
   await E.autoManage();
@@ -152,8 +156,10 @@ ibkr.movers = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "J
   // two funds: one the name gives away, one it does not (IBKR's VXUS: no "ETF" in the name)
   .concat([{ conid: 2001, symbol: "SOXL", name: "DIREXION DLY SEMI BULL 3X" }, { conid: 2002, symbol: "VXUS", name: "VG TOTAL INTL STOCK" }]);
 function fresh(symbol, conid, last, prev, o) {
-  E.state.auto.position = null;
-  E.state.auto.lastScanAt = 0;
+  E.state.auto.positions.ibkr = null;
+  E.state.auto.positions.etrade = null;
+  E.state.auto.lastScanAt = {};
+  E.state.auto.lastEntryKey = {};
   for (const m of ibkr.movers) quote(m.conid, 10, 10); // flat: under autoMinMovePct
   quote(conid, last, prev, o);
 }
@@ -479,6 +485,125 @@ async function test(name, fn) {
 
   await test("autoBroker rejects anything but ibkr / etrade", async () => {
     assert.throws(() => E.setConfig({ autoBroker: "schwab" }), /autoBroker/);
+  });
+
+  // ---- both desks at once -------------------------------------------
+  //
+  // This is what the single autoBroker setting made impossible: turning one
+  // desk on turned the other off, so the money at the quiet desk sat idle.
+
+  const bothDesks = () => E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: true });
+
+  await test("both desks on: one tick opens a trade at EACH, in different stocks", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    quote(1008, 25, 23);            // a second riser, for the second desk
+    const etBefore = et.submits.length;
+    const ibBefore = ibkr.orders.length;
+
+    await E.autoDecide(T(600));
+
+    assert.strictEqual(et.submits.length, etBefore + 1, "E*TRADE got exactly one order");
+    assert.strictEqual(ibkr.orders.length, ibBefore + 1, "IBKR got exactly one order");
+    assert.ok(posAt("ibkr"), "IBKR holds a position");
+    assert.ok(posAt("etrade"), "E*TRADE holds a position");
+    assert.strictEqual(posAt("ibkr").broker, "ibkr");
+    assert.strictEqual(posAt("etrade").broker, "etrade");
+    assert.notStrictEqual(
+      posAt("ibkr").symbol, posAt("etrade").symbol,
+      "the two desks are never put into the same stock",
+    );
+    // Each sized from its OWN cash: E*TRADE $30,000 -> 90% = $27,000;
+    // IBKR $5,000 -> 90% = $4,500.
+    assert.strictEqual(posAt("etrade").notional <= 27000, true);
+    assert.strictEqual(posAt("ibkr").notional <= 4500, true);
+  });
+
+  await test("only one riser: the first desk takes it, the second takes nothing", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);   // exactly one name qualifies
+    const etBefore = et.submits.length;
+    const ibBefore = ibkr.orders.length;
+
+    await E.autoDecide(T(600));
+
+    const opened = (et.submits.length - etBefore) + (ibkr.orders.length - ibBefore);
+    assert.strictEqual(opened, 1, "one qualifying stock means one order, not two");
+  });
+
+  await test("a desk already holding something is skipped; the flat one still trades", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    quote(1008, 25, 23);
+    await E.autoDecide(T(600));     // both fill their slot
+    assert.ok(posAt("ibkr") && posAt("etrade"));
+
+    // Free ONE desk and let the clock move past the re-entry spacing.
+    E.state.auto.positions.etrade = null;
+    E.state.auto.lastScanAt = {};
+    quote(1009, 40, 36);            // a third riser for the freed desk
+    const ibBefore = ibkr.orders.length;
+    const etBefore = et.submits.length;
+
+    await E.autoDecide(T(610));
+
+    assert.strictEqual(ibkr.orders.length, ibBefore, "the full desk got nothing");
+    assert.strictEqual(et.submits.length, etBefore + 1, "the flat desk traded");
+  });
+
+  await test("the scan runs ONCE for two desks, not once each", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    quote(1008, 25, 23);
+    ibkr.scanTypes.length = 0;
+    E.state.auto.lastUniverseAt = 0;
+
+    await E.autoDecide(T(600));
+
+    // Whatever the scan asks IBKR for, it asks once — not twice over.
+    const counts = {};
+    for (const t of ibkr.scanTypes) counts[t] = (counts[t] || 0) + 1;
+    for (const [t, n] of Object.entries(counts)) {
+      assert.strictEqual(n, 1, `scanner ${t} was run ${n} times for one decision`);
+    }
+  });
+
+  await test("closing names its desk; with two open it refuses to guess", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 105, 100);
+    quote(1008, 25, 23);
+    await E.autoDecide(T(600));
+    assert.ok(posAt("ibkr") && posAt("etrade"), "two positions are open");
+
+    await assert.rejects(() => E.autoCloseManual("manual"), /say which desk/);
+
+    // Named, it closes that one and leaves the other alone.
+    const keep = posAt("ibkr").symbol;
+    await E.autoCloseManual("manual", "etrade");
+    assert.ok(posAt("ibkr"), "the IBKR position is untouched");
+    assert.strictEqual(posAt("ibkr").symbol, keep);
+  });
+
+  await test("both desks off is refused — that is AUTO off, pretending to be on", async () => {
+    bothDesks();
+    assert.throws(
+      () => E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: false }),
+      /At least one desk/,
+    );
+    // And the refusal changed nothing.
+    assert.strictEqual(E.state.config.autoDeskIbkr, true);
+    assert.strictEqual(E.state.config.autoDeskEtrade, true);
+  });
+
+  await test("the legacy autoBroker setting still means ONE desk", async () => {
+    bothDesks();
+    E.setConfig({ autoBroker: "ibkr" });
+    assert.strictEqual(E.state.config.autoDeskIbkr, true);
+    assert.strictEqual(E.state.config.autoDeskEtrade, false, "the other desk is switched off");
+    E.setConfig({ autoBroker: "etrade" });
+    assert.strictEqual(E.state.config.autoDeskIbkr, false);
+    assert.strictEqual(E.state.config.autoDeskEtrade, true);
+    bothDesks();
   });
 
   quiet.log(`\n${passed} passed`);

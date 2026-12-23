@@ -88,6 +88,8 @@ export interface AutoPosition {
   /** Always null. This mode never places a LOSS stop — see nova-engine.cjs AUTO. */
   stop: null;
   notional: number;
+  /** A close order is away but the broker has not confirmed the fill yet. */
+  closing?: boolean;
   status: "pending" | "open" | "closed";
   opened: number;
   closed: number | null;
@@ -125,6 +127,16 @@ export interface AutoStatus {
   live?: boolean;
   longOnly: boolean;
   reentryMinutes: number;
+  /** Every desk: whether it is switched on, flat, and what it holds. */
+  desks?: {
+    id: "ibkr" | "etrade";
+    name: string;
+    enabled: boolean;
+    flat: boolean;
+    position: AutoPosition | null;
+  }[];
+  /** The open position at each desk. Both can be filled at once. */
+  positions?: Partial<Record<"ibkr" | "etrade", AutoPosition | null>>;
   /** Trade the 04:00–09:30 ET session. */
   premarket?: boolean;
   /** Trade the 16:00–20:00 ET session. */
@@ -239,9 +251,24 @@ export const setEngineAuto = (enabled: boolean, confirm?: string) =>
   engineFetch<EngineStatus>("/auto", { enabled, confirm });
 
 /** Which desk the auto-trader sends NEW trades to. An open position stays where it is. */
-export const setEngineAutoBroker = (broker: "ibkr" | "etrade") =>
-  engineFetch<EngineStatus>("/config", { autoBroker: broker });
+/**
+ * Turn one desk on or off, leaving the other alone.
+ *
+ * This replaced setEngineAutoBroker, which sent a single autoBroker value —
+ * so switching a desk on switched the other off, and only one account could
+ * ever be working. The engine refuses to have both off: that is the auto
+ * trader switched off while still claiming to be armed.
+ */
+export const setEngineAutoDesk = (broker: "ibkr" | "etrade", enabled: boolean) =>
+  engineFetch<EngineStatus>("/config", {
+    [broker === "ibkr" ? "autoDeskIbkr" : "autoDeskEtrade"]: enabled,
+  });
 
 /** Close the auto position at market — with no stop, the only exit from a loser. */
-export const closeEngineAuto = () => engineFetch<EngineStatus>("/auto/close", {});
+/**
+ * Close one desk's auto position. The desk is optional only while a single
+ * position is open; with two the engine refuses to guess which one was meant.
+ */
+export const closeEngineAuto = (broker?: "ibkr" | "etrade") =>
+  engineFetch<EngineStatus>("/auto/close", broker ? { broker } : {});
 export const closeEnginePosition = (id: string) => engineFetch<EngineStatus>("/close", { id });

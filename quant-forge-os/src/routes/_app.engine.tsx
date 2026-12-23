@@ -9,8 +9,8 @@ import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
 import { fmtMoney } from "@/lib/market-data";
 import {
-  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto, setEngineAutoBroker,
-  type AutoStatus, type EngineStatus,
+  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto, setEngineAutoDesk,
+  type AutoPosition, type AutoStatus, type EngineStatus,
 } from "@/lib/api/engine";
 import { getAllBalances } from "@/lib/api/multi-broker";
 import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
@@ -112,9 +112,17 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
     onSuccess: (s) => { refresh(s); toast.warning("Kill switch: everything flattened, auto-trader OFF"); },
     onError: (e: Error) => toast.error(e.message),
   });
-  const moveDesk = useMutation({
-    mutationFn: (b: BrokerId) => setEngineAutoBroker(b),
-    onSuccess: (s, b) => { refresh(s); toast.success(`New auto trades go to ${brokerInfo(b).name}`); },
+  // Each desk is switched on or off on its own. This used to be one choice
+  // between the two — "trade here" moved the auto-trader to that broker and
+  // silently turned the other off — so one funded account always sat idle.
+  // They are two accounts at two firms with two balances; each gets its own
+  // slot, and both can hold a trade at the same time.
+  const toggleDesk = useMutation({
+    mutationFn: (v: { broker: BrokerId; on: boolean }) => setEngineAutoDesk(v.broker, v.on),
+    onSuccess: (s, v) => {
+      refresh(s);
+      toast.success(`${brokerInfo(v.broker).name}: ${v.on ? "will take new trades" : "no new trades"}`);
+    },
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -142,8 +150,9 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
             </span>
           </div>
           <p className="text-sm text-muted-foreground mt-0.5">
-            One trade at a time · {auto.fundsPct}% of free cash, never borrowed · the winner runs and
-            a profit stop follows it · no stop loss · runs on the server
+            One trade per desk, both brokers at once · {auto.fundsPct}% of that desk's free cash,
+            never borrowed · the winner runs and a profit stop follows it · no stop loss · runs on
+            the server
           </p>
         </div>
         <button
@@ -173,32 +182,44 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         {BROKERS.map((b) => {
           const r = deskOf(b.id);
-          // An engine from before E*TRADE support sends no broker: it trades IBKR.
-          const tradesHere = b.id === (auto.broker ?? "ibkr");
+          const desk = auto.desks?.find((d) => d.id === b.id);
+          // An engine from before the desks became independent sends no list:
+          // there, `broker` names the single desk and switching is exclusive.
+          const tradesHere = desk ? desk.enabled : b.id === (auto.broker ?? "ibkr");
+          const canSwitch = !!auto.desks;
+          const switching = toggleDesk.isPending && toggleDesk.variables?.broker === b.id;
+          const held = desk?.position ?? auto.positions?.[b.id] ?? null;
           return (
-            <div key={b.id} className="rounded-2xl glass p-4">
+            <div key={b.id} className={cn("rounded-2xl glass p-4", !tradesHere && "opacity-80")}>
               <div className="flex items-center gap-2">
                 <BrokerBadge broker={b.id} />
                 <span className="text-sm font-semibold">{brokerInfo(b.id).name}</span>
-                {tradesHere ? (
-                  <span className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold bg-bull/15 text-bull">
-                    trades here
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!auto.broker || moveDesk.isPending}
-                    onClick={() => {
-                      if (window.confirm(`Send the auto-trader's NEW trades to ${brokerInfo(b.id).name}? An open position stays where it is.`)) {
-                        moveDesk.mutate(b.id);
-                      }
-                    }}
-                    className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold bg-surface-2 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                  >
-                    {moveDesk.isPending ? "switching…" : "trade here"}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={!canSwitch || switching}
+                  title={canSwitch ? undefined : "This engine build trades one desk at a time — deploy the current nova-engine"}
+                  onClick={() => {
+                    if (tradesHere && !window.confirm(`Stop opening NEW trades at ${brokerInfo(b.id).name}? Anything already open there stays open and is still managed.`)) return;
+                    toggleDesk.mutate({ broker: b.id, on: !tradesHere });
+                  }}
+                  className={cn(
+                    "ml-auto inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[10px] font-semibold transition disabled:opacity-50",
+                    tradesHere
+                      ? "bg-bull/15 text-bull hover:bg-bull/25"
+                      : "bg-surface-2 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {switching
+                    ? <Loader2 className="h-3 w-3 animate-spin" />
+                    : <span className={cn("size-1.5 rounded-full", tradesHere ? "bg-bull" : "bg-muted-foreground")} />}
+                  {tradesHere ? "trades here" : "off"}
+                </button>
               </div>
+              {held && held.status !== "closed" && (
+                <div className="mt-2 text-[10px] text-muted-foreground num">
+                  Holding {held.symbol} — {held.qty} sh
+                </div>
+              )}
               {r && !r.ok ? (
                 <div className="mt-3 text-[11px] text-bear">Did not answer — {r.error}</div>
               ) : (
@@ -239,8 +260,13 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
               )}
               {!tradesHere && b.id === "ibkr" && (
                 <div className="mt-2 text-[10px] text-muted-foreground">
-                  No orders go here. IBKR still supplies the auto-trader's scanner and quotes, so its
-                  gateway has to stay logged in.
+                  No new orders go here. IBKR still supplies the auto-trader's scanner and quotes,
+                  so its gateway has to stay logged in either way.
+                </div>
+              )}
+              {!tradesHere && b.id === "etrade" && (
+                <div className="mt-2 text-[10px] text-muted-foreground">
+                  No new orders go here. Anything already open stays open and is still managed.
                 </div>
               )}
             </div>
@@ -427,7 +453,7 @@ function GatewayBadge({ st }: { st: EngineStatus }) {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-trader — one position at a time, held until +$target, NO stop loss
+// Auto-trader — one position per desk, the winner runs, NO stop loss
 // ---------------------------------------------------------------------------
 //
 // The panel states the downside in plain words on purpose. A trade with a
@@ -446,12 +472,19 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
     onError: (e: Error) => toast.error(e.message),
   });
   const closeNow = useMutation({
-    mutationFn: closeEngineAuto,
+    // The desk is named: two trades can be open at once and the engine refuses
+    // to guess which one a bare "close" meant.
+    mutationFn: (broker?: BrokerId) => closeEngineAuto(broker),
     onSuccess: () => { refresh(); toast.success("Position closed"); },
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const p = auto.position;
+  // Every desk that is holding something, not just one. `position` alone is
+  // the old single slot, still sent for the Flutter app — it is read here only
+  // when the engine on the server predates the independent desks.
+  const open: AutoPosition[] = auto.desks
+    ? auto.desks.map((d) => d.position).filter((x): x is AutoPosition => !!x && x.status !== "closed")
+    : auto.position ? [auto.position] : [];
   const busy = arm.isPending || closeNow.isPending;
 
   return (
@@ -463,7 +496,8 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
             Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
           </div>
           <div className="text-[11px] text-muted-foreground">
-            {auto.fundsPct}% of free cash per trade (no leverage) · profit stop arms at +${fmtMoney(auto.minProfitUsd)} then trails · one at a time · no stop loss
+            {auto.fundsPct}% of that desk's free cash per trade (no leverage) · profit stop arms at
+            +${fmtMoney(auto.minProfitUsd)} then trails · one trade per desk · no stop loss
           </div>
         </div>
         <button
@@ -485,8 +519,8 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
         </div>
       )}
 
-      {p ? (
-        <div className="rounded-xl hairline p-3 space-y-2">
+      {open.length > 0 ? open.map((p) => (
+        <div key={p.id} className="rounded-xl hairline p-3 space-y-2">
           <div className="flex items-center gap-2">
             <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-bold", p.dir > 0 ? "bg-bull/15 text-bull" : "bg-bear/15 text-bear")}>
               {p.dir > 0 ? "LONG" : "SHORT"}
@@ -530,11 +564,12 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
           )}
           {p.pnl < 0 && (
             <div className="text-[11px] text-bear">
-              Down {Math.abs(p.downPct ?? 0).toFixed(1)}%. There is no stop loss — this is held until it
-              recovers, and no new trade can open until it closes.
+              Down {Math.abs(p.downPct ?? 0).toFixed(1)}%. There is no stop loss — this is held until
+              it recovers, and this desk opens nothing new until it closes. The other desk is not
+              held back by it.
             </div>
           )}
-          {auto.closing ? (
+          {p.closing ? (
             <div className="rounded-lg border border-bear/45 bg-bear/10 p-2.5 text-[11px] text-bear">
               {p.broker === "etrade"
                 ? "Close order sent — waiting for E*TRADE to confirm the fill. The shares are still held and the profit stop has been cancelled. If this does not clear, close it on E*TRADE with a limit order."
@@ -542,7 +577,10 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
             </div>
           ) : (
             <button
-              onClick={() => { if (window.confirm(`Close ${p.symbol} at market now?`)) closeNow.mutate(); }}
+              onClick={() => {
+                const at = brokerInfo(p.broker === "etrade" ? "etrade" : "ibkr").name;
+                if (window.confirm(`Close ${p.symbol} at ${at}, at market, now?`)) closeNow.mutate(p.broker);
+              }}
               disabled={busy}
               className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-bear/15 text-bear hover:bg-bear/25 text-[11px] font-semibold transition disabled:opacity-60"
             >
@@ -550,9 +588,9 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
             </button>
           )}
         </div>
-      ) : (
+      )) : (
         <div className="text-[11px] text-muted-foreground">
-          Flat. {auto.enabled
+          Flat at both desks. {auto.enabled
             ? "The next qualifying setup opens a trade automatically."
             : "Nothing will open while this is off."}
         </div>
@@ -574,9 +612,10 @@ function AutoTrader({ auto }: { auto: AutoStatus }) {
             <DialogDescription asChild>
               <ul className="list-disc pl-4 space-y-1 text-xs">
                 <li>
-                  Sized at {auto.fundsPct}% of whichever broker's <strong>free cash</strong> is used —
-                  never buying power, so nothing is borrowed and a margin call cannot happen.
-                  Capped at ${fmtMoney(auto.maxNotionalUsd)}. One position at a time.
+                  Sized at {auto.fundsPct}% of each desk's own <strong>free cash</strong> — never
+                  buying power, so nothing is borrowed and a margin call cannot happen. Capped at
+                  ${fmtMoney(auto.maxNotionalUsd)}. One position per desk: both brokers can hold a
+                  trade at the same time, always in different stocks.
                 </li>
                 <li className="text-bull">
                   No fixed target: a winner keeps running. Once it earns +${fmtMoney(auto.minProfitUsd)}
