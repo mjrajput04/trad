@@ -8,7 +8,7 @@
 // file agrees with the broker to the cent, so does the page.
 
 import { computeRealized, dayKey, inWalkOrder, summarizeDesk } from "../src/lib/pnl.ts";
-import { feesForFilled, keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "../src/lib/trade-merge.ts";
+import { COMMISSION_WAIT_MS, feesForFilled, keepArchivedRow, mergeHistory, provisionalFills, readAllRows, readyToSave } from "../src/lib/trade-merge.ts";
 
 let passed = 0;
 let failed = 0;
@@ -328,6 +328,32 @@ section("4. Where the archive and the broker disagree, the broker stands");
   ok("newest first", merged.map((x) => x.time).join() === "9,5,2,1");
   ok("nothing live: the archive as it is", mergeHistory(archived, []).length === 3);
   ok("nothing archived: the broker as it is", mergeHistory([], live).length === 2);
+}
+{
+  // The one thing the saved row knows better: what the fill cost. On 23 Dec
+  // IBKR returned four of the 22nd's five fills with no commission field.
+  const live22 = DEC22.map((t, i) => (i === 0 ? t : { ...t, commission: 0, commissionUnknown: true }));
+  near("as IBKR then lists it, the 22nd costs 1.00 and reads 205.84", computeRealized(mergeHistory([], live22)).total, 205.84);
+  const m = mergeHistory(DEC22, live22);
+  near("with the saved rows, it costs what it cost: 203.42", computeRealized(m).total, 203.42);
+  ok("and no row is left saying its commission is unknown", m.length === 5 && m.every((x) => !x.commissionUnknown));
+  ok("with nothing saved, the rows still say so", mergeHistory([], live22).filter((x) => x.commissionUnknown).length === 4);
+  ok("a saved row for some other fill is no help", mergeHistory([{ ...DEC22[4], executionId: "another" }], [live22[4]])[0].commissionUnknown === true);
+  // What the broker does say stands, a zero included.
+  const sale = DEC22[4];
+  ok("a commission the broker lists stands over the saved one", mergeHistory([{ ...sale, commission: 9.99 }], [sale])[0].commission === 1.42);
+  ok("and a listed commission of nothing is nothing", mergeHistory([{ ...sale, commission: 9.99 }], [{ ...sale, commission: 0 }])[0].commission === 0);
+  ok("only the commission is taken: the live row's quantity stands", mergeHistory([{ ...sale, quantity: 1, commission: 1.42 }], [{ ...sale, commission: 0, commissionUnknown: true }])[0].quantity === 41);
+
+  // What may be saved, since a saved row is never corrected.
+  const at = et(23, "12:00:00");
+  ok("a finished fill is saved", readyToSave(sale, at));
+  ok("a fill whose order is still working is not", !readyToSave({ ...sale, working: true }, at));
+  ok("a fill a minute old with no commission yet waits for it", !readyToSave({ ...sale, time: at - 60_000, commission: 0, commissionUnknown: true }, at));
+  ok("with its commission it is saved at once", readyToSave({ ...sale, time: at - 60_000 }, at));
+  ok("after ten minutes it is saved without", readyToSave({ ...sale, time: at - COMMISSION_WAIT_MS, commission: 0, commissionUnknown: true }, at));
+  ok("a day-old fill with no commission is saved: the fill matters more than its fee", readyToSave({ ...sale, commission: 0, commissionUnknown: true }, at));
+  ok("no id, no time, no symbol, no quantity or no price: not a trade", [{ executionId: "" }, { time: 0 }, { symbol: "" }, { quantity: 0 }, { price: 0 }].every((x) => !readyToSave({ ...sale, ...x }, at)));
 }
 
 // ------------------------------------------------- 5. fills not yet reported

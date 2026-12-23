@@ -999,6 +999,16 @@ export interface Trade {
    */
   orderId?: string;
   /**
+   * The broker's row carried no commission at all. That is not a commission
+   * of nothing, and `commission` (0 here) must not be read as one.
+   *
+   * IBKR lists an execution's commission for a while and then stops: on
+   * 23 Dec 2026, four of the five executions of the 22nd came back at 15:21 UTC
+   * without the field they had carried at 14:08 (1.00, 0.00, 0.00 and 1.42).
+   * The fill is the same fill; what it cost is then only in the saved history.
+   */
+  commissionUnknown?: boolean;
+  /**
    * The order behind this row is still working. What has filled so far is a
    * trade like any other, but the quantity can still grow, so the row is not
    * final. Only where a "trade" is built from an order (E*TRADE).
@@ -1033,6 +1043,8 @@ async function askTradesOnce(): Promise<Trade[]> {
     price: parseIBKRNum(t.price),
     time: typeof t.trade_time_r === "number" ? t.trade_time_r : Date.parse(t.trade_time ?? "") || 0,
     commission: parseIBKRNum(t.commission),
+    // A row with no commission on it is not a row that cost nothing (see Trade).
+    ...(t.commission === undefined || t.commission === null || t.commission === "" ? { commissionUnknown: true } : {}),
     netAmount: parseIBKRNum(t.net_amount),
     orderRef: String(t.order_ref ?? ""),
     orderId: t.order_id !== undefined && t.order_id !== null ? String(t.order_id) : undefined,

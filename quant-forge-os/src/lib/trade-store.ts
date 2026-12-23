@@ -5,7 +5,7 @@
 
 import { supabase } from "@/integrations/supabase/client";
 import { activeBroker, BROKERS, type BrokerId } from "./broker";
-import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows } from "./trade-merge";
+import { keepArchivedRow, mergeHistory, provisionalFills, readAllRows, readyToSave } from "./trade-merge";
 import { summarizeDesk } from "./pnl";
 
 const BROKER_IDS: readonly BrokerId[] = BROKERS.map((b) => b.id);
@@ -54,11 +54,10 @@ const tradesTable = () => (supabase as any).from(TRADES_TABLE());
 
 /** Archive IBKR executions (idempotent — duplicates are ignored). */
 export async function syncTrades(trades: Trade[]): Promise<number> {
+  const now = Date.now();
   const rows = trades
-    // A broker's execution feed also carries cash: transfers, journals, interest
-    // and adjustments, all with no symbol and no quantity. They are not trades
-    // and an archive of trades should not hold them.
-    .filter((t) => t.executionId && t.time > 0 && t.symbol && t.quantity > 0 && t.price > 0)
+    // Only what is a trade, and only once it is final (see readyToSave).
+    .filter((t) => readyToSave(t, now))
     .map((t) => ({
       execution_id: t.executionId,
       symbol: t.symbol,
@@ -279,12 +278,16 @@ export async function getBrokerHistory(broker: BrokerId): Promise<BrokerHistory>
   }
 
   if (recent.length && !archiveError) {
+    const now = Date.now();
     const rows = recent
       // A row is saved once and never corrected, so only a finished one is
       // saved. An E*TRADE order caught mid-fill would stand in the archive at
       // the quantity it had that second — and be all there is to go on the
       // next morning, before the day's sign-in, when the broker cannot be asked.
-      .filter((t) => !t.working && t.executionId && t.time > 0 && t.symbol && t.quantity > 0 && t.price > 0)
+      // An IBKR execution saved before its commission is listed would stand
+      // without it, and the saved copy is where the commission is read from
+      // once IBKR drops it.
+      .filter((t) => readyToSave(t, now))
       .map((t) => ({
         execution_id: t.executionId,
         symbol: t.symbol,

@@ -62,10 +62,51 @@ export function keepArchivedRow(row: ArchiveRowLike, desk: BrokerId): boolean {
  * winning, that part-fill would stand for good — the rest of the order never
  * counted, the position never closed. The archive is for what the broker no
  * longer returns, not for overruling what it does.
+ *
+ * Which is exactly the case for one thing on a row the broker still returns:
+ * its commission. IBKR stops listing it on executions of earlier days — the
+ * field is simply gone — and a live row with no commission, standing over a
+ * saved row that has one, made every such fill free: IBKR's 22 Dec read
+ * +205.84 on the 23rd, against the +203.42 it had read the day before, and
+ * each day's costs would have gone the same way a day later. So where the live
+ * row does not say what it cost, the saved row does. A commission the broker
+ * DOES list stands as before, a zero included.
  */
 export function mergeHistory(archived: Trade[], live: Trade[]): Trade[] {
+  const saved = new Map(archived.map((t) => [t.executionId, t]));
   const fresh = new Set(live.map((t) => t.executionId));
-  return [...live, ...archived.filter((t) => !fresh.has(t.executionId))].sort((a, b) => b.time - a.time);
+  const stand = live.map((t) => {
+    const twin = t.commissionUnknown ? saved.get(t.executionId) : undefined;
+    if (!twin) return t;
+    const { commissionUnknown: _nowKnown, ...row } = t;
+    return { ...row, commission: twin.commission };
+  });
+  return [...stand, ...archived.filter((t) => !fresh.has(t.executionId))].sort((a, b) => b.time - a.time);
+}
+
+/** How long a fill is given for the broker to put a commission on it. */
+export const COMMISSION_WAIT_MS = 10 * 60_000;
+
+/**
+ * Is this row ready to be saved? A row is saved once and never corrected, so
+ * it is saved when it is final:
+ *
+ *  - not while its order is still working (an E*TRADE "execution" is an order,
+ *    and the quantity can still grow);
+ *  - not in its first minutes if it has no commission yet. The saved copy is
+ *    what the commission is read from once IBKR stops listing it (see
+ *    mergeHistory), so a copy made a moment too early would lose it for good.
+ *    A row still without one after ten minutes is not going to get one, and
+ *    the fill is worth keeping without it: IBKR returns executions for a week.
+ *
+ * And never a row that is not a trade: the feed also carries transfers,
+ * interest and adjustments, with no symbol and no quantity.
+ */
+export function readyToSave(t: Trade, now: number): boolean {
+  if (!t.executionId || !(t.time > 0) || !t.symbol || !(t.quantity > 0) || !(t.price > 0)) return false;
+  if (t.working) return false;
+  if (t.commissionUnknown && now - t.time < COMMISSION_WAIT_MS) return false;
+  return true;
 }
 
 /**
