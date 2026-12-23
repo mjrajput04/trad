@@ -97,9 +97,13 @@ const DEFAULT_CONFIG = {
   // Setting it turns ONE desk on and the other off; the two switches above
   // are what the engine actually reads.
   autoBroker: "etrade",
-  autoPaper: false,         // true = simulate instead of sending real orders.
-                            // Not on the Engine page: AUTO is meant to be one
-                            // switch. Flip it over the API to rehearse.
+  // PRACTICE MODE. true = AUTO does everything it would do for real — scans,
+  // picks, sizes, tracks the profit stop, mails and pushes (marked [PAPER]) —
+  // but sends no order to either broker. It exists so a rule can be watched
+  // on the live market for a week before money rides on it. Switched on the
+  // Engine page (see setConfig for the two guards around the switch).
+  autoPaper: false,
+  autoPaperNotionalUsd: 30000, // size of a practice trade: there is no balance to size from
   autoFundsPct: 90,         // % of a broker's available CASH to commit to one trade
   autoMaxNotionalUsd: 50000,// hard ceiling per position, whatever the account holds
   autoMinNotionalUsd: 50,   // enough to buy a share and cover the commission
@@ -159,6 +163,7 @@ const LIMITS = {
   dailyLossLimit: [20, 3000], minRv: [1, 10], minGapPct: [0, 20], minPrice: [1, 1000], minAtr: [0, 20],
   minEquityUsd: [0, 200000],
   autoFundsPct: [5, 100], autoMaxNotionalUsd: [500, 200000], autoMinNotionalUsd: [1, 10000],
+  autoPaperNotionalUsd: [500, 200000],
   autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
@@ -1716,11 +1721,11 @@ async function autoEnterDesk(t, desk, session, picks) {
     }
   }
 
-  // Cash-only sizing. In paper mode there is no account to read, so fall back
-  // to the ceiling — paper is for watching the logic, not the balance.
+  // Cash-only sizing. In practice mode there is no account to read, so the
+  // trade is the practice size, under the same hard ceiling a real one has.
   const notional = autoLive()
     ? await autoCashSize(p.symbol, desk)
-    : Math.min(cfg.autoMaxNotionalUsd, 12000);
+    : Math.min(cfg.autoMaxNotionalUsd, cfg.autoPaperNotionalUsd);
   if (!(notional > 0)) return;
 
   const qty = Math.floor(notional / ref);
@@ -2525,6 +2530,7 @@ function autoStatus(nowEt = et()) {
       engineAccess: etrade.hasToken(),   // the server-to-server token is installed
     },
     paper: !!cfg.autoPaper,  // AUTO runs for real unless this is set
+    paperNotionalUsd: cfg.autoPaperNotionalUsd,
     live: autoLive(),
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
     pdtLine: LIVE_MIN_EQUITY,
@@ -2757,6 +2763,24 @@ function setConfig(body) {
   if (next.autoDeskIbkr === false && next.autoDeskEtrade === false) {
     throw new Error("At least one desk must stay on — turn AUTO off instead");
   }
+  // Practice <-> real money. Two guards:
+  //  - not while a trade is open. A position is practice or real for its whole
+  //    life; flipping the mode under it would leave the page describing a
+  //    real trade as a rehearsal, or the other way round.
+  //  - going to REAL always disarms. Arming is where the typed confirmation
+  //    and the broker checks live, and a rehearsal must never turn into real
+  //    orders because someone flipped a switch on a system that was running.
+  if (body.autoPaper !== undefined && !!body.autoPaper !== !!state.config.autoPaper) {
+    if (DESKS.some((d) => !autoFlat(d))) {
+      throw new Error("A trade is open — close it before switching between practice and real money");
+    }
+    next.autoPaper = !!body.autoPaper;
+    if (!next.autoPaper && next.autoEnabled) {
+      next.autoEnabled = false;
+      state.auto.armedAt = null;
+      log("warn", "AUTO → OFF: switched from practice to REAL money — arm it again to confirm");
+    }
+  }
   state.config = next;
   log("info", `config updated: ${JSON.stringify(body)}`);
 }
@@ -2787,6 +2811,7 @@ const server = http.createServer(async (req, res) => {
           etrade: deskSessionNow("etrade", t) || `shut until ${deskOpensAt("etrade", t)}`,
         },
         armed: !!state.config.autoEnabled,
+        paper: !!state.config.autoPaper,
       });
     }
     const email = await authEmail(req);
@@ -2860,7 +2885,7 @@ const server = http.createServer(async (req, res) => {
       state.config.autoEnabled = on;
       state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? ` · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
       save();
       return send(200, status());
     }

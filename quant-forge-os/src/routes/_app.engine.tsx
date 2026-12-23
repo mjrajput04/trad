@@ -15,6 +15,7 @@ import {
 import { getAllBalances } from "@/lib/api/multi-broker";
 import { BROKERS, brokerInfo, type BrokerId } from "@/lib/broker";
 import { BrokerBadge } from "@/components/BrokerBadge";
+import { EngineSettings } from "@/components/EngineSettings";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
@@ -209,6 +210,8 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
           ARMED AND LIVE — the auto-trader places real orders with real money, and sets no stop loss.
         </div>
       )}
+
+      <EngineSettings auto={auto} />
 
       <SessionBar session={session} />
 
@@ -666,6 +669,11 @@ function AutoTrader({ auto, now }: { auto: AutoStatus; now: number }) {
             <span>
               Auto-trader <span className={auto.enabled ? "text-bull" : "text-muted-foreground"}>{auto.enabled ? "ARMED" : "OFF"}</span>
             </span>
+            {/* Practice is said next to the word ARMED, because that is the word
+                people read: an armed rehearsal must not look like real money. */}
+            {auto.paper && (
+              <span className="rounded px-1.5 py-0.5 text-[10px] font-bold bg-info/15 text-info">PRACTICE · no real orders</span>
+            )}
             {/* How long it has been running. The engine disarms on every restart,
                 so this clock also says when it was last restarted. */}
             {auto.enabled && auto.armedAt && (

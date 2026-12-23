@@ -833,6 +833,97 @@ async function test(name, fn) {
     assert.strictEqual(o.outsideRTH, true);
   });
 
+  // ---- PRACTICE MODE ------------------------------------------------------
+  //
+  // The same engine on the same live market, sending no order anywhere. It is
+  // how a rule gets watched for a week before money rides on it, so the two
+  // things that must hold are: nothing reaches a broker, and it can never
+  // slide back into real orders unnoticed.
+
+  await test("practice mode: a trade is opened and tracked, and NO order reaches either broker", async () => {
+    bothDesks();
+    fresh("AAA", 1001, 100, 95);
+    E.setConfig({ autoPaper: true, autoPaperNotionalUsd: 30000 });
+    assert.strictEqual(E.autoStatus().paper, true);
+    const etBefore = et.submits.length, ibBefore = ibkr.orders.length;
+
+    await E.autoDecide(T(600));
+
+    const p = posAt("ibkr") || posAt("etrade");
+    assert.ok(p, "a practice position was opened");
+    assert.strictEqual(p.kind, "paper");
+    assert.strictEqual(p.status, "open");
+    // $30,000 of practice money at $100 a share
+    assert.strictEqual(p.qty, 300);
+    assert.strictEqual(et.submits.length, etBefore, "E*TRADE got nothing");
+    assert.strictEqual(ibkr.orders.length, ibBefore, "IBKR got nothing");
+  });
+
+  await test("practice mode: the profit stop is tracked and the exit is booked without an order", async () => {
+    const desk = posAt("ibkr") ? "ibkr" : "etrade";
+    const p = posAt(desk);
+    const etBefore = et.submits.length, ibBefore = ibkr.orders.length;
+    quote(1001, 100.4, 95);          // +$120 gross on 300 shares: past the +$75 lock
+    await E.autoManage();
+    assert.strictEqual(posAt(desk).trailArmed, true, "the stop is armed on paper");
+    quote(1001, 100.2, 95);          // back under the lock
+    await E.autoManage();
+    assert.strictEqual(posAt(desk), null, "closed");
+    const done = E.state.auto.closed[0];
+    assert.strictEqual(done.kind, "paper");
+    assert.match(done.why, /^trail/);
+    assert.ok(done.pnl > 0 && done.pnl <= 80, `booked about the lock, got ${done.pnl}`);
+    assert.strictEqual(et.submits.length + ibkr.orders.length, etBefore + ibBefore, "still no order anywhere");
+    void p;
+  });
+
+  await test("the mode cannot be switched while a trade is open", async () => {
+    fresh("AAA", 1001, 100, 95);
+    await E.autoDecide(T(600));
+    assert.ok(posAt("ibkr") || posAt("etrade"));
+    assert.throws(() => E.setConfig({ autoPaper: false }), /trade is open/);
+    assert.strictEqual(E.autoStatus().paper, true, "still practice");
+    // tidy: close the practice trade by hand
+    await E.autoCloseManual("manual", posAt("ibkr") ? "ibkr" : "etrade");
+    assert.strictEqual(posAt("ibkr") || posAt("etrade"), null);
+  });
+
+  await test("practice -> real money always disarms: real orders need a fresh arm", async () => {
+    E.state.config.autoEnabled = true;
+    E.state.auto.armedAt = Date.now();
+    E.setConfig({ autoPaper: false });
+    assert.strictEqual(E.autoStatus().paper, false);
+    assert.strictEqual(E.state.config.autoEnabled, false, "switched off by the change itself");
+    assert.strictEqual(E.autoStatus().armedAt, null);
+    // and nothing trades until someone arms it again
+    fresh("AAA", 1001, 100, 95);
+    const before = et.submits.length + ibkr.orders.length;
+    await E.autoDecide(T(600));
+    assert.strictEqual(et.submits.length + ibkr.orders.length, before);
+    // real -> practice is the safe direction: it stays as it was
+    E.state.config.autoEnabled = true;
+    E.setConfig({ autoPaper: true });
+    assert.strictEqual(E.state.config.autoEnabled, true);
+    E.setConfig({ autoPaper: false });
+    E.state.config.autoEnabled = true;
+  });
+
+  await test("the practice size is a setting, under the same ceiling as a real trade", async () => {
+    assert.throws(() => E.setConfig({ autoPaperNotionalUsd: 100 }), /autoPaperNotionalUsd/);
+    E.setConfig({ autoPaperNotionalUsd: 60000, autoMaxNotionalUsd: 50000 });
+    assert.strictEqual(E.autoStatus().paperNotionalUsd, 60000);
+    E.state.config.autoEnabled = false;
+    E.setConfig({ autoPaper: true });
+    E.state.config.autoEnabled = true;
+    fresh("AAA", 1001, 100, 95);
+    await E.autoDecide(T(600));
+    const p = posAt("ibkr") || posAt("etrade");
+    assert.strictEqual(p.qty, 500, "capped at the $50,000 ceiling, not $60,000");
+    await E.autoCloseManual("manual", posAt("ibkr") ? "ibkr" : "etrade");
+    E.setConfig({ autoPaper: false, autoPaperNotionalUsd: 30000 });
+    E.state.config.autoEnabled = true;
+  });
+
   quiet.log(`\n${passed} passed`);
   try { fs.rmSync(DATA, { recursive: true, force: true }); } catch (_) {}
   process.exit(process.exitCode || 0);

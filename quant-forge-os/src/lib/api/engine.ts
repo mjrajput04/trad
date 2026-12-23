@@ -123,6 +123,8 @@ export interface AutoStatus {
   etrade?: { state: string; connected: boolean; engineAccess: boolean };
   /** True when AUTO only simulates. Armed means real money unless this is set. */
   paper?: boolean;
+  /** Size of a practice trade, in dollars (there is no balance to size from). */
+  paperNotionalUsd?: number;
   /** The inverse of paper, as the engine reports it. */
   live?: boolean;
   longOnly: boolean;
@@ -161,6 +163,8 @@ export interface AutoStatus {
   premarket?: boolean;
   /** Trade the 16:00–20:00 ET session. */
   afterHours?: boolean;
+  /** Trade IBKR's night session (21:00–04:00 ET). E*TRADE never does. */
+  overnight?: boolean;
   /** % from the previous close before a name is worth a look. */
   minMovePct?: number;
   /** Widest bid/ask it will touch, as % of mid. */
@@ -273,6 +277,26 @@ export const setEngineMode = (mode: EngineMode, confirm?: string) =>
   engineFetch<EngineStatus>("/mode", { mode, confirm });
 export const setEngineConfig = (cfg: Partial<EngineConfig>) => engineFetch<EngineStatus>("/config", cfg);
 export const killEngine = () => engineFetch<EngineStatus>("/kill", {});
+
+/**
+ * The auto-trader's own settings, as the engine's /config accepts them.
+ *
+ * autoPaper is the practice switch: the engine refuses it while a trade is
+ * open, and going from practice to real money turns the auto-trader OFF so
+ * that real orders always need a fresh, typed arm.
+ */
+export interface AutoSettings {
+  autoPaper: boolean;
+  autoPaperNotionalUsd: number;
+  autoMaxNotionalUsd: number;
+  autoMinProfitUsd: number;
+  autoMaxSpreadPct: number;
+  autoPremarket: boolean;
+  autoAfterHours: boolean;
+  autoOvernight: boolean;
+}
+export const setEngineAutoSettings = (cfg: Partial<AutoSettings>) =>
+  engineFetch<EngineStatus>("/config", cfg);
 
 /** Arm or disarm the auto-trader. Arming requires confirm: "AUTO". */
 export const setEngineAuto = (enabled: boolean, confirm?: string) =>
