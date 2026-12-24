@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'api/config.dart';
 
+import 'screens/combined_screen.dart';
 import 'screens/alerts_screen.dart';
 import 'screens/analysis_screen.dart';
 import 'screens/auth_screen.dart';
@@ -89,6 +90,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/portfolio',
             pageBuilder: (_, s) => _fade(s, const PortfolioScreen()),
+          ),
+          GoRoute(
+            path: '/combined',
+            pageBuilder: (_, s) => _fade(s, const CombinedScreen()),
           ),
           GoRoute(
             path: '/watchlist',

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/broker.dart';
+import '../api/multi_broker.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
@@ -18,10 +19,19 @@ class PortfolioScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.nova;
-    final sumState = ref.watch(summaryProvider);
-    final posState = ref.watch(positionsProvider);
-    final summary = sumState.data;
-    final positions = posState.data ?? const <Position>[];
+    // Both desks added up, like the web's Portfolio page. A net liquidation
+    // that silently reports one account of two is not a portfolio.
+    final sumState = ref.watch(allBalancesProvider);
+    final posState = ref.watch(allPositionsProvider);
+    final prices = ref.watch(priceBookProvider);
+    final summary = sumState.data?.combined;
+    final positions = [
+      for (final p in posState.data?.rows ?? const <Position>[])
+        p.atPrice(prices(p.symbol)),
+    ];
+    // True when a desk failed, so every total below is UNDERSTATED.
+    final partial = sumState.data?.partial == true ||
+        failures(posState.data?.results ?? const []).isNotEmpty;
     final loading = (sumState.loading && summary == null) ||
         (posState.loading && posState.data == null);
 
@@ -52,15 +62,19 @@ class PortfolioScreen extends ConsumerWidget {
       color: c.primary,
       backgroundColor: c.surface1,
       onRefresh: () async {
-        await ref.read(summaryProvider.notifier).refresh();
-        await ref.read(positionsProvider.notifier).refresh();
+        await ref.read(allBalancesProvider.notifier).refresh();
+        await ref.read(allPositionsProvider.notifier).refresh();
       },
       child: ListView(
         padding: const EdgeInsets.fromLTRB(14, 16, 14, 40),
         children: [
-          const PageHeader(
+          PageHeader(
             title: 'Portfolio',
-            subtitle: 'Net liquidation, exposure and allocation, live from IBKR.',
+            subtitle: partial
+                // Say it where the numbers are, not in a log. A total that
+                // leaves an account out looks exactly like a smaller account.
+                ? 'One desk could not be read — every figure below is understated.'
+                : 'Net liquidation, exposure and allocation across both desks.',
           ),
           const SizedBox(height: 16),
           if (loading)

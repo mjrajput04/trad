@@ -30,6 +30,7 @@ const navDestinations = <NavDest>[
   NavDest('/positions', 'Positions', Icons.layers_outlined),
   NavDest('/orders', 'Orders', Icons.format_list_numbered_rounded),
   NavDest('/portfolio', 'Portfolio', Icons.account_balance_wallet_outlined),
+  NavDest('/combined', 'Combined P&L', Icons.balance_rounded),
   NavDest('/watchlist', 'Watchlist', Icons.visibility_outlined),
   NavDest('/options', 'Options', Icons.toll_outlined),
   NavDest('/analysis', 'Analysis', Icons.bar_chart_rounded),

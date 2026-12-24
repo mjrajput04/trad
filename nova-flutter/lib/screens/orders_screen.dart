@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../api/etrade.dart';
 import '../api/ibkr.dart';
+import '../api/multi_broker.dart';
 import '../models/broker.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
@@ -29,6 +31,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   static const _cols = [
     Col('Time', span: 3),
     Col('Symbol', span: 3),
+    Col('Desk', span: 2),
     Col('Side', span: 2),
     Col('Type', span: 3),
     Col('Qty', span: 3, align: TextAlign.right),
@@ -38,7 +41,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     Col('', span: 3, align: TextAlign.right),
   ];
 
-  Future<void> _cancel(BrokerOrder o) async {
+  Future<void> _cancel(BrokerOrder o, BrokerId b) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -49,7 +52,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             style: NovaText.display(size: 16, weight: FontWeight.w600, color: c.foreground),
           ),
           content: Text(
-            '${o.side} ${o.quantity.toStringAsFixed(0)} ${o.symbol} (order #${o.orderId})',
+            '${o.side} ${o.quantity.toStringAsFixed(0)} ${o.symbol} at ${b.short} '
+            '(order #${o.orderId})',
             style: NovaText.display(size: 13, color: c.mutedFg, height: 1.45),
           ),
           actions: [
@@ -78,9 +82,14 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     setState(() => _cancelling = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await Ibkr.cancelOrder(o.orderId);
-      messenger.showSnackBar(const SnackBar(content: Text('Order cancelled')));
-      ref.read(ordersProvider.notifier).refresh();
+      // At the desk that holds it. Cancelling an E*TRADE order through IBKR
+      // would report success and leave the real order working.
+      await (b == BrokerId.etrade
+          ? Etrade.cancelOrder(o.orderId)
+          : Ibkr.cancelOrder(o.orderId));
+      messenger.showSnackBar(
+          SnackBar(content: Text('Order cancelled at ${b.short}')));
+      ref.read(allOrdersProvider.notifier).refresh();
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
@@ -93,14 +102,18 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   @override
   Widget build(BuildContext context) {
     final c = context.nova;
-    final state = ref.watch(ordersProvider);
-    final all = state.data ?? const <BrokerOrder>[];
-    final orders = all.where((o) => o.status == _tab).toList(growable: false);
+    // Both desks, newest first, each row carrying the firm that holds it —
+    // the web's Orders page has read both since the second account was
+    // funded, and an order book missing half the orders is a trap.
+    final state = ref.watch(allOrdersProvider);
+    final all = state.data?.rows ?? const <Tagged<BrokerOrder>>[];
+    final orders = all.where((t) => t.row.status == _tab).toList(growable: false);
+    final down = failures(state.data?.results ?? const []);
 
     return RefreshIndicator(
       color: c.primary,
       backgroundColor: c.surface1,
-      onRefresh: () => ref.read(ordersProvider.notifier).refresh(),
+      onRefresh: () => ref.read(allOrdersProvider.notifier).refresh(),
       child: ListView(
         padding: const EdgeInsets.fromLTRB(14, 16, 14, 40),
         children: [
@@ -128,7 +141,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               separatorBuilder: (_, __) => const SizedBox(width: 6),
               itemBuilder: (context, i) {
                 final t = _tabs[i];
-                final n = all.where((o) => o.status == t).length;
+                final n = all.where((x) => x.row.status == t).length;
                 final active = _tab == t;
                 return Material(
                   color: active ? c.primary.withValues(alpha: 0.15) : c.surface1,
@@ -162,28 +175,56 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             const Spinner()
           else if (state.data == null && state.hasError)
             ErrorPanel(
-              title: 'Could not load orders from IBKR',
+              title: 'Could not load orders',
               detail: '${state.error}',
-              hint: 'Make sure the IBKR gateway is logged in (Broker page).',
+              hint: 'Both desks failed. Check the Broker page: the IBKR '
+                  'gateway must be logged in and E*TRADE authorised.',
             )
-          else if (orders.isEmpty)
-            EmptyPanel('No ${_tab.toLowerCase()} orders')
-          else
-            Glass(
-              child: WideTable(
-                minWidth: 780,
-                header: const TableHead(_cols),
-                rows: [
-                  for (var i = 0; i < orders.length; i++)
-                    _OrderRow(
-                      o: orders[i],
-                      tab: _tab,
-                      last: i == orders.length - 1,
-                      onCancel: _cancelling ? null : () => _cancel(orders[i]),
+          else ...[
+            // Name a desk that could not be read: a book that is quietly half
+            // a book looks exactly like a quiet day.
+            if (down.isNotEmpty) ...[
+              Glass(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                radius: R.lg,
+                child: Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded, size: 16, color: c.bear),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        down.map((f) => '${f.label}: ${f.error}').join(' · '),
+                        style: NovaText.display(
+                            size: 11.5, color: c.mutedFg, height: 1.35),
+                      ),
                     ),
-                ],
+                  ],
+                ),
               ),
-            ),
+              const SizedBox(height: 12),
+            ],
+            if (orders.isEmpty)
+              EmptyPanel('No ${_tab.toLowerCase()} orders')
+            else
+              Glass(
+                child: WideTable(
+                  minWidth: 780,
+                  header: const TableHead(_cols),
+                  rows: [
+                    for (var i = 0; i < orders.length; i++)
+                      _OrderRow(
+                        o: orders[i].row,
+                        broker: orders[i].broker,
+                        tab: _tab,
+                        last: i == orders.length - 1,
+                        onCancel: _cancelling
+                            ? null
+                            : () => _cancel(orders[i].row, orders[i].broker),
+                      ),
+                  ],
+                ),
+              ),
+          ],
         ],
       ),
     );
@@ -192,12 +233,14 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
 
 class _OrderRow extends StatelessWidget {
   final BrokerOrder o;
+  final BrokerId broker;
   final String tab;
   final bool last;
   final VoidCallback? onCancel;
 
   const _OrderRow({
     required this.o,
+    required this.broker,
     required this.tab,
     required this.last,
     this.onCancel,
@@ -242,7 +285,14 @@ class _OrderRow extends StatelessWidget {
       cells: [
         TextCell(o.time, size: 11, color: c.mutedFg),
         TextCell(o.symbol, weight: FontWeight.w600),
-        SideBadge(o.side, bullish: o.side == 'BUY'),
+        TextCell(broker.short, size: 10, color: c.mutedFg),
+        // What the broker ACTUALLY called it, when that says more than the
+        // side does: SELL_SHORT is an entry, BUY_TO_COVER is an exit, and
+        // both collapse to a plain SELL/BUY that reads the other way round.
+        SideBadge(
+          o.action.contains('_') ? o.action.replaceAll('_', ' ') : o.side,
+          bullish: o.side == 'BUY',
+        ),
         Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
