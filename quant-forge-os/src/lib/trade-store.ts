@@ -415,6 +415,21 @@ export interface DeskData {
 }
 
 /**
+ * Where a desk's profit count starts, when that is not its first trade.
+ *
+ * The owner sets this per desk. A start must fall where the desk held
+ * nothing, or the walk would open on a sale with no purchase behind it.
+ * Midnight New York. The History page still lists every fill.
+ */
+export const COUNT_FROM_MS: Partial<Record<BrokerId, number>> = { ibkr: Date.UTC(2026, 10, 11, 5) };
+
+/** A desk's history with the fills before its counting start left out. */
+export function countedFrom(broker: BrokerId, h: BrokerHistory): BrokerHistory {
+  const from = COUNT_FROM_MS[broker];
+  return from === undefined ? h : { ...h, trades: h.trades.filter((t) => t.time >= from) };
+}
+
+/**
  * History, open positions and the broker's own figure for one desk.
  *
  * Analysis and Combined both read through this, and through one query, so the
@@ -422,7 +437,7 @@ export interface DeskData {
  * apart.
  */
 export async function loadDesk(broker: BrokerId): Promise<DeskData> {
-  const history = await getBrokerHistoryLive(broker);
+  const history = countedFrom(broker, await getBrokerHistoryLive(broker));
   // A fill known from the order list alone is seconds old, and one IBKR has
   // only just listed is not much older: both are newer than anything the
   // gateway may still have cached about what is open. A desk whose fills went

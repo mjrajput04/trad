@@ -249,6 +249,14 @@ section("3. When the gateway is told to drop its copy of the positions before th
   ok("a desk that was read and last traded days ago: the positions are read", !quiet.store.deskUnread(quiet.desk) && quiet.desk.positions?.length === 1);
   ok("…and the gateway's copy is left alone", quiet.drops === 0 && quiet.asked.includes(READ_POSITIONS), quiet.asked.join(" | "));
 
+  // A desk with a counting start: a fill from before it is not part of what
+  // the profit pages add up.
+  const before = quiet.store.COUNT_FROM_MS.ibkr - 86_400_000;
+  const old = { ...bought(0)[0], execution_id: "0000e0d5.6769a1b2.01.02", trade_time_r: before };
+  const cut = await secondRead({ fills: [...bought(3 * 86_400_000), old], orders: [], positions: HELD, history: "empty" });
+  ok("a fill from before IBKR's counting start is left out of the desk", cut.desk.history.trades.length === 1 && cut.desk.history.trades[0].time >= quiet.store.COUNT_FROM_MS.ibkr);
+  ok("…and E*TRADE has no such start: its history is handed on whole", quiet.store.countedFrom("etrade", { trades: [{ time: 1 }] }).trades.length === 1);
+
   const busy = await secondRead({ fills: bought(30_000), orders: [], positions: HELD, history: "empty" });
   ok("a desk that traded half a minute ago: the copy is dropped first", busy.drops === 1 && busy.asked.indexOf(DROP_POSITIONS) < busy.asked.indexOf(READ_POSITIONS), busy.asked.join(" | "));
 
