@@ -12,6 +12,7 @@
 // fail to be recorded, because a mail server was slow or a push token was
 // stale: notify() is always called without await on the trading path.
 
+const fs = require("fs");
 const path = require("path");
 
 const CONTROL_EMAIL = (process.env.CONTROL_EMAIL || "vivekvora3226@gmail.com").toLowerCase();
@@ -43,6 +44,24 @@ if (!nodemailer) console.error(`[notify] nodemailer not found (tried NODE_PATH +
 const pg = requireAnywhere("pg");
 if (pg) ({ Pool } = pg); else console.error("[notify] pg not found — no push lookup");
 try { push = require(PUSH_PATH); } catch (e) { console.error(`[notify] no push module at ${PUSH_PATH} — email only (${e.code || e.message})`); }
+
+// ---- env (the same /var/www/admin-api/.env nova-mailer reads) -------------
+//
+// pm2 starts the engine with none of these set, so without this the engine's
+// own notifier had no Gmail account and no database: mailer and pool both
+// came out null and every entry, exit and loss notice went nowhere, in
+// silence. nova-mailer kept working only because IT loads this file. The
+// parser is a copy of the mailer's, deliberately — same file, same rules,
+// no second dialect to get wrong.
+const ENV_PATH = process.env.ENV_PATH || "/var/www/admin-api/.env";
+try {
+  for (const line of fs.readFileSync(ENV_PATH, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2];
+  }
+} catch (e) {
+  console.error(`[notify] cannot read ${ENV_PATH} — no email, no push lookup (${e.message})`);
+}
 
 const { GMAIL_USER, GMAIL_APP_PASS, PGHOST, PGUSER = "postgres", PGDATABASE = "postgres", PGPASSWORD } = process.env;
 
