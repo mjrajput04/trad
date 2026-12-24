@@ -7,6 +7,7 @@ import '../models/broker.dart';
 import '../models/etrade_ids.dart';
 import '../models/options.dart';
 import '../util/format.dart';
+import '../util/market_clock.dart';
 import 'config.dart';
 
 /// E*TRADE desk — the second live account, a focused port of
@@ -368,13 +369,72 @@ class Etrade {
     return out;
   }
 
+  /// How far back the order book is asked for. E*TRADE keeps two years.
+  static const _bookDays = 729;
+  static const _bookCountMax = 2500;
+
+  /// MMDDYYYY in New York, which is the form and the calendar E*TRADE's dates
+  /// use.
+  static String _bookDate(DateTime utc) {
+    final d = MarketClock.toEt(utc);
+    return '${d.month.toString().padLeft(2, '0')}'
+        '${d.day.toString().padLeft(2, '0')}'
+        '${d.year}';
+  }
+
+  /// EVERY order E*TRADE still has, for building history.
+  ///
+  /// [orders] asks without a date range, and E*TRADE then answers with about
+  /// the last THIRTY DAYS and says nothing about the rest. Given `fromDate`
+  /// and `toDate` the same account answers with its whole book.
+  ///
+  /// The difference is not old news. Realized P&L is a walk through every fill
+  /// in order, so the oldest are the ones that must not go missing: a cover
+  /// with no short in front of it reads as opening a long. On the web the
+  /// missing days turned a −2,308 book into −5,520, with every symbol still
+  /// closing flat — so even the leftover check had nothing to object to.
+  static Future<List<BrokerOrder>> ordersForHistory() async {
+    final now = DateTime.now().toUtc();
+    final from = _bookDate(now.subtract(const Duration(days: _bookDays)));
+    final to = _bookDate(now.add(const Duration(days: 1)));
+
+    List<dynamic>? raw;
+    try {
+      raw = await _call<List<dynamic>>(
+        'GET',
+        '/accounts/${await account()}/orders'
+        '?count=$_bookCountMax&fromDate=$from&toDate=$to',
+      );
+    } catch (_) {
+      // A dated read that fails falls back to the plain one: a month of
+      // history beats none, and the page says which desk came up short.
+      return orders();
+    }
+    final out = <BrokerOrder>[];
+    for (final o in raw ?? const []) {
+      if (o is! Map) continue;
+      out.add(BrokerOrder.fromEtrade(Map<String, dynamic>.from(o)));
+    }
+    // The dated read can still stop early. Lay the plain read over it so
+    // today's orders are never the ones missing.
+    if (out.isEmpty) return orders();
+    try {
+      final recent = await orders();
+      final seen = {for (final o in out) o.orderId};
+      out.addAll(recent.where((o) => !seen.contains(o.orderId)));
+    } catch (_) {
+      /* the dated read already answered; a second look is a bonus */
+    }
+    return out;
+  }
+
   /// Filled orders, as executions. E*TRADE has no separate executions feed —
   /// a fill is an order that reached a final status having filled something.
   /// A partially filled order that was then cancelled still traded those
   /// shares, so it counts.
   static Future<List<Trade>> trades() async {
     final out = <Trade>[];
-    for (final o in await orders()) {
+    for (final o in await ordersForHistory()) {
       if (o.filled <= 0) continue;
       if (o.status == 'Working') continue;
       final px = o.avgPrice > 0 ? o.avgPrice : o.price;

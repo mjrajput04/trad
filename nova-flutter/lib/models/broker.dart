@@ -396,6 +396,20 @@ class Trade {
   final double netAmount;
   final String orderRef;
 
+  /// A row with no commission on it is NOT a row that cost nothing.
+  ///
+  /// IBKR lists an execution's commission for a while and then stops — the
+  /// field is simply gone from a fill of an earlier day. The fill is the same
+  /// fill; what it cost is then only in the saved history. Counted at zero and
+  /// said to be unknown, so a page can say so rather than print a profit
+  /// nothing was taken off.
+  final bool commissionUnknown;
+
+  /// The order this fill belongs to, where the broker says. Used to tell a
+  /// real zero commission from an unknown one: IBKR charges an order on one
+  /// or two of its executions and lists the rest at 0.
+  final String? orderId;
+
   const Trade({
     required this.executionId,
     required this.symbol,
@@ -406,7 +420,23 @@ class Trade {
     required this.commission,
     required this.netAmount,
     required this.orderRef,
+    this.commissionUnknown = false,
+    this.orderId,
   });
+
+  Trade copyWith({double? commission, bool? commissionUnknown}) => Trade(
+        executionId: executionId,
+        symbol: symbol,
+        side: side,
+        quantity: quantity,
+        price: price,
+        time: time,
+        commission: commission ?? this.commission,
+        netAmount: netAmount,
+        orderRef: orderRef,
+        commissionUnknown: commissionUnknown ?? this.commissionUnknown,
+        orderId: orderId,
+      );
 
   factory Trade.fromIbkr(Map<String, dynamic> t) {
     int ms;
@@ -423,10 +453,31 @@ class Trade {
       price: parseNum(t['price']),
       time: ms,
       commission: parseNum(t['commission']),
+      // A row with no commission on it is not a row that cost nothing.
+      commissionUnknown: t['commission'] == null || t['commission'] == '',
       netAmount: parseNum(t['net_amount']),
       orderRef: (t['order_ref'] ?? '').toString(),
+      orderId: t['order_id']?.toString(),
     );
   }
+
+  /// A row of the saved archive. Written by the server-side mailer, which
+  /// polls both desks and archives every fill; the phone only reads it.
+  factory Trade.fromArchive(Map<String, dynamic> r) => Trade(
+        executionId: (r['execution_id'] ?? '').toString(),
+        symbol: (r['symbol'] ?? '').toString(),
+        side: (r['side'] ?? 'BUY').toString().toUpperCase() == 'SELL'
+            ? 'SELL'
+            : 'BUY',
+        quantity: parseNum(r['quantity']),
+        price: parseNum(r['price']),
+        time: DateTime.tryParse((r['traded_at'] ?? '').toString())
+                ?.millisecondsSinceEpoch ??
+            0,
+        commission: parseNum(r['commission']),
+        netAmount: parseNum(r['net_amount']),
+        orderRef: (r['order_ref'] ?? '').toString(),
+      );
 
   /// What the row's Value column shows.
   double get value => (netAmount != 0 ? netAmount : price * quantity).abs();

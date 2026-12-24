@@ -10,6 +10,7 @@ import '../api/etrade.dart';
 import '../api/multi_broker.dart';
 import '../api/config.dart';
 import '../api/ibkr.dart';
+import '../api/trade_store.dart';
 import '../api/ts_api.dart';
 import '../models/alerts.dart';
 import '../models/broker.dart';
@@ -263,6 +264,13 @@ final allOrdersProvider = pollerProvider<AllOrders>(
   retries: 0,
 );
 
+/// Both desks' recent fills, straight from the brokers.
+///
+/// Nothing reads this now — the pages that count money read
+/// [allTimeHistoryProvider] instead, because a seven-day window makes a
+/// realized total move on days when nothing was traded. Kept for a screen that
+/// wants only what the brokers themselves are serving, with no archive behind
+/// it.
 final allTradesProvider = pollerProvider<AllTrades>(
   (ref) => getAllTrades(days: 7),
   interval: Poll.trades,
@@ -272,6 +280,18 @@ final allTradesProvider = pollerProvider<AllTrades>(
 final allBalancesProvider = pollerProvider<AllBalances>(
   (ref) => getAllBalances(),
   interval: Poll.summary,
+  retries: 0,
+);
+
+/// Every fill ever, at both desks: the saved archive merged with each
+/// broker's live window. What the History page stands on.
+///
+/// Polled slowly on purpose. It reads the whole archive, which is paged, and
+/// asks each broker for two years — a read worth doing when the page is open,
+/// not every few seconds. Pull-to-refresh is the fast path.
+final allTimeHistoryProvider = pollerProvider<AllTimeHistory>(
+  (ref) => getAllTimeHistory(),
+  interval: const Duration(minutes: 2),
   retries: 0,
 );
 

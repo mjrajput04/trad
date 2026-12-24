@@ -31,6 +31,17 @@ class SettingsScreen extends ConsumerWidget {
             ? 'Connected (not authenticated)'
             : 'Disconnected';
 
+    // The E*TRADE desk's own session. Read by name rather than through the
+    // active-desk facade: this row is about E*TRADE whichever desk is picked.
+    final et = ref.watch(etradeSessionProvider).data;
+    final etradeState = et == null
+        ? 'Checking…'
+        : et.connected
+            ? 'Connected'
+            : et.state == 'INACTIVE'
+                ? 'Idled — reconnect revives it'
+                : '${et.state} — only you can renew it';
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(14, 16, 14, 40),
       children: [
@@ -77,6 +88,31 @@ class SettingsScreen extends ConsumerWidget {
               icon: Icon(Icons.open_in_new_rounded, size: 13, color: c.info),
               label: Text(
                 'Open gateway login',
+                style: NovaText.display(size: 11.5, color: c.info),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // The second desk, which keeps a session of its own. It expires at
+        // midnight ET and nothing the app does can renew it then — only you
+        // can, on the Broker page. Worth stating here rather than leaving the
+        // page looking like IBKR is the whole account.
+        _Section(
+          title: 'E*TRADE Connection',
+          rows: [
+            _Row('Proxy', '${ApiConfig.site}/api'),
+            _Row('Session', etradeState),
+            _Row('Selected desk', ref.watch(activeDeskProvider).short),
+          ],
+          footer: Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              onPressed: () => context.push('/broker'),
+              icon: Icon(Icons.open_in_new_rounded, size: 13, color: c.info),
+              label: Text(
+                'Authorise E*TRADE',
                 style: NovaText.display(size: 11.5, color: c.info),
               ),
             ),

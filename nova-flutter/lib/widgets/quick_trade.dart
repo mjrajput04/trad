@@ -778,7 +778,14 @@ class _QuickTradeSheetState extends ConsumerState<QuickTradeSheet> {
                         ),
                       _SummaryRow(
                         k: 'Account',
-                        v: Ibkr.account.isEmpty ? 'not detected' : Ibkr.account,
+                        // The desk THIS ticket is pointed at. IBKR's account
+                        // number here while the picker said E*TRADE named the
+                        // wrong firm on the last screen before the money left.
+                        v: _broker == BrokerId.etrade
+                            ? 'E*TRADE'
+                            : (Ibkr.account.isEmpty
+                                ? 'not detected'
+                                : Ibkr.account),
                       ),
                     ],
                   ),

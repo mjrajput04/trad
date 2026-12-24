@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/multi_broker.dart';
+import '../api/trade_store.dart';
 import '../models/broker.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
@@ -43,13 +44,18 @@ class CombinedScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.nova;
-    final tradesState = ref.watch(allTradesProvider);
+    // THE WHOLE HISTORY, not the broker's window. Realized P&L is a walk
+    // through every fill in order, so the oldest are the ones that must not go
+    // missing: a cover with no short in front of it reads as opening a long.
+    // A seven-day window would make "over the whole history held" mean the
+    // last week, and the figure would move on days nothing was traded.
+    final tradesState = ref.watch(allTimeHistoryProvider);
     final posState = ref.watch(allPositionsProvider);
     final prices = ref.watch(priceBookProvider);
 
-    final tradeResults = tradesState.data?.results ?? const [];
-    final rows = tradesState.data?.rows ?? const <Tagged<Trade>>[];
-    final down = failures(tradeResults);
+    final sources = tradesState.data?.sources ?? const <DeskHistory>[];
+    final rows = tradesState.data?.trades ?? const <Tagged<Trade>>[];
+    final down = [for (final s in sources) if (s.error != null) s];
     final loading = tradesState.loading && tradesState.data == null;
 
     // Open P&L, repriced live, so this screen and Positions agree.
@@ -62,12 +68,13 @@ class CombinedScreen extends ConsumerWidget {
 
     final sides = <_Side>[];
     for (final b in [BrokerId.ibkr, BrokerId.etrade]) {
-      final res = tradeResults.where((r) => r.broker == b).firstOrNull;
+      final res = sources.where((r) => r.broker == b).firstOrNull;
       final mine = [for (final t in rows.where((t) => t.broker == b)) t.row];
       final r = computeRealized(mine);
       sides.add(_Side(
         broker: b,
-        ok: res?.ok ?? false,
+        // Read at all: either side answering is enough to count the desk.
+        ok: res != null && (res.liveOk || res.archiveOk),
         error: res?.error,
         realized: r.total,
         todayPnl: r.byDayKey[today] ?? 0,
@@ -95,7 +102,7 @@ class CombinedScreen extends ConsumerWidget {
       color: c.primary,
       backgroundColor: c.surface1,
       onRefresh: () async {
-        await ref.read(allTradesProvider.notifier).refresh();
+        await ref.read(allTimeHistoryProvider.notifier).refresh();
         await ref.read(allPositionsProvider.notifier).refresh();
       },
       child: ListView(
@@ -105,7 +112,8 @@ class CombinedScreen extends ConsumerWidget {
             title: 'Combined P&L',
             subtitle: anyDown
                 ? 'A desk could not be read — these totals are incomplete.'
-                : 'Every desk added together, from the fills each broker serves.',
+                : 'Every desk added together, from every fill either has — the '
+                    'brokers plus the saved history.',
           ),
           const SizedBox(height: 16),
 
@@ -115,7 +123,7 @@ class CombinedScreen extends ConsumerWidget {
             if (anyDown) ...[
               _Notice(
                 tone: c.bear,
-                text: down.map((f) => '${f.label}: ${f.error}').join(' · '),
+                text: down.map((f) => f.error!).join(' · '),
               ),
               const SizedBox(height: 12),
             ],
