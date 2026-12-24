@@ -102,7 +102,7 @@ class SettingsScreen extends ConsumerWidget {
         _Section(
           title: 'E*TRADE Connection',
           rows: [
-            _Row('Proxy', '${ApiConfig.site}/api'),
+            _Row('Proxy', ApiConfig.etradeApi),
             _Row('Session', etradeState),
             _Row('Selected desk', ref.watch(activeDeskProvider).short),
           ],

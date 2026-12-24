@@ -8,6 +8,16 @@ class ApiConfig {
   /// TradeScope alerts engine, same-origin on the site: no CORS, no cookies.
   static const tsBase = '$site/ts-api';
 
+  /// E*TRADE proxy, reverse-proxied on the site under /etrade-api.
+  ///
+  /// NOT /api. That prefix belongs to the React app's own server, which
+  /// answers an unknown path with its 404 page (and some routes with a 500),
+  /// so pointing the desk there made every E*TRADE call fail while the web,
+  /// which builds with VITE_BROKER_API_URL=https://nassphx.com/etrade-api,
+  /// worked. The proxy's own routes all sit under /api, so that is folded in
+  /// here and the call sites pass the path below it.
+  static const etradeApi = '$site/etrade-api/api';
+
   /// IBKR Client Portal Gateway, reverse-proxied on the VPS. Port 7175 is the
   /// gateway's local port there and is NOT exposed publicly.
   static const gateway = 'https://backend.nassphx.com';

@@ -18,7 +18,7 @@ import 'config.dart';
 /// is it connected, what is in it, what is it worth, and send an order. The
 /// rest can follow when a screen needs it.
 ///
-/// Transport: nginx puts the E*TRADE proxy on the site at /api, and the proxy
+/// Transport: nginx puts the E*TRADE proxy on the site at /etrade-api, and it
 /// authorises every data and trading call by Supabase JWT — the same token the
 /// engine API uses. There is no cookie jar here, unlike IBKR: E*TRADE's session
 /// lives on the server, which is why it is renewed from the Broker page and not
@@ -27,7 +27,7 @@ class Etrade {
   Etrade._();
 
   static final _dio = Dio(BaseOptions(
-    baseUrl: '${ApiConfig.site}/api',
+    baseUrl: ApiConfig.etradeApi,
     connectTimeout: const Duration(seconds: 15),
     receiveTimeout: const Duration(seconds: 25),
     // 401 "no token" and 409 "session expired" are states this layer reports,
