@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/broker.dart';
+import '../models/broker.dart';
 import '../models/options.dart';
 import 'poller.dart';
 import 'providers.dart';
@@ -133,14 +134,17 @@ final fnoContractsProvider =
 
 /// Options you actually hold, by contract id — a held card never hides.
 final heldOptionConidsProvider = Provider<Set<int>>((ref) {
-  final ps = ref.watch(positionsProvider).data ?? const [];
+  // BOTH DESKS. A held card never hides, and a call held at the desk that is
+  // not selected is still held — its card hiding on a desk switch was the
+  // whole point of the rule.
+  final ps = ref.watch(allPositionsProvider).data?.rows ?? const <Position>[];
   return {for (final p in ps.where((p) => p.quantity > 0)) p.conid};
 });
 
 /// Underlyings on which you hold options — their alerts bypass the sliding
 /// gate so a held call's card can keep resolving and showing.
 final heldOptionUnderlyingsProvider = Provider<Set<String>>((ref) {
-  final ps = ref.watch(positionsProvider).data ?? const [];
+  final ps = ref.watch(allPositionsProvider).data?.rows ?? const <Position>[];
   return {
     for (final p in ps.where((p) => p.quantity > 0 && p.assetClass == 'OPT'))
       p.symbol,

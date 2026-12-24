@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../models/broker.dart';
+import '../api/multi_broker.dart';
+import '../api/trade_store.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
@@ -22,11 +24,33 @@ class AnalysisScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.nova;
-    final state = ref.watch(tradesProvider);
-    final trades = state.data ?? const <Trade>[];
-    final positions = ref.watch(positionsProvider).data ?? const <Position>[];
+    // The whole history at both desks, the same read the Combined page makes,
+    // so the two always agree.
+    final state = ref.watch(allTimeHistoryProvider);
+    final rows = state.data?.trades ?? const <Tagged<Trade>>[];
+    final positions =
+        ref.watch(allPositionsProvider).data?.rows ?? const <Position>[];
 
-    final r = computeRealized(trades);
+    // EACH DESK IS WALKED ON ITS OWN, and only the results are added up. A buy
+    // at one firm and a sell at the other are two open positions, not a round
+    // trip — walking them together cross-matches the same ticker held at two
+    // firms and invents a profit nobody made.
+    final perDesk = <BrokerId, Realized>{};
+    final deskTrades = <BrokerId, List<Trade>>{};
+    for (final b in BrokerId.values) {
+      final mine = <Trade>[for (final t in rows) if (t.broker == b) t.row];
+      deskTrades[b] = mine;
+      perDesk[b] = computeRealized(mine);
+    }
+    final trades = <Trade>[for (final t in rows) t.row];
+    final r = mergeRealized(perDesk.values.toList());
+
+    // Which desk came up short, in its own words. These figures are the sum of
+    // what was read, so a desk missing from them must be named.
+    final deskErrors = <String>[
+      for (final s in state.data?.sources ?? const <DeskHistory>[])
+        if (s.error != null) s.error!,
+    ];
 
     // Does the fill history actually account for the positions held?
     //
@@ -35,12 +59,20 @@ class AnalysisScreen extends ConsumerWidget {
     // starts mid-position — a cover with no short in front of it reads as
     // opening a long — and every number after it is wrong, confidently and
     // silently. The honest check is cheap: where the walk ends up must match
-    // what the broker says is open.
-    final held = {for (final p in positions) p.symbol: p.quantity};
-    final mismatched = <String>{...r.leftovers.keys, ...held.keys}
-        .where((sym) =>
-            (((r.leftovers[sym] ?? 0) - (held[sym] ?? 0)).round()) != 0)
-        .toList();
+    // what the broker says is open. Per desk, for the same reason the walk is.
+    final mismatched = <String>[];
+    for (final b in BrokerId.values) {
+      final held = {
+        for (final p in positions.where((p) => p.desk == b))
+          p.symbol: p.quantity,
+      };
+      final left = perDesk[b]!.leftovers;
+      for (final sym in <String>{...left.keys, ...held.keys}) {
+        if (((left[sym] ?? 0) - (held[sym] ?? 0)).round() != 0) {
+          mismatched.add(sym);
+        }
+      }
+    }
 
     final commissions = trades.fold<double>(0, (a, t) => a + t.commission.abs());
     final unrealized = positions.fold<double>(0, (a, p) => a + p.pnl);
@@ -69,25 +101,50 @@ class AnalysisScreen extends ConsumerWidget {
       positions.fold<double>(0, (a, p) => math.max(a, p.pnl.abs())),
     );
 
-    // The window this history actually covers — IBKR exposes about 7 days, so
-    // label it honestly rather than calling it "all time".
+    // The window this history actually covers. With the archive behind it this
+    // is usually everything, but a desk whose saved history could not be read
+    // falls back to the broker's own window — so the label still says what the
+    // figures are standing on rather than calling it "all time".
     final firstTradeMs = trades
         .where((t) => t.time > 0)
         .fold<int?>(null, (a, t) => a == null || t.time < a ? t.time : a);
     final sinceLabel = firstTradeMs != null
         ? 'since ${MarketClock.dayLabelEt(firstTradeMs)}'
-        : 'this week';
+        : 'no fills yet';
 
     return RefreshIndicator(
       color: c.primary,
       backgroundColor: c.surface1,
       onRefresh: () async {
-        await ref.read(tradesProvider.notifier).refresh();
-        await ref.read(positionsProvider.notifier).refresh();
+        await ref.read(allTimeHistoryProvider.notifier).refresh();
+        await ref.read(allPositionsProvider.notifier).refresh();
       },
       child: ListView(
         padding: const EdgeInsets.fromLTRB(14, 16, 14, 40),
         children: [
+          // A desk that could not be read at all: its fills are not in any
+          // figure below. Said first, because it affects every one of them.
+          if (deskErrors.isNotEmpty) ...[
+            for (final e in deskErrors)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.error_outline_rounded, size: 15, color: c.bear),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        e,
+                        style: NovaText.display(
+                            size: 11.5, color: c.bear, height: 1.45),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 6),
+          ],
           if (mismatched.isNotEmpty) ...[
             Container(
               padding: const EdgeInsets.all(14),
@@ -116,8 +173,9 @@ class AnalysisScreen extends ConsumerWidget {
                           ),
                           TextSpan(
                             text: 'Walking the fills for ${mismatched.join(', ')} ends on a '
-                                'position IBKR does not report holding, which means the history '
-                                'here does not reach back to where those positions were opened. '
+                                'position the broker does not report holding, which means the '
+                                'history here does not reach back to where those positions were '
+                                'opened. '
                                 'Without the opening fills there is no cost basis, so the '
                                 'realized numbers for those symbols are wrong rather than merely '
                                 'incomplete. Everything else on this page is unaffected.',

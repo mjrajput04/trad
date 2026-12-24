@@ -159,3 +159,59 @@ Realized computeRealized(List<Trade> trades) {
     leftovers: leftovers,
   );
 }
+
+/// Several desks' walks, added up — WITHOUT re-walking.
+///
+/// Each desk must be walked on its own: a buy at one firm and a sell at the
+/// other are two open positions, not a round trip, and one walk over both
+/// cross-matches the same ticker held at two firms into a profit nobody made.
+/// So the walks happen apart and only their RESULTS are combined here.
+///
+/// A symbol traded at both desks gets one row, its realized figures summed —
+/// which is right, because each desk's figure was matched within that desk.
+/// `leftovers` is NOT merged: it only means anything beside the positions of
+/// the desk it came from, and a merged one would compare a two-desk total
+/// against one desk's holding. Callers that need it check each desk's own.
+Realized mergeRealized(List<Realized> parts) {
+  if (parts.length == 1) return parts.first;
+
+  final bySymbol = <String, SymbolPnl>{};
+  final byDay = <String, double>{};
+  var wins = 0;
+  var losses = 0;
+
+  for (final p in parts) {
+    wins += p.wins;
+    losses += p.losses;
+    for (final s in p.symbols) {
+      final cur = bySymbol.putIfAbsent(s.symbol, () => SymbolPnl(s.symbol));
+      cur.realized += s.realized;
+      cur.qtyClosed += s.qtyClosed;
+      cur.trips += s.trips;
+      cur.wins += s.wins;
+      cur.losses += s.losses;
+    }
+    for (final e in p.byDayKey.entries) {
+      byDay[e.key] = (byDay[e.key] ?? 0) + e.value;
+    }
+  }
+
+  final symbols = bySymbol.values.toList()
+    ..sort((a, b) => b.realized.compareTo(a.realized));
+  final dayKeys = byDay.keys.toList()..sort();
+
+  return Realized(
+    symbols: symbols,
+    daily: [
+      for (final k in dayKeys)
+        (label: MarketClock.dayLabelOfKeyEt(k), pnl: byDay[k]!),
+    ],
+    wins: wins,
+    losses: losses,
+    byDayKey: byDay,
+    total: symbols.fold<double>(0, (a, s) => a + s.realized),
+    // Deliberately empty: see above. A merged leftover would be compared
+    // against one desk's positions and read as a hole in the history.
+    leftovers: const {},
+  );
+}

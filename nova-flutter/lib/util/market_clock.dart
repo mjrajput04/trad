@@ -48,6 +48,21 @@ class MarketClock {
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
   ];
 
+  /// "Mon, Dec 22" from a `YYYY-MM-DD` ET day key.
+  ///
+  /// The label is the day, so noon ET is enough: any hour inside the day would
+  /// do, and midday cannot be pushed onto a neighbouring date by the offset.
+  static String dayLabelOfKeyEt(String key) {
+    final p = key.split('-');
+    if (p.length != 3) return key;
+    final y = int.tryParse(p[0]);
+    final m = int.tryParse(p[1]);
+    final d = int.tryParse(p[2]);
+    if (y == null || m == null || d == null) return key;
+    return '${_weekdays[DateTime.utc(y, m, d).weekday - 1]}, '
+        '${_months[m - 1]} $d';
+  }
+
   /// "Mon, Dec 22" in ET.
   static String dayLabelEt(int msSinceEpoch) {
     final et = toEt(DateTime.fromMillisecondsSinceEpoch(msSinceEpoch, isUtc: true));
