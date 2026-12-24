@@ -1,4 +1,5 @@
 import '../models/broker.dart';
+import '../models/options.dart';
 import 'etrade.dart';
 import 'ibkr.dart';
 
@@ -118,6 +119,9 @@ class Broker {
     if (_et) {
       return Etrade.placeOrder(
         symbol: symbol,
+        // Carries the option leg; ignored for a stock, where E*TRADE names
+        // the contract by ticker.
+        conid: conid,
         side: side,
         quantity: quantity,
         orderType: orderType,
@@ -226,6 +230,104 @@ class Broker {
     final r = await Ibkr.closePosition(conid, quantity);
     return OrderResult(orderId: r.orderId, status: r.status);
   }
+
+  // ---- options --------------------------------------------------------------
+  //
+  // Contract ids are desk-local: IBKR's are its real conids, E*TRADE's are
+  // minted negative by EtradeIds. So a chain read must go to the desk the ids
+  // came from, and the callers key their caches on the active desk.
+
+  static Future<OptionMeta?> optionMeta(String symbol) =>
+      _et ? Etrade.optionMeta(symbol) : Ibkr.optionMeta(symbol);
+
+  static Future<List<double>> optionStrikes(int conid, String month) =>
+      _et ? Etrade.optionStrikes(conid, month) : Ibkr.optionStrikes(conid, month);
+
+  /// Pure: which of the listed strikes to show around the spot. Same at both
+  /// desks, so it does not ask anyone.
+  static List<double> pickNearestStrikes(List<double> all, double spot,
+          {int span = 6}) =>
+      Ibkr.pickNearestStrikes(all, spot, span: span);
+
+  static Future<List<OptionContract>> resolveOptionContracts(
+    int conid,
+    String month,
+    List<double> strikes,
+  ) =>
+      _et
+          ? Etrade.resolveOptionContracts(conid, month, strikes)
+          : Ibkr.resolveOptionContracts(conid, month, strikes);
+
+  static Future<OptionContract?> findOptionPlay(
+          String symbol, String right, double spot) =>
+      _et
+          ? Etrade.findOptionPlay(symbol, right, spot)
+          : Ibkr.findOptionPlay(symbol, right, spot);
+
+  static Future<List<OptionQuote>> optionQuotes(List<int> conids) =>
+      _et ? Etrade.optionQuotes(conids) : Ibkr.optionQuotes(conids);
+
+  /// Send an order to a NAMED desk, whatever is selected.
+  ///
+  /// The Broker page's ticket shows both desks and picks per order, so it
+  /// cannot go through the active-desk facade: the picked desk and the
+  /// selected one are different things there.
+  static Future<OrderResult> placeOrderAt(
+    BrokerId b, {
+    required String symbol,
+    int? conid,
+    required String side,
+    required double quantity,
+    required String orderType,
+    double? price,
+    double? stopLoss,
+    double? trailingStopPct,
+    double? takeProfit,
+    String tif = 'GTC',
+    bool outsideRth = false,
+  }) async {
+    if (b == BrokerId.etrade) {
+      return Etrade.placeOrder(
+        symbol: symbol,
+        conid: conid,
+        side: side,
+        quantity: quantity,
+        orderType: orderType,
+        price: price,
+        stopLoss: stopLoss,
+        trailingStopPct: trailingStopPct,
+        takeProfit: takeProfit,
+        tif: tif,
+        outsideRth: outsideRth,
+      );
+    }
+    final r = await Ibkr.placeOrder(
+      symbol: symbol,
+      conid: conid,
+      side: side,
+      quantity: quantity,
+      orderType: orderType,
+      price: price,
+      stopLoss: stopLoss,
+      trailingStopPct: trailingStopPct,
+      takeProfit: takeProfit,
+      tif: tif,
+      outsideRth: outsideRth,
+    );
+    return OrderResult(orderId: r.orderId, status: r.status);
+  }
+
+  /// Confirm an order exists in the book of the desk it was sent to. Asking
+  /// the wrong desk always reports it missing, which sends someone chasing an
+  /// order that is perfectly fine.
+  static Future<String?> verifyOrderLiveAt(
+    BrokerId b,
+    String orderId, {
+    int tries = 6,
+  }) =>
+      b == BrokerId.etrade
+          ? Etrade.verifyOrderLive(orderId, tries: tries)
+          : Ibkr.verifyOrderLive(orderId, tries: tries);
 
   static Future<OrderResult> protectPositionAt(
     BrokerId b, {

@@ -23,43 +23,86 @@ Color sentimentBg(BuildContext context, String? s) {
   return c.surface2;
 }
 
-/// "Your position" strip shown on any card whose symbol you actually hold:
-/// YOUR average cost and live P&L, alongside the engine's levels.
-class YourPosition extends StatelessWidget {
-  final Position? pos;
-  const YourPosition({super.key, this.pos});
+/// A small desk tag — which firm a lot, an order or a fill sits at.
+class DeskBadge extends StatelessWidget {
+  final BrokerId desk;
+  const DeskBadge(this.desk, {super.key});
 
   @override
   Widget build(BuildContext context) {
-    final p = pos;
-    if (p == null) return const SizedBox.shrink();
     final c = context.nova;
-    final up = p.pnl >= 0;
+    final tint = desk == BrokerId.etrade ? c.warn : c.primary;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
       decoration: BoxDecoration(
-        color: c.info.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(R.sm),
-        border: Border.all(color: c.info.withValues(alpha: 0.20)),
+        color: tint.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(4),
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              'Your avg \$${fmtMoney(p.entryPrice)}',
-              style: NovaText.display(size: 11, weight: FontWeight.w600, color: c.info),
+      child: Text(
+        desk.short,
+        style: NovaText.display(size: 9, weight: FontWeight.w700, color: tint),
+      ),
+    );
+  }
+}
+
+/// "Your position" strip shown on any card whose symbol you actually hold:
+/// YOUR average cost and live P&L, alongside the engine's levels.
+///
+/// ONE LINE PER DESK. The same stock can be held at both firms at different
+/// average costs; a single merged line would invent an average nobody paid,
+/// and hide which desk a close would act on.
+class YourPosition extends StatelessWidget {
+  final List<Position> lots;
+  const YourPosition({super.key, this.lots = const []});
+
+  @override
+  Widget build(BuildContext context) {
+    final held = lots.where((p) => p.quantity != 0).toList();
+    if (held.isEmpty) return const SizedBox.shrink();
+    final c = context.nova;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final (i, p) in held.indexed) ...[
+          if (i > 0) const SizedBox(height: 4),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: c.info.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(R.sm),
+              border: Border.all(color: c.info.withValues(alpha: 0.20)),
             ),
-          ),
-          Text(
-            '${signedMoney(p.pnl)} (${pct(p.pnlPct)})',
-            style: NovaText.mono(
-              size: 11,
-              weight: FontWeight.w600,
-              color: up ? c.bull : c.bear,
+            child: Row(
+              children: [
+                // Only worth the width when more than one desk holds it.
+                if (held.length > 1) ...[
+                  DeskBadge(p.desk),
+                  const SizedBox(width: 6),
+                ],
+                Expanded(
+                  child: Text(
+                    '${p.quantity < 0 ? 'Short' : 'Long'} '
+                    '${p.quantity.abs().toStringAsFixed(0)} · '
+                    'avg \$${fmtMoney(p.entryPrice)}',
+                    overflow: TextOverflow.ellipsis,
+                    style: NovaText.display(
+                        size: 11, weight: FontWeight.w600, color: c.info),
+                  ),
+                ),
+                Text(
+                  '${signedMoney(p.pnl)} (${pct(p.pnlPct)})',
+                  style: NovaText.mono(
+                    size: 11,
+                    weight: FontWeight.w600,
+                    color: p.pnl >= 0 ? c.bull : c.bear,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
-      ),
+      ],
     );
   }
 }
@@ -95,7 +138,7 @@ class BestTradeCard extends StatelessWidget {
   final TsAlert a;
   final double? now;
   final double owned;
-  final Position? pos;
+  final List<Position> pos;
   final VoidCallback onBuy;
   final VoidCallback onSell;
 
@@ -104,7 +147,7 @@ class BestTradeCard extends StatelessWidget {
     required this.a,
     this.now,
     required this.owned,
-    this.pos,
+    this.pos = const [],
     required this.onBuy,
     required this.onSell,
   });
@@ -189,7 +232,7 @@ class BestTradeCard extends StatelessWidget {
               ),
               const SizedBox(height: 12),
               LevelBar(entry: a.entry, target: a.target, stop: a.stop, now: now, side: side),
-              if (pos != null) ...[const SizedBox(height: 12), YourPosition(pos: pos)],
+              if (pos.isNotEmpty) ...[const SizedBox(height: 12), YourPosition(lots: pos)],
               const SizedBox(height: 12),
               TradeButtons(
                 qty: owned,
@@ -211,7 +254,7 @@ class AlertCard extends StatelessWidget {
   final TsAlert a;
   final double? now;
   final double owned;
-  final Position? pos;
+  final List<Position> pos;
   final VoidCallback onBuy;
   final VoidCallback onSell;
 
@@ -220,7 +263,7 @@ class AlertCard extends StatelessWidget {
     required this.a,
     this.now,
     required this.owned,
-    this.pos,
+    this.pos = const [],
     required this.onBuy,
     required this.onSell,
   });
@@ -273,7 +316,7 @@ class AlertCard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           LevelBar(entry: a.entry, target: a.target, stop: a.stop, now: now, side: side),
-          if (pos != null) ...[const SizedBox(height: 12), YourPosition(pos: pos)],
+          if (pos.isNotEmpty) ...[const SizedBox(height: 12), YourPosition(lots: pos)],
           const SizedBox(height: 10),
           Row(
             children: [
@@ -382,6 +425,10 @@ class _NewsLine extends StatelessWidget {
 class HoldingCard extends StatelessWidget {
   final Position p;
   final double? now;
+
+  /// Which firm this lot is at. Shown so two cards for one ticker are not
+  /// mistaken for a duplicate, and so it is clear where the buttons reach.
+  final BrokerId? desk;
   final VoidCallback onBuy;
   final VoidCallback onSell;
 
@@ -389,6 +436,7 @@ class HoldingCard extends StatelessWidget {
     super.key,
     required this.p,
     this.now,
+    this.desk,
     required this.onBuy,
     required this.onSell,
   });
@@ -424,7 +472,11 @@ class HoldingCard extends StatelessWidget {
                 child: Row(
                   children: [
                     Flexible(child: SymbolLink(p.symbol)),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
+                    if (desk != null) ...[
+                      DeskBadge(desk!),
+                      const SizedBox(width: 4),
+                    ],
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
                       decoration: BoxDecoration(

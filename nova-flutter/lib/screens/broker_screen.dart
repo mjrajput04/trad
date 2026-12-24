@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../api/broker.dart';
+import '../api/etrade.dart';
 import '../api/ibkr.dart';
 import '../models/broker.dart';
 import '../state/poller.dart';
@@ -9,6 +12,7 @@ import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
 import '../util/session.dart';
+import '../widgets/alert_cards.dart';
 import '../widgets/gateway_login.dart';
 import '../widgets/glass.dart';
 import '../widgets/primitives.dart';
@@ -39,10 +43,13 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
   double _price = 0;
   double _stop = 0;
   double _tp = 0;
-  // IBKR explicitly, because this screen sends to IBKR and nothing else: it
-  // has no desk picker yet, unlike the web's Broker page and unlike
-  // quick_trade.dart. Saying BrokerId.ibkr here keeps the hours shown honest
-  // about where the order actually goes.
+  /// WHERE THIS ORDER GOES. Both desks report above; money leaves the one
+  /// picked here, like the web's "Send to" row.
+  BrokerId _desk = BrokerId.ibkr;
+
+  // Follows the desk, because the two keep different hours: from 20:00 to
+  // 04:00 ET IBKR is trading and E*TRADE is shut, and a shared "after hours"
+  // box would be wrong for one of them half the night.
   late bool _afterHours = inExtendedHours(BrokerId.ibkr);
   String _tif = 'GTC';
 
@@ -224,7 +231,11 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
         tif: _tif,
         afterHours: _afterHours,
         nowPrice: nowPrice,
-        account: Ibkr.account,
+        // Name the desk the money actually leaves, not whichever one the
+        // screen was built around.
+        account: _desk == BrokerId.etrade
+            ? 'E*TRADE'
+            : (Ibkr.account.isEmpty ? 'IBKR' : 'IBKR ${Ibkr.account}'),
       ),
     );
     if (ok != true || !mounted) return;
@@ -234,8 +245,21 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
   Future<void> _place() async {
     setState(() => _placing = true);
     final messenger = ScaffoldMessenger.of(context);
+    final desk = _desk;
     try {
-      final r = await Ibkr.placeOrder(
+      // E*TRADE will not take an order on a session that has lapsed, and says
+      // so only after the order is "sent" — check before, not after.
+      if (desk == BrokerId.etrade) {
+        final st = ref.read(etradeSessionProvider).data;
+        if (st?.connected != true) {
+          throw Exception(
+            'E*TRADE is ${st?.state.toLowerCase() ?? 'not connected'} — '
+            'authorise it on the card above before sending here',
+          );
+        }
+      }
+      final r = await Broker.placeOrderAt(
+        desk,
         symbol: _symbol.trim(),
         side: _side,
         quantity: _qty,
@@ -249,14 +273,14 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
       messenger.showSnackBar(
         SnackBar(
           content: Text(
-            '$_side ${_qty.toStringAsFixed(0)} $_symbol sent to IBKR — '
-            '#${r.orderId} (${r.status})',
+            '$_side ${_qty.toStringAsFixed(0)} $_symbol sent to '
+            '${desk.short} — #${r.orderId} (${r.status})',
           ),
         ),
       );
-      // The gateway can ACK an order and still silently drop it (a dead
-      // bridge) — confirm it actually exists in the real order book.
-      _verify(r.orderId, messenger);
+      // A broker can ACK an order and still silently drop it (a dead bridge)
+      // — confirm it actually exists in the real order book.
+      _verify(desk, r.orderId, messenger);
       await _syncAll();
     } catch (e) {
       messenger.showSnackBar(
@@ -267,13 +291,21 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
     }
   }
 
-  void _verify(String orderId, ScaffoldMessengerState messenger) {
-    Ibkr.verifyOrderLive(orderId).then((st) {
+  /// Ask THE DESK THE ORDER WENT TO. Checking IBKR's book for an E*TRADE order
+  /// would always report it missing, and send someone chasing an order that is
+  /// perfectly fine.
+  void _verify(
+    BrokerId desk,
+    String orderId,
+    ScaffoldMessengerState messenger,
+  ) {
+    Broker.verifyOrderLiveAt(desk, orderId).then((st) {
       if (st != null) {
         messenger.showSnackBar(
           SnackBar(
             duration: const Duration(seconds: 8),
-            content: Text('✅ $_symbol order IBKR par LIVE che ($st)'),
+            content:
+                Text('✅ $_symbol order ${desk.short} par LIVE che ($st)'),
           ),
         );
       } else {
@@ -281,8 +313,8 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
           SnackBar(
             duration: const Duration(seconds: 20),
             content: Text(
-              '⚠️ $_symbol order IBKR na order book ma NATHI dekhato — '
-              'Orders page check karo, jarur pade FARI muko!',
+              '⚠️ $_symbol order ${desk.short} na order book ma NATHI '
+              'dekhato — Orders page check karo, jarur pade FARI muko!',
             ),
           ),
         );
@@ -497,6 +529,16 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
           ),
           const SizedBox(height: 14),
 
+          /* ---- the other desk ---- */
+          //
+          // A CARD PER DESK, each polling, connecting and reconnecting only
+          // itself — E*TRADE expiring overnight must not blank out IBKR beside
+          // it. The web's Broker page is built the same way, and the engine
+          // page tells you to authorise E*TRADE "on the Broker page", so the
+          // flow has to exist here too.
+          const _EtradeDeskCard(),
+          const SizedBox(height: 14),
+
           /* ---- account snapshot ---- */
           Glass(
             padding: const EdgeInsets.all(16),
@@ -542,6 +584,40 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
                   note: 'Live · Smart Routing',
                 ),
                 const SizedBox(height: 14),
+
+                /* ---- where this order goes ---- */
+                //
+                // Both desks report above; MONEY LEAVES THE ONE PICKED HERE.
+                // Each shows its own free cash, so the choice is made against
+                // the number that decides whether it can fill at all.
+                _Label('Send to'),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    for (final b in BrokerId.values) ...[
+                      if (b != BrokerId.values.first) const SizedBox(width: 8),
+                      Expanded(
+                        child: _DeskPick(
+                          desk: b,
+                          active: _desk == b,
+                          funds: b == BrokerId.etrade
+                              ? ref
+                                  .watch(etradeSummaryProvider)
+                                  .data
+                                  ?.availableFunds
+                              : summary?.availableFunds,
+                          onTap: () => setState(() {
+                            _desk = b;
+                            // The two keep different hours; re-read the box
+                            // for the desk now chosen.
+                            _afterHours = inExtendedHours(b);
+                          }),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 12),
 
                 Row(
                   children: [
@@ -835,6 +911,474 @@ class _BrokerScreenState extends ConsumerState<BrokerScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// One choice in the ticket's "Send to" row: a desk and its free cash.
+///
+/// The cash is on the button on purpose — the desk with the money is usually
+/// the right answer, and null (not $0) when a desk has not answered, because
+/// "$0" reads as "this desk is empty", a very different thing from "this desk
+/// is down".
+class _DeskPick extends StatelessWidget {
+  final BrokerId desk;
+  final bool active;
+  final double? funds;
+  final VoidCallback onTap;
+
+  const _DeskPick({
+    required this.desk,
+    required this.active,
+    required this.funds,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    final tint = desk == BrokerId.etrade ? c.warn : c.primary;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(R.lg),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+        decoration: BoxDecoration(
+          color: active ? tint.withValues(alpha: 0.15) : c.surface1,
+          borderRadius: BorderRadius.circular(R.lg),
+          border: Border.all(
+            color: active ? tint.withValues(alpha: 0.55) : c.border,
+            width: active ? 1.4 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    desk.short,
+                    overflow: TextOverflow.ellipsis,
+                    style: NovaText.display(
+                      size: 12,
+                      weight: FontWeight.w700,
+                      color: active ? tint : c.foreground,
+                    ),
+                  ),
+                ),
+                if (active) ...[
+                  const SizedBox(width: 4),
+                  Icon(Icons.check_circle_rounded, size: 13, color: tint),
+                ],
+              ],
+            ),
+            const SizedBox(height: 2),
+            Text(
+              funds == null ? 'not read' : '${money(funds!)} free',
+              overflow: TextOverflow.ellipsis,
+              style: NovaText.mono(size: 10, color: c.mutedFg),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/* ------------------------------------------------------- the E*TRADE desk */
+
+/// The second desk's own card: session state, health, snapshot, and the daily
+/// authorise flow.
+///
+/// E*TRADE's token dies at midnight ET and idles out after two hours. A renew
+/// revives an idled one without anybody present; a dead one needs a person to
+/// approve at E*TRADE and type back the five-character code. Both paths are
+/// here because the engine page points at this screen for them.
+class _EtradeDeskCard extends ConsumerStatefulWidget {
+  const _EtradeDeskCard();
+
+  @override
+  ConsumerState<_EtradeDeskCard> createState() => _EtradeDeskCardState();
+}
+
+class _EtradeDeskCardState extends ConsumerState<_EtradeDeskCard> {
+  bool _busy = false;
+
+  Future<void> _say(String msg) async {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _run(Future<void> Function() op) async {
+    setState(() => _busy = true);
+    try {
+      await op();
+      // This desk's own data, and the merged tables it feeds.
+      ref.read(etradeSessionProvider.notifier).refresh();
+      ref.read(etradeSummaryProvider.notifier).refresh();
+      ref.read(allPositionsProvider.notifier).refresh();
+      ref.read(allOrdersProvider.notifier).refresh();
+      ref.read(allBalancesProvider.notifier).refresh();
+    } catch (e) {
+      await _say(e is EtradeException ? e.message : 'Failed: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _reconnect() => _run(() async {
+        final ok = await Etrade.ensureSession();
+        await _say(ok
+            ? 'E*TRADE session refreshed'
+            : 'E*TRADE needs authorising — use Authorise below');
+      });
+
+  /// The two-step daily login. Step 1 opens E*TRADE's approval page; step 2
+  /// takes the code it shows back.
+  Future<void> _authorise() async {
+    setState(() => _busy = true);
+    String url;
+    try {
+      url = await Etrade.startAuth();
+    } catch (e) {
+      if (mounted) setState(() => _busy = false);
+      await _say(e is EtradeException ? e.message : 'Could not start: $e');
+      return;
+    }
+    if (mounted) setState(() => _busy = false);
+    if (!mounted) return;
+
+    final code = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _VerifierDialog(authorizeUrl: url),
+    );
+    if (code == null || code.trim().isEmpty) return;
+    await _run(() async {
+      await Etrade.completeAuth(code);
+      await _say('E*TRADE connected for the day');
+    });
+  }
+
+  Future<void> _logout() async {
+    final c = context.nova;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: c.popover,
+        title: Text('Disconnect E*TRADE?',
+            style: NovaText.display(size: 16, color: c.foreground)),
+        content: Text(
+          'Open positions and working orders are untouched — this only revokes '
+          "the app's token. Nothing can be read or traded here until you "
+          'authorise again.',
+          style: NovaText.display(size: 12.5, color: c.mutedFg, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Stay connected',
+                style: NovaText.display(size: 12.5, color: c.mutedFg)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Disconnect',
+                style: NovaText.display(size: 12.5, color: c.bear)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _run(() async {
+      await Etrade.logout();
+      await _say('E*TRADE disconnected');
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    final session = ref.watch(etradeSessionProvider).data;
+    final summaryState = ref.watch(etradeSummaryProvider);
+    final summary = summaryState.data;
+    final connected = session?.connected == true;
+    final state = (session?.state ?? 'UNKNOWN').toUpperCase();
+    // Idled, not dead: a renew brings this back with nobody present.
+    final idle = state == 'INACTIVE';
+
+    return Glass(
+      padding: const EdgeInsets.all(16),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          Positioned(
+            top: -60,
+            right: -40,
+            child: CornerWash(color: connected ? c.bull : c.bear, size: 160),
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      gradient: c.gradientPrimary,
+                      borderRadius: BorderRadius.circular(R.lg),
+                      boxShadow: c.glow(c.warn, blur: 24),
+                    ),
+                    child: Icon(Icons.power_rounded,
+                        size: 20, color: c.background),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                'E*TRADE',
+                                overflow: TextOverflow.ellipsis,
+                                style: NovaText.display(
+                                    size: 13,
+                                    weight: FontWeight.w600,
+                                    color: c.foreground),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const DeskBadge(BrokerId.etrade),
+                          ],
+                        ),
+                        Text(
+                          'Live · OAuth · $state',
+                          style: NovaText.display(size: 11, color: c.mutedFg),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Chip2(
+                    connected ? 'Connected' : 'Disconnected',
+                    color: connected ? c.bull : c.bear,
+                    leading: PulseDot(
+                      color: connected ? c.bull : c.bear,
+                      animate: connected,
+                    ),
+                    size: 10.5,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              GridView.count(
+                crossAxisCount: 2,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 8,
+                crossAxisSpacing: 8,
+                childAspectRatio: 4.2,
+                children: [
+                  _Health('API', session?.error == null),
+                  _Health('Session', connected),
+                  _Health('Auth', connected),
+                  _Health('Order Router', connected),
+                ],
+              ),
+
+              if (session?.error != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  'The proxy did not answer — ${session!.error}',
+                  style: NovaText.display(size: 11, color: c.bear, height: 1.4),
+                ),
+              ] else if (!connected) ...[
+                const SizedBox(height: 12),
+                Text(
+                  idle
+                      ? 'Idled past the two-hour limit. Reconnect revives it '
+                          'without re-approving.'
+                      : "The token expired at midnight ET. Only you can renew "
+                          'it: approve at E*TRADE, then type back the code it '
+                          'shows.',
+                  style:
+                      NovaText.display(size: 11, color: c.mutedFg, height: 1.4),
+                ),
+              ],
+
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: _Button(
+                      label: 'Reconnect',
+                      icon: Icons.refresh_rounded,
+                      busy: _busy,
+                      onTap: _reconnect,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _Button(
+                      label: connected ? 'Re-authorise' : 'Authorise',
+                      icon: Icons.open_in_new_rounded,
+                      tone: connected ? null : c.primary,
+                      filled: false,
+                      busy: _busy,
+                      onTap: _authorise,
+                    ),
+                  ),
+                ],
+              ),
+
+              const SizedBox(height: 14),
+              const SectionTitle(title: 'Account Snapshot'),
+              const SizedBox(height: 8),
+              if (summaryState.hasError && summary == null)
+                Text(
+                  'Could not read the balance — ${summaryState.error}',
+                  style: NovaText.display(size: 11, color: c.bear),
+                )
+              else if (summary == null)
+                const Center(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Spinner(),
+                  ),
+                )
+              else
+                GridView.count(
+                  crossAxisCount: 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 2.6,
+                  children: [
+                    _Cell('Net Liquidation', summary.netLiquidation),
+                    _Cell('Buying Power', summary.buyingPower),
+                    _Cell('Free Cash', summary.availableFunds),
+                    _Cell('Unrealized P&L', summary.unrealizedPnl),
+                  ],
+                ),
+
+              if (connected) ...[
+                const SizedBox(height: 8),
+                Center(
+                  child: TextButton(
+                    onPressed: _busy ? null : _logout,
+                    child: Text(
+                      'Disconnect this desk',
+                      style: NovaText.display(size: 11, color: c.mutedFg),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Step 2 of the E*TRADE login: open the approval page, bring back the code.
+class _VerifierDialog extends StatefulWidget {
+  final String authorizeUrl;
+  const _VerifierDialog({required this.authorizeUrl});
+
+  @override
+  State<_VerifierDialog> createState() => _VerifierDialogState();
+}
+
+class _VerifierDialogState extends State<_VerifierDialog> {
+  final _ctl = TextEditingController();
+  bool _opened = false;
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    return AlertDialog(
+      backgroundColor: c.popover,
+      title: Text('Authorise E*TRADE',
+          style: NovaText.display(size: 16, color: c.foreground)),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            '1. Open E*TRADE and approve the app.\n'
+            '2. It shows a five-character code.\n'
+            '3. Type that code here.',
+            style: NovaText.display(size: 12.5, color: c.mutedFg, height: 1.5),
+          ),
+          const SizedBox(height: 12),
+          // The approval page is E*TRADE's own and sets no cookie this app
+          // needs — unlike the IBKR gateway, which is why that one opens
+          // in-app and this one does not.
+          _Button(
+            label: _opened ? 'Open the approval page again' : 'Open E*TRADE',
+            icon: Icons.open_in_new_rounded,
+            tone: c.primary,
+            filled: !_opened,
+            onTap: () async {
+              setState(() => _opened = true);
+              final messenger = ScaffoldMessenger.of(context);
+              final uri = Uri.tryParse(widget.authorizeUrl);
+              final ok = uri != null &&
+                  await launchUrl(uri, mode: LaunchMode.externalApplication);
+              // Worth saying: without the approval page there is no code to
+              // type, and the dialog would otherwise just sit there.
+              if (!ok) {
+                messenger.showSnackBar(const SnackBar(
+                  content: Text('Could not open the browser — approve at '
+                      'E*TRADE on another device and type the code here'),
+                ));
+              }
+            },
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _ctl,
+            autofocus: false,
+            textCapitalization: TextCapitalization.characters,
+            maxLength: 12,
+            style: NovaText.mono(size: 16, color: c.foreground),
+            decoration: InputDecoration(
+              hintText: 'verification code',
+              counterText: '',
+              hintStyle: NovaText.mono(size: 14, color: c.mutedFg),
+              filled: true,
+              fillColor: c.surface1,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(R.sm),
+                borderSide: BorderSide(color: c.border),
+              ),
+            ),
+            onSubmitted: (v) => Navigator.pop(context, v),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text('Cancel',
+              style: NovaText.display(size: 12.5, color: c.mutedFg)),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, _ctl.text),
+          child: Text('Connect',
+              style: NovaText.display(size: 12.5, color: c.primary)),
+        ),
+      ],
     );
   }
 }
@@ -1350,7 +1894,7 @@ class _ConfirmSheet extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              'Sending to your IBKR live account $account.',
+              'Sending to your $account live account.',
               style: NovaText.display(size: 11.5, color: c.mutedFg),
             ),
             const SizedBox(height: 14),

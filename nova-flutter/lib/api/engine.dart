@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../models/broker.dart';
 import 'config.dart';
 
 /// Client for the server-side NOVA Engine — a port of lib/api/engine.ts.
@@ -48,10 +49,27 @@ class EngineApi {
         await _call('/auto', {'enabled': enabled, if (confirm != null) 'confirm': confirm}),
       );
 
+  /// Switch ONE desk on or off for new trades.
+  ///
+  /// Each desk is its own switch. This used to be one choice between the two —
+  /// "trade here" moved the auto-trader to that broker and silently turned the
+  /// other off — so one funded account always sat idle. They are two accounts
+  /// at two firms with two balances; both can hold a trade at once.
+  static Future<EngineStatus> setAutoDesk(BrokerId broker, bool enabled) async =>
+      EngineStatus.fromJson(await _call('/config', {
+        broker == BrokerId.etrade ? 'autoDeskEtrade' : 'autoDeskIbkr': enabled,
+      }));
+
   /// Close the auto position at market. With no stop loss this is the only
   /// exit a losing trade has.
-  static Future<EngineStatus> closeAuto() async =>
-      EngineStatus.fromJson(await _call('/auto/close', const {}));
+  ///
+  /// The desk is optional only while a single position is open; with two the
+  /// engine refuses to guess which one was meant.
+  static Future<EngineStatus> closeAuto({BrokerId? broker}) async =>
+      EngineStatus.fromJson(await _call(
+        '/auto/close',
+        broker == null ? const {} : {'broker': broker.name},
+      ));
 
   static Future<EngineStatus> setMode(String mode, {String? confirm}) async =>
       EngineStatus.fromJson(
@@ -193,6 +211,102 @@ class AutoPosition {
 }
 
 /// Everything the Engine page shows about the auto-trader.
+/// E*TRADE as the ENGINE sees it — not as the phone sees it. The engine needs
+/// its own access token on the server; without it the desk can be switched on
+/// and still place nothing.
+class EngineEtrade {
+  final String state;
+  final bool connected;
+
+  /// Whether the engine has an E*TRADE token installed on the VPS.
+  final bool engineAccess;
+
+  const EngineEtrade({
+    required this.state,
+    required this.connected,
+    required this.engineAccess,
+  });
+
+  factory EngineEtrade.fromJson(Map<String, dynamic> j) => EngineEtrade(
+        state: (j['state'] ?? 'UNKNOWN').toString(),
+        connected: j['connected'] == true,
+        engineAccess: j['engineAccess'] == true,
+      );
+}
+
+/// One desk of the auto-trader: switched on or not, what it holds, and ITS OWN
+/// CLOCK.
+///
+/// The clock matters: IBKR runs the 23x5 night and E*TRADE does not, so from
+/// 20:00 to 04:00 ET one desk is trading and the other is shut. A single
+/// market-wide session line is wrong for one of them for nine hours a night.
+class EngineDesk {
+  final BrokerId id;
+  final String name;
+  final bool enabled;
+  final bool flat;
+
+  /// "night" | "pre" | "rth" | "post", or null while this desk is shut.
+  final String? session;
+
+  /// "HH:MM" while this desk is shut, else null.
+  final String? opens;
+
+  /// This desk's whole week, e.g. "07:00–20:00 ET".
+  final String? hours;
+
+  /// Open here AND that session is switched on for the auto-trader.
+  final bool tradable;
+  final AutoPosition? position;
+
+  /// One line in plain words, and when the engine started saying it.
+  final ({String text, int at})? note;
+
+  const EngineDesk({
+    required this.id,
+    required this.name,
+    required this.enabled,
+    required this.flat,
+    this.session,
+    this.opens,
+    this.hours,
+    this.tradable = false,
+    this.position,
+    this.note,
+  });
+
+  factory EngineDesk.fromJson(Map<String, dynamic> j) {
+    final note = j['note'];
+    return EngineDesk(
+      id: (j['id'] ?? 'ibkr').toString() == 'etrade'
+          ? BrokerId.etrade
+          : BrokerId.ibkr,
+      name: (j['name'] ?? '').toString(),
+      enabled: j['enabled'] == true,
+      flat: j['flat'] != false,
+      session: j['session']?.toString(),
+      opens: j['opens']?.toString(),
+      hours: j['hours']?.toString(),
+      tradable: j['tradable'] == true,
+      position: j['position'] is Map
+          ? AutoPosition.fromJson(Map<String, dynamic>.from(j['position'] as Map))
+          : null,
+      note: note is Map && note['text'] != null
+          ? (text: note['text'].toString(), at: _int(note['at']))
+          : null,
+    );
+  }
+
+  /// What the session badge should say, in the desk's own words.
+  String get sessionLabel => switch (session) {
+        'night' => 'overnight',
+        'pre' => 'pre-market',
+        'rth' => 'regular hours',
+        'post' => 'after-hours',
+        _ => 'shut',
+      };
+}
+
 class AutoStatus {
   final bool enabled, flat, longOnly, disarmedOnBoot;
 
@@ -210,6 +324,20 @@ class AutoStatus {
   final double minProfitUsd;
   final double giveBackUsd, bigProfitUsd, bigTrailPct;
   final int reentryMinutes, trades, wins, losses;
+
+  /// The desk NEW trades go to on an engine from before the desks became
+  /// independent. Null on a current engine, which sends [desks] instead.
+  final BrokerId? broker;
+
+  /// E*TRADE as the engine sees it. Null when the engine does not report it.
+  final EngineEtrade? etrade;
+
+  /// Every desk, each with its own switch, clock and position. Empty on an
+  /// engine build that still trades one desk at a time.
+  final List<EngineDesk> desks;
+
+  /// The engine's single open position — what every caller written before the
+  /// desks existed reads. Still sent, and still the IBKR one when both are on.
   final AutoPosition? position;
   final List<AutoPosition> closed;
 
@@ -230,6 +358,9 @@ class AutoStatus {
     required this.trades,
     required this.wins,
     required this.losses,
+    this.broker,
+    this.etrade,
+    this.desks = const [],
     required this.position,
     required this.closed,
   });
@@ -251,6 +382,7 @@ class AutoStatus {
     trades: 0,
     wins: 0,
     losses: 0,
+    desks: [],
     position: null,
     closed: [],
   );
@@ -272,6 +404,18 @@ class AutoStatus {
         trades: _int(j['trades']),
         wins: _int(j['wins']),
         losses: _int(j['losses']),
+        broker: j['broker'] == null
+            ? null
+            : (j['broker'].toString() == 'etrade'
+                ? BrokerId.etrade
+                : BrokerId.ibkr),
+        etrade: j['etrade'] is Map
+            ? EngineEtrade.fromJson(Map<String, dynamic>.from(j['etrade'] as Map))
+            : null,
+        desks: ((j['desks'] as List?) ?? const [])
+            .whereType<Map>()
+            .map((e) => EngineDesk.fromJson(Map<String, dynamic>.from(e)))
+            .toList(growable: false),
         position: j['position'] is Map
             ? AutoPosition.fromJson(Map<String, dynamic>.from(j['position'] as Map))
             : null,

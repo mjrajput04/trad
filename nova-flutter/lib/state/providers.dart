@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' hide Snapshot;
 
 import '../api/broker.dart';
+import '../api/etrade.dart';
 import '../api/multi_broker.dart';
 import '../api/config.dart';
 import '../api/ibkr.dart';
@@ -274,6 +275,24 @@ final allBalancesProvider = pollerProvider<AllBalances>(
   retries: 0,
 );
 
+/* --------------------------------------------- the E*TRADE desk, by name */
+
+// Named rather than active-desk, because the Broker page shows a card per desk
+// and each polls only itself: E*TRADE's token expiring overnight must not
+// blank out IBKR beside it.
+
+final etradeSessionProvider = pollerProvider<EtradeSession>(
+  (ref) => Etrade.status(),
+  interval: const Duration(seconds: 30),
+  retries: 0,
+);
+
+final etradeSummaryProvider = pollerProvider<AccountSummary>(
+  (ref) => Etrade.summary(),
+  interval: Poll.summary,
+  retries: 0,
+);
+
 final ordersProvider = pollerProvider<List<BrokerOrder>>(
   (ref) => Broker.orders(),
   interval: Poll.orders,
@@ -303,6 +322,60 @@ final positionBySymbolProvider = Provider<Map<String, Position>>((ref) {
 final ownedQtyProvider = Provider<Map<String, double>>((ref) {
   final byS = ref.watch(positionBySymbolProvider);
   return {for (final e in byS.entries) e.key: e.value.quantity};
+});
+
+/* ------------------------------------- the same symbol, at both desks ---- */
+
+/// Every lot of a symbol, from BOTH desks, keyed by symbol.
+///
+/// One symbol can be held at IBKR and at E*TRADE at the same time, so this is
+/// a LIST per symbol rather than one position. The total is what you own; the
+/// lots are kept apart because a close order reaches one firm and may only
+/// sell what that firm holds.
+final allPositionBySymbolProvider =
+    Provider<Map<String, List<Position>>>((ref) {
+  final rows = ref.watch(allPositionsProvider).data?.rows ?? const <Position>[];
+  final out = <String, List<Position>>{};
+  for (final p in rows.where((p) => p.quantity != 0)) {
+    out.putIfAbsent(p.symbol, () => []).add(p);
+  }
+  return out;
+});
+
+/// Signed quantity across every desk — "do I own this, and which way".
+final ownedQtyAllProvider = Provider<Map<String, double>>((ref) {
+  final byS = ref.watch(allPositionBySymbolProvider);
+  return {
+    for (final e in byS.entries)
+      e.key: e.value.fold<double>(0, (n, p) => n + p.quantity),
+  };
+});
+
+/// The desk holding the most of a symbol — where a one-tap close should land.
+/// Null when nobody holds it, which leaves the ticket on the selected desk.
+final deskForSymbolProvider = Provider<BrokerId? Function(String)>((ref) {
+  final byS = ref.watch(allPositionBySymbolProvider);
+  return (String symbol) {
+    final lots = byS[symbol];
+    if (lots == null || lots.isEmpty) return null;
+    final sorted = [...lots]
+      ..sort((a, b) => b.quantity.abs().compareTo(a.quantity.abs()));
+    return sorted.first.desk;
+  };
+});
+
+/// Held lots with P&L recomputed from the live price, so a card's "Now" and
+/// its P&L can never contradict each other — both come from one number.
+final allLivePositionsProvider =
+    Provider<List<Position> Function(String)>((ref) {
+  final byS = ref.watch(allPositionBySymbolProvider);
+  final prices = ref.watch(priceBookProvider);
+  return (String symbol) {
+    final lots = byS[symbol];
+    if (lots == null || lots.isEmpty) return const <Position>[];
+    final live = prices(symbol);
+    return [for (final p in lots) p.atPrice(live)];
+  };
 });
 
 /// Live quotes for the whole universe — what the ticker and the scanner read.

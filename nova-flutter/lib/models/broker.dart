@@ -1,4 +1,5 @@
 import '../util/format.dart';
+import 'etrade_ids.dart';
 
 /// Broker-side models — a port of the interfaces in lib/api/ibkr.ts. The
 /// mapping from IBKR's raw field names happens here so the screens never see
@@ -16,20 +17,18 @@ enum BrokerId {
   String get tag => this == BrokerId.etrade ? 'E✻TRADE' : 'IBKR';
 }
 
-/// A stand-in conid for an E*TRADE holding.
+/// A stand-in conid for an E*TRADE contract.
 ///
 /// IBKR names a contract with a number; E*TRADE names it with a ticker. The
-/// screens are built on the number, so one is made from the symbol — and made
-/// NEGATIVE, because IBKR's are always positive. A synthetic id can then never
-/// be mistaken for a real contract, and an E*TRADE row can never silently pull
-/// an IBKR quote for whatever happened to share its id.
-int etradeConid(String symbol) {
-  var h = 0;
-  for (final unit in symbol.trim().toUpperCase().codeUnits) {
-    h = (h * 31 + unit) & 0x3FFFFFFF;
-  }
-  return -(h == 0 ? 1 : h);
-}
+/// screens are built on the number, so one is minted and REMEMBERED — see
+/// EtradeIds. It used to be a hash of the symbol, which could not be reversed
+/// and could not describe an option at all: every strike of one ticker hashed
+/// to the same number.
+///
+/// Still negative, because IBKR's are always positive, so a synthetic id can
+/// never be mistaken for a real contract and an E*TRADE row can never silently
+/// pull an IBKR quote for whatever happened to share its id.
+int etradeConid(String symbol) => EtradeIds.stockId(symbol);
 
 class Position {
   final int conid;
@@ -112,8 +111,22 @@ class Position {
         ? parseNum(p['unrealizedPnlPct'])
         : (avgCost > 0 ? (isLong ? 1 : -1) * ((mktPrice - avgCost) / avgCost) * 100 : 0.0);
     final isOption = p['securityType'] == 'OPTN';
+    // An option holding is a specific leg, so it gets a leg's id. The product
+    // block is where E*TRADE puts the expiry, right and strike.
+    final prod = p['product'] is Map
+        ? Map<String, dynamic>.from(p['product'] as Map)
+        : const <String, dynamic>{};
     return Position(
-      conid: etradeConid(isOption ? '$symbol.OPT' : symbol),
+      conid: isOption
+          ? EtradeIds.idFor(EtradeRef.option(
+              symbol: (prod['symbol'] ?? symbol).toString().toUpperCase(),
+              year: parseNum(prod['expiryYear']).toInt(),
+              month: parseNum(prod['expiryMonth']).toInt(),
+              day: parseNum(prod['expiryDay']).toInt(),
+              right: prod['callPut'] == 'PUT' ? 'P' : 'C',
+              strike: parseNum(prod['strikePrice']),
+            ))
+          : EtradeIds.stockId(symbol),
       symbol: symbol,
       name: symbol,
       quantity: qty,
@@ -294,6 +307,10 @@ class BrokerOrder {
   factory BrokerOrder.fromEtrade(Map<String, dynamic> o) {
     final sym = (o['symbol'] ?? '').toString().toUpperCase();
     final action = (o['action'] ?? '').toString().toUpperCase();
+    final isOption = o['securityType'] == 'OPTN';
+    final prod = o['product'] is Map
+        ? Map<String, dynamic>.from(o['product'] as Map)
+        : const <String, dynamic>{};
     final ms = parseNum(o['executedTime']).toInt() != 0
         ? parseNum(o['executedTime']).toInt()
         : parseNum(o['placedTime']).toInt();
@@ -301,7 +318,16 @@ class BrokerOrder {
     final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
     return BrokerOrder(
       orderId: (o['orderId'] ?? '').toString(),
-      conid: etradeConid(sym),
+      conid: isOption
+          ? EtradeIds.idFor(EtradeRef.option(
+              symbol: (prod['symbol'] ?? sym).toString().toUpperCase(),
+              year: parseNum(prod['expiryYear']).toInt(),
+              month: parseNum(prod['expiryMonth']).toInt(),
+              day: parseNum(prod['expiryDay']).toInt(),
+              right: prod['callPut'] == 'PUT' ? 'P' : 'C',
+              strike: parseNum(prod['strikePrice']),
+            ))
+          : EtradeIds.stockId(sym),
       symbol: sym,
       // BUY, BUY_TO_COVER, BUY_OPEN and BUY_CLOSE all buy.
       side: action.startsWith('BUY') ? 'BUY' : 'SELL',

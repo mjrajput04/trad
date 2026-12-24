@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../models/options.dart';
 import 'poller.dart';
 import 'providers.dart';
@@ -10,25 +10,39 @@ import 'providers.dart';
 /// plain futures that cache; only the premiums are polled, once a second, the
 /// way the web page polls them.
 
+// Contract ids are desk-local, so each of these resolve steps watches the
+// active desk: switching it rebuilds the chain from the new desk instead of
+// serving the old desk's ids out of the cache. (The web gets this for free —
+// its query keys carry activeBroker().)
+
 final optionMetaProvider = FutureProvider.family<OptionMeta?, String>(
-  (ref, symbol) => Ibkr.optionMeta(symbol),
+  (ref, symbol) {
+    ref.watch(activeDeskProvider);
+    return Broker.optionMeta(symbol);
+  },
 );
 
 final optionStrikesProvider =
     FutureProvider.family<List<double>, ({int conid, String month})>(
-  (ref, k) => Ibkr.optionStrikes(k.conid, k.month),
+  (ref, k) {
+    ref.watch(activeDeskProvider);
+    return Broker.optionStrikes(k.conid, k.month);
+  },
 );
 
 /// `strikes` travels as a comma-joined string so the key stays comparable.
 final optionContractsProvider = FutureProvider.family<List<OptionContract>,
     ({int conid, String month, String strikes})>(
-  (ref, k) => Ibkr.resolveOptionContracts(
-    k.conid,
-    k.month,
-    k.strikes.isEmpty
-        ? const []
-        : k.strikes.split(',').map(double.parse).toList(),
-  ),
+  (ref, k) {
+    ref.watch(activeDeskProvider);
+    return Broker.resolveOptionContracts(
+      k.conid,
+      k.month,
+      k.strikes.isEmpty
+          ? const []
+          : k.strikes.split(',').map(double.parse).toList(),
+    );
+  },
 );
 
 /// Which contracts are on screen. Held in a notifier rather than a provider
@@ -52,7 +66,7 @@ final optionQuotesProvider = StateNotifierProvider<Poller<List<OptionQuote>>,
     fetch: () async {
       final ids = ref.read(optionConidsProvider);
       if (ids.isEmpty) return const <OptionQuote>[];
-      return Ibkr.optionQuotes(ids);
+      return Broker.optionQuotes(ids);
     },
     interval: const Duration(seconds: 1),
     retries: 0,
@@ -85,6 +99,7 @@ typedef FnoSeed = ({
 /// below as a comma-joined key so the query is stable while premiums tick.
 final fnoContractsProvider =
     FutureProvider.family<List<FnoSeed>, String>((ref, spec) async {
+  ref.watch(activeDeskProvider);
   // spec: "SYM:RIGHT:SCORE|SYM:RIGHT:SCORE" — built by the F&O page from the
   // working alerts, with the index put appended when the market is falling.
   if (spec.isEmpty) return const [];
@@ -98,7 +113,7 @@ final fnoContractsProvider =
     final spot = double.tryParse(bits.length > 3 ? bits[3] : '') ?? 0;
     if (spot <= 0) continue;
     try {
-      final c = await Ibkr.findOptionPlay(symbol, right, spot);
+      final c = await Broker.findOptionPlay(symbol, right, spot);
       if (c == null) continue;
       out.add((
         key: '$symbol-$right',

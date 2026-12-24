@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../models/options.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
@@ -151,7 +151,7 @@ class _OptionTradeSheetState extends ConsumerState<OptionTradeSheet> {
 
     setState(() => _placing = true);
     try {
-      final r = await Ibkr.placeOrder(
+      final r = await Broker.placeOrder(
         symbol: _desc,
         conid: widget.contract.conid,
         side: _side,
@@ -270,7 +270,7 @@ class _OptionTradeSheetState extends ConsumerState<OptionTradeSheet> {
                       'Δ ${widget.quote!.delta.toStringAsFixed(2)}',
                     if ((widget.quote?.iv ?? 0) > 0)
                       'IV ${widget.quote!.iv.toStringAsFixed(0)}%',
-                    'live ${Ibkr.account}',
+                    'live ${Broker.desk.short}',
                   ].join(' · '),
                   style: NovaText.display(size: 11, color: c.mutedFg),
                 ),

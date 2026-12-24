@@ -34,10 +34,17 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
     final data = alertsState.data;
     final backtest = ref.watch(tsBacktestProvider).data;
     final prices = ref.watch(priceBookProvider);
-    final owned = ref.watch(ownedQtyProvider);
-    final posBySym = ref.watch(positionBySymbolProvider);
-    final livePos = ref.watch(livePositionProvider);
-    final positions = ref.watch(positionsProvider).data ?? const <Position>[];
+    // "Do I own this" spans BOTH desks: holding NUAI at E*TRADE must mark the
+    // card whichever desk is selected. `owned` is therefore the total; the
+    // ticket's closable size is re-read per desk inside the sheet.
+    final owned = ref.watch(ownedQtyAllProvider);
+
+    final livePos = ref.watch(allLivePositionsProvider);
+    final deskFor = ref.watch(deskForSymbolProvider);
+    // The IBKR lot alone — what the ticket may close when pointed at IBKR.
+    final ibkrQty = ref.watch(ownedQtyProvider);
+    final positions =
+        ref.watch(allPositionsProvider).data?.rows ?? const <Position>[];
     final etfBySym = {
       for (final s in ref.watch(displayQuotesProvider).data ?? const <Snapshot>[])
         s.symbol: s,
@@ -160,12 +167,20 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
 
     /* ---- card actions, resolved from the alert's side and what is held ---- */
 
-    void openTrade(String symbol, String side, {QuickTradeDefaults? defaults}) {
+    // The ticket OPENS on the desk holding the stock, when one does — a sell
+    // aimed at the desk that holds nothing would be refused, or worse, opened
+    // as a short. `ownedQty` is the IBKR lot alone, because that is the size
+    // the sheet may close there; it re-reads E*TRADE's own size itself.
+    void openTrade(String symbol, String side,
+        {QuickTradeDefaults? defaults, BrokerId? desk}) {
       showQuickTrade(
         context,
+        broker: desk ?? deskFor(symbol),
         symbol: symbol,
         side: side,
-        ownedQty: qty(symbol),
+        // The IBKR lot alone: that is what the sheet may close when it is
+        // pointed at IBKR. It reads E*TRADE's own size from E*TRADE.
+        ownedQty: ibkrQty[symbol] ?? 0,
         defaults: defaults,
       );
     }
@@ -427,12 +442,16 @@ class _AlertsScreenState extends ConsumerState<AlertsScreen> {
                       onBuy: cardActions(a).onBuy,
                       onSell: cardActions(a).onSell,
                     ),
+                  // One card per LOT, not per symbol: a stock held at both
+                  // desks is two holdings with two average costs, and each
+                  // card's buttons must reach the desk its lot is at.
                   for (final p in bareHoldings)
                     HoldingCard(
-                      p: posBySym[p.symbol]?.atPrice(prices(p.symbol)) ?? p,
+                      p: p.atPrice(prices(p.symbol)),
                       now: prices(p.symbol),
-                      onBuy: () => openTrade(p.symbol, 'BUY'),
-                      onSell: () => openTrade(p.symbol, 'SELL'),
+                      desk: p.desk,
+                      onBuy: () => openTrade(p.symbol, 'BUY', desk: p.desk),
+                      onSell: () => openTrade(p.symbol, 'SELL', desk: p.desk),
                     ),
                 ],
               ),
@@ -537,7 +556,7 @@ class _InverseEtfCard extends StatelessWidget {
   final bool strong;
   final double owned;
   final double now;
-  final Position? pos;
+  final List<Position> pos;
   final VoidCallback onBuy;
   final VoidCallback onSell;
 
@@ -617,7 +636,7 @@ class _InverseEtfCard extends StatelessWidget {
               stop: stopL,
               now: now > 0 ? now : null,
             ),
-            if (pos != null) ...[const SizedBox(height: 12), YourPosition(pos: pos)],
+            if (pos.isNotEmpty) ...[const SizedBox(height: 12), YourPosition(lots: pos)],
             const SizedBox(height: 10),
             Row(
               children: [

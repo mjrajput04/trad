@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'api/config.dart';
 import 'api/ibkr.dart';
+import 'models/etrade_ids.dart';
 import 'push/push.dart';
 import 'router.dart';
 import 'state/poller.dart';
@@ -27,6 +28,12 @@ Future<void> main() async {
 
   // The gateway cookie jar must exist before any brokerage call.
   await Ibkr.init();
+
+  // E*TRADE names option contracts by (underlying, expiry, right, strike),
+  // not by id, so the app mints its own ids and remembers them. Loading the
+  // registry first means an id from the last run still resolves — otherwise a
+  // held option's card would come back with nothing behind its conid.
+  await EtradeIds.load();
 
   // Push, if this build has a Firebase project. It never throws and never
   // blocks: a terminal that would not start because notifications are

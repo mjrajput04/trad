@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/engine.dart';
+import '../models/broker.dart';
 import '../state/poller.dart';
+import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
+import '../widgets/alert_cards.dart';
 import '../widgets/data_table.dart';
 import '../widgets/glass.dart';
 import '../widgets/primitives.dart';
@@ -109,7 +112,45 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
     await _run(() => EngineApi.setAuto(true, confirm: 'AUTO'), 'Auto-trader armed');
   }
 
-  Future<void> _closeNow(AutoPosition p) async {
+  /// Switch one desk on or off. Turning a desk OFF stops new trades there;
+  /// anything already open stays open and is still managed — said out loud,
+  /// because "off" reads like "closed" and it is not.
+  Future<void> _toggleDesk(EngineDesk d) async {
+    if (d.enabled) {
+      final c = context.nova;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: c.popover,
+          title: Text('Stop new trades at ${d.name}?',
+              style: NovaText.display(size: 16, color: c.foreground)),
+          content: Text(
+            'Anything already open there stays open and is still managed.',
+            style: NovaText.display(size: 12.5, color: c.mutedFg, height: 1.45),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Keep trading',
+                  style: NovaText.display(size: 12.5, color: c.mutedFg)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Stop new trades',
+                  style: NovaText.display(size: 12.5, color: c.warn)),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await _run(
+      () => EngineApi.setAutoDesk(d.id, !d.enabled),
+      '${d.name}: ${d.enabled ? 'no new trades' : 'will take new trades'}',
+    );
+  }
+
+  Future<void> _closeNow(AutoPosition p, {BrokerId? desk}) async {
     final c = context.nova;
     final ok = await showDialog<bool>(
       context: context,
@@ -141,7 +182,7 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
       ),
     );
     if (ok != true) return;
-    await _run(EngineApi.closeAuto, 'Position closed');
+    await _run(() => EngineApi.closeAuto(broker: desk), 'Position closed');
   }
 
   @override
@@ -252,25 +293,85 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
           ),
           const SizedBox(height: 12),
 
-          /* ---- the open position, or the hunt ---- */
-          SectionTitle(
-            title: 'Position',
-            note: auto.flat ? 'flat' : '1 of 1 open',
-          ),
-          const SizedBox(height: 8),
-          if (pos == null)
-            EmptyPanel(
-              auto.enabled
-                  ? 'Flat. The next qualifying setup at 09:45 ET opens a trade '
-                      'automatically.'
-                  : 'Flat, and the auto-trader is off. Nothing will open on its own.',
-            )
-          else
-            _PositionCard(
-              p: pos,
-              closing: auto.closing,
-              onClose: _busy || auto.closing ? null : () => _closeNow(pos),
+          /* ---- the desks ---- */
+          //
+          // Each desk has its own switch, its own clock and its own position.
+          // An engine from before the desks became independent sends no list;
+          // this section then hides and the single switch above is the whole
+          // of it, which is exactly what that engine does.
+          if (auto.desks.isNotEmpty) ...[
+            SectionTitle(
+              title: 'Desks',
+              note: '${auto.desks.where((d) => d.enabled).length} of '
+                  '${auto.desks.length} taking trades',
             ),
+            const SizedBox(height: 8),
+            for (final d in auto.desks) ...[
+              _DeskCard(
+                d: d,
+                etrade: auto.etrade,
+                busy: _busy,
+                onToggle: _busy ? null : () => _toggleDesk(d),
+              ),
+              const SizedBox(height: 8),
+            ],
+            const SizedBox(height: 6),
+          ],
+
+          /* ---- the open position, or the hunt ---- */
+          //
+          // Both desks can hold a trade at once, so the positions are listed
+          // per desk when the engine reports them that way. `auto.position` is
+          // the single one an older engine sends.
+          Builder(builder: (_) {
+            final open = auto.desks.isNotEmpty
+                ? [
+                    for (final d in auto.desks)
+                      if (d.position != null) (desk: d, p: d.position!),
+                  ]
+                : <({EngineDesk desk, AutoPosition p})>[];
+            final usingDesks = auto.desks.isNotEmpty;
+            final count = usingDesks ? open.length : (pos == null ? 0 : 1);
+            final slots = usingDesks ? auto.desks.length : 1;
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SectionTitle(
+                  title: count == 1 ? 'Position' : 'Positions',
+                  note: count == 0 ? 'flat' : '$count of $slots open',
+                ),
+                const SizedBox(height: 8),
+                if (count == 0)
+                  EmptyPanel(
+                    auto.enabled
+                        ? 'Flat. The next qualifying setup at 09:45 ET opens a '
+                            'trade automatically.'
+                        : 'Flat, and the auto-trader is off. Nothing will open '
+                            'on its own.',
+                  )
+                else if (usingDesks)
+                  for (final x in open) ...[
+                    _PositionCard(
+                      p: x.p,
+                      desk: x.desk.id,
+                      closing: auto.closing,
+                      onClose: _busy || auto.closing
+                          ? null
+                          : () => _closeNow(x.p, desk: x.desk.id),
+                    ),
+                    if (x != open.last) const SizedBox(height: 8),
+                  ]
+                else
+                  _PositionCard(
+                    p: pos!,
+                    closing: auto.closing,
+                    onClose:
+                        _busy || auto.closing ? null : () => _closeNow(pos),
+                  ),
+              ],
+            );
+          }),
           const SizedBox(height: 14),
 
           /* ---- the record ---- */
@@ -374,11 +475,271 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
   }
 }
 
+/// One desk of the auto-trader: its switch, its own clock, its free cash and
+/// what the next trade there would be sized at.
+///
+/// The free cash comes from the PHONE'S broker layer, not the engine: the
+/// auto-trader sizes from free cash, so that is the number deciding whether it
+/// can trade at all — and the money sits at two firms. The engine reads the
+/// cash of the one desk it is acting on itself.
+class _DeskCard extends ConsumerWidget {
+  final EngineDesk d;
+  final EngineEtrade? etrade;
+  final bool busy;
+  final VoidCallback? onToggle;
+
+  const _DeskCard({
+    required this.d,
+    required this.etrade,
+    required this.busy,
+    required this.onToggle,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.nova;
+    final auto = ref.watch(engineStatusProvider).data?.auto;
+    final balances = ref.watch(allBalancesProvider).data;
+    final mine = balances?.results.where((r) => r.broker == d.id).firstOrNull;
+    final cash = mine?.ok == true ? mine!.data?.availableFunds : null;
+    final et = d.id == BrokerId.etrade;
+
+    // What the engine would commit to the next trade here: a share of free
+    // cash, capped. Shown so an empty desk explains itself.
+    final next = cash == null || auto == null
+        ? null
+        : [
+            (cash > 0 ? cash : 0) * (auto.fundsPct / 100),
+            auto.maxNotionalUsd,
+          ].reduce((a, b) => a < b ? a : b);
+
+    return Opacity(
+      opacity: d.enabled ? 1 : 0.80,
+      child: Glass(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                DeskBadge(d.id),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    d.name.isEmpty ? d.id.short : d.name,
+                    overflow: TextOverflow.ellipsis,
+                    style: NovaText.display(
+                        size: 13.5,
+                        weight: FontWeight.w600,
+                        color: c.foreground),
+                  ),
+                ),
+                if (busy)
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: c.primary),
+                  )
+                else
+                  InkWell(
+                    onTap: onToggle,
+                    borderRadius: BorderRadius.circular(999),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 9, vertical: 4.5),
+                      decoration: BoxDecoration(
+                        color: d.enabled
+                            ? c.bull.withValues(alpha: 0.15)
+                            : c.surface2,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: d.enabled ? c.bull : c.mutedFg,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            d.enabled ? 'trades here' : 'off',
+                            style: NovaText.display(
+                              size: 10,
+                              weight: FontWeight.w600,
+                              color: d.enabled ? c.bull : c.mutedFg,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+
+            // THIS DESK'S OWN CLOCK, not the market's. From 20:00 to 04:00
+            // IBKR is trading and E*TRADE is shut, and one shared session row
+            // said otherwise on whichever card it was wrong for.
+            if (d.hours != null || d.session != null) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: d.session != null
+                          ? c.bull.withValues(alpha: 0.15)
+                          : c.surface2,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      d.session != null
+                          ? 'open · ${d.sessionLabel}'
+                          : 'shut · opens ${d.opens ?? '04:00'} ET',
+                      style: NovaText.display(
+                        size: 10,
+                        weight: FontWeight.w600,
+                        color: d.session != null ? c.bull : c.mutedFg,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  if (d.hours != null)
+                    Flexible(
+                      child: Text(
+                        d.hours!,
+                        overflow: TextOverflow.ellipsis,
+                        style: NovaText.mono(size: 10, color: c.mutedFg),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+
+            if (d.note != null) ...[
+              const SizedBox(height: 8),
+              _Note(d.note!.text, c.mutedFg),
+            ],
+
+            const SizedBox(height: 10),
+            if (mine != null && mine.ok != true)
+              Text('Did not answer — ${mine.error ?? 'no reason given'}',
+                  style: NovaText.display(size: 11, color: c.bear))
+            else
+              Row(
+                children: [
+                  Expanded(
+                    child: _DeskStat(
+                      'Free cash',
+                      cash == null ? '—' : '\$${fmtMoney(cash)}',
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _DeskStat(
+                      'Next trade size',
+                      next == null ? '—' : '\$${fmtMoney(next)}',
+                    ),
+                  ),
+                ],
+              ),
+
+            // What stands between this desk and an order, in its own words.
+            if (et && d.enabled && etrade != null && !etrade!.engineAccess) ...[
+              const SizedBox(height: 8),
+              _Note(
+                'The engine has no E*TRADE access token on the server — it '
+                'cannot place orders here yet.',
+                c.bear,
+              ),
+            ] else if (et &&
+                d.enabled &&
+                etrade != null &&
+                !etrade!.connected) ...[
+              const SizedBox(height: 8),
+              _Note(
+                'E*TRADE session is ${etrade!.state.toLowerCase()} — authorise '
+                'it on the Broker page. No trade opens until it is connected.',
+                c.warn,
+              ),
+            ] else if (et && d.enabled && etrade?.connected == true) ...[
+              const SizedBox(height: 8),
+              _Note(
+                'Orders and cash here; the scanner and quotes still come from '
+                'IBKR. E*TRADE takes limit orders only outside regular hours '
+                '(pre-market from 04:00 ET), and its profit stop triggers in '
+                'regular hours only.',
+                c.mutedFg,
+              ),
+            ],
+            if (!d.enabled) ...[
+              const SizedBox(height: 8),
+              _Note(
+                et
+                    ? 'No new orders go here. Anything already open stays open '
+                        'and is still managed.'
+                    : 'No new orders go here. IBKR still supplies the '
+                        "auto-trader's scanner and quotes, so its gateway has "
+                        'to stay logged in either way.',
+                c.mutedFg,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DeskStat extends StatelessWidget {
+  final String label, value;
+  const _DeskStat(this.label, this.value);
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    return Container(
+      padding: const EdgeInsets.all(9),
+      decoration: BoxDecoration(
+        color: c.surface1,
+        borderRadius: BorderRadius.circular(R.sm),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label.toUpperCase(),
+              style: NovaText.display(
+                  size: 9, weight: FontWeight.w600, color: c.mutedFg)),
+          const SizedBox(height: 3),
+          Text(value,
+              style: NovaText.mono(
+                  size: 13, weight: FontWeight.w600, color: c.foreground)),
+        ],
+      ),
+    );
+  }
+}
+
 class _PositionCard extends StatelessWidget {
   final AutoPosition p;
+
+  /// Which desk holds it. Null on an engine that reports one position with no
+  /// desk, where saying "IBKR" would be a guess.
+  final BrokerId? desk;
   final VoidCallback? onClose;
   final bool closing;
-  const _PositionCard({required this.p, required this.onClose, this.closing = false});
+  const _PositionCard({
+    required this.p,
+    required this.onClose,
+    this.desk,
+    this.closing = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -397,6 +758,10 @@ class _PositionCard extends StatelessWidget {
               Text(p.symbol,
                   style: NovaText.display(
                       size: 17, weight: FontWeight.w700, color: c.foreground)),
+              if (desk != null) ...[
+                const SizedBox(width: 6),
+                DeskBadge(desk!),
+              ],
               const Spacer(),
               Text(signedMoney(p.pnl),
                   style: NovaText.mono(
