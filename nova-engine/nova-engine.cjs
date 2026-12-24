@@ -1812,6 +1812,62 @@ function deskMayTake(desk, c, session) {
   return c.twoSided === true;
 }
 
+/**
+ * The best name on the shortlist that E*TRADE will actually let us trade.
+ *
+ * One quote request for the whole list, then the list walked in rank order:
+ * the first name that has a two-sided E*TRADE book, a spread inside
+ * autoMaxSpreadPct AT E*TRADE, and is still up autoMinMovePct AT E*TRADE,
+ * wins. Everything is measured where the order goes, because the alternative
+ * is sizing an E*TRADE trade off IBKR's delayed opinion of the price.
+ *
+ * Returns null and writes the reason on the desk's card. The reason names the
+ * closest miss rather than the top of the list, so the card says "its spread
+ * is 1.05%" instead of the unhelpful "nothing passed".
+ */
+async function etradePickFrom(free, session, cfg, desk) {
+  let quotes;
+  try {
+    quotes = await etrade.quotes(free.map((c) => c.symbol));
+  } catch (e) {
+    log("warn", `auto: E*TRADE quotes failed (${e.message})`);
+    autoSay(desk, "E*TRADE did not answer with quotes — looking again shortly");
+    return null;
+  }
+
+  const misses = [];
+  for (const c of free) {
+    const q = quotes.get(String(c.symbol || "").toUpperCase());
+    if (!q) { misses.push(`${c.symbol} not quoted`); continue; }
+
+    const two = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
+    if (session !== "rth" && !two) { misses.push(`${c.symbol} has no bid`); continue; }
+
+    const mid = two ? (q.bid + q.ask) / 2 : q.last;
+    const spreadPct = two && mid > 0 ? ((q.ask - q.bid) / mid) * 100 : 0;
+    if (two && spreadPct > cfg.autoMaxSpreadPct) {
+      misses.push(`${c.symbol} spread ${spreadPct.toFixed(2)}%`);
+      continue;
+    }
+
+    // The move, re-measured at E*TRADE. A name can rank high on a stale
+    // IBKR per-cent and be flat by the time the order would go in.
+    const chgPct = q.prevClose > 0 ? round2((q.last / q.prevClose - 1) * 100) : c.chgPct;
+    if (chgPct < cfg.autoMinMovePct) { misses.push(`${c.symbol} up ${chgPct}%`); continue; }
+
+    const ref = c.dir > 0 ? q.ask || q.last : q.bid || q.last;
+    if (!(ref > 0)) { misses.push(`${c.symbol} has no price`); continue; }
+    return { p: c, ref, chgPct };
+  }
+
+  autoSay(
+    desk,
+    `${free.length} name(s) on the board, none tradable at E*TRADE yet — ` +
+      `${misses.slice(0, 4).join(", ")}${misses.length > 4 ? `, +${misses.length - 4} more` : ""}`
+  );
+  return null;
+}
+
 async function autoEnterDesk(t, desk, session, picks) {
   const cfg = state.config;
   const day = state.day;
@@ -1832,8 +1888,8 @@ async function autoEnterDesk(t, desk, session, picks) {
   // the pick matters: picks.find takes one name and gives up, so a top-ranked
   // name this desk cannot trade used to cost it the whole cycle.
   const usable = picks.filter((c) => deskMayTake(desk, c, session));
-  const p = usable.find((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
-  if (!p) {
+  const free = usable.filter((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
+  if (!free.length) {
     if (picks.length && !usable.length && session !== "rth") {
       autoSay(desk, `${picks.length} name(s) found, but ${deskName(desk)} has no two-sided quote on any of them yet`);
       return;
@@ -1848,45 +1904,27 @@ async function autoEnterDesk(t, desk, session, picks) {
     return;
   }
 
-  // Price off the side we have to cross, from the venue that will fill it.
+  // The name this desk will actually take, and the price it will pay, from
+  // the venue that will fill it.
   //
-  // The scan's quote is IBKR's, which is the right one for the IBKR desk and
-  // the wrong one for E*TRADE's: different books, and on this account IBKR's
-  // is delayed, so its "ask" can be a quarter of an hour old. An entry limit
-  // built from a stale ask is either unfillable or far too generous, and the
-  // per-cent move the whole filter rests on is stale with it.
-  let ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
-  let chgPct = p.chgPct;
+  // THE WHOLE SHORTLIST IS CONSIDERED, not just the top of it. Taking the
+  // best-ranked name and giving up when it fails is how the E*TRADE desk
+  // stood still through a morning with eight tradable names on the board: IE
+  // ranked first on a 6.7% move, its E*TRADE spread was 22%, and the desk
+  // abandoned the cycle there — every five minutes, at the same name, while
+  // HSAI sat second at 4.9% with a 0.74% spread, passing every test.
+  let p = null;
+  let ref = 0;
+  let chgPct = 0;
   if (desk === "etrade" && autoLive()) {
-    let q = null;
-    try {
-      q = (await etrade.quotes([p.symbol])).get(sym(p)) || null;
-    } catch (e) {
-      log("warn", `auto ${p.symbol}: E*TRADE quote failed (${e.message})`);
-      autoSay(desk, `${p.symbol}: E*TRADE did not answer with a quote — looking again shortly`);
-      return;
-    }
-    if (!q) { autoSay(desk, `${p.symbol}: E*TRADE has no quote for it`); return; }
-
-    const two = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
-    if (session !== "rth" && !two) {
-      autoSay(desk, `${p.symbol}: no two-sided E*TRADE quote yet — nothing to sell into`);
-      return;
-    }
-    const mid = two ? (q.bid + q.ask) / 2 : q.last;
-    const spreadPct = two && mid > 0 ? ((q.ask - q.bid) / mid) * 100 : 0;
-    if (two && spreadPct > cfg.autoMaxSpreadPct) {
-      autoSay(desk, `${p.symbol}: E*TRADE spread is ${spreadPct.toFixed(2)}%, wider than the ${cfg.autoMaxSpreadPct}% allowed`);
-      return;
-    }
-    // Re-measure the move where the trade happens. Without this the desk is
-    // still trading IBKR's opinion of the price with E*TRADE's money.
-    if (q.prevClose > 0) chgPct = round2((q.last / q.prevClose - 1) * 100);
-    if (chgPct < cfg.autoMinMovePct) {
-      autoSay(desk, `${p.symbol}: up ${chgPct}% at E*TRADE, under the ${cfg.autoMinMovePct}% it needs`);
-      return;
-    }
-    ref = p.dir > 0 ? q.ask || q.last : q.bid || q.last;
+    const chosen = await etradePickFrom(free, session, cfg, desk);
+    if (!chosen) return;                 // etradePickFrom has said why on the card
+    ({ p, ref, chgPct } = chosen);
+  } else {
+    p = free[0];
+    // The scan's quote is IBKR's — the right book for this desk.
+    ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
+    chgPct = p.chgPct;
   }
   if (!(ref > 0)) { log("warn", `auto ${p.symbol}: no live quote`); return; }
 

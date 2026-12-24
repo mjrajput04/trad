@@ -1445,7 +1445,44 @@ async function test(name, fn) {
     et.quotes.set("EEE", { last: 100.5, bid: 100.45, ask: 100.55, prevClose: 100 }); // really +0.5%
     await E.autoDecide(T(5 * 60));
     assert.strictEqual(posAt("etrade"), null, "+0.5% is under the 2% it needs");
-    assert.match(etNote("etrade").text, /under the 2% it needs/, etNote("etrade").text);
+    assert.match(etNote("etrade").text, /EEE up 0\.5%/, etNote("etrade").text);
+    et.quotes.clear();
+  });
+
+  await test("the top name being untradable at E*TRADE does not cost the whole cycle", async () => {
+    // What actually happened on 24 Dec, live: IE ranked first on a 6.7% move
+    // and quoted 4.99/6.24 at E*TRADE — a 22% spread. The desk refused it,
+    // correctly, and then stopped looking. Every five minutes, at the same
+    // name, while HSAI sat second with a 0.74% spread and passed everything.
+    // The shortlist has to be walked, not sampled.
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade",
+      autoMinMovePct: 2, autoMaxSpreadPct: 1, autoSymbolCooldownMin: 0 });
+    E.state.config.autoEnabled = true;
+    E.state.auto.closed = [];
+    et.quotes.clear();
+    fresh("GGG", 1007, 110, 100);           // ranks first: +10%
+    quote(1008, 105, 100);                  // HHH second: +5%
+    et.quotes.set("GGG", { last: 110, bid: 99, ask: 121, prevClose: 100 });    // 20% spread
+    et.quotes.set("HHH", { last: 105, bid: 104.9, ask: 105.1, prevClose: 100 }); // 0.19%
+    await E.autoDecide(T(5 * 60));
+    const p = posAt("etrade");
+    assert.ok(p, `it should have fallen through to HHH: ${etNote("etrade") && etNote("etrade").text}`);
+    assert.strictEqual(p.symbol, "HHH", "the top name was untradable; the next one was not");
+    assert.strictEqual(p.ref, 105.1, "priced off HHH's E*TRADE ask");
+    et.quotes.clear();
+  });
+
+  await test("when nothing on the board is tradable, the card names the misses", async () => {
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade",
+      autoMinMovePct: 2, autoMaxSpreadPct: 1 });
+    E.state.config.autoEnabled = true;
+    et.quotes.clear();
+    fresh("III", 1009, 110, 100);
+    et.quotes.set("III", { last: 110, bid: 99, ask: 121, prevClose: 100 });
+    await E.autoDecide(T(5 * 60));
+    assert.strictEqual(posAt("etrade"), null);
+    assert.match(etNote("etrade").text, /none tradable at E\*TRADE/, etNote("etrade").text);
+    assert.match(etNote("etrade").text, /III spread/, "the card must name the stock and the reason");
     et.quotes.clear();
   });
 
