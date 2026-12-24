@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
@@ -67,7 +67,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   Future<void> _runRemote(String q) async {
     setState(() => _searching = true);
     try {
-      final hits = await Ibkr.searchSymbols(q);
+      final hits = await Broker.searchSymbols(q);
       if (!mounted || _debounced != q) return;
       setState(() => _remote = hits);
     } catch (_) {

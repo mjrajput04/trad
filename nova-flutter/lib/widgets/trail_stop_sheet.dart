@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../models/broker.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
@@ -45,7 +45,7 @@ class _TrailStopSheetState extends ConsumerState<TrailStopSheet> {
   bool _busy = false;
   String? _error;
 
-  double get _maxSafe => Ibkr.trailPreview(
+  double get _maxSafe => Broker.trailPreview(
         widget.position.entryPrice,
         widget.position.currentPrice,
         widget.position.quantity,
@@ -86,14 +86,22 @@ class _TrailStopSheetState extends ConsumerState<TrailStopSheet> {
     });
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final result = await Ibkr.protectPosition(
-        widget.position.conid,
-        widget.position.quantity,
-        _pct,
+      // The position's OWN desk, not the selected one: this sheet opens from
+      // a row that may belong to either, and a stop aimed at the wrong firm
+      // would protect nothing while looking placed.
+      final result = await Broker.protectPositionAt(
+        widget.position.desk,
+        conid: widget.position.conid,
+        symbol: widget.position.symbol,
+        quantity: widget.position.quantity,
+        trailPct: _pct,
       );
       if (!mounted) return;
       messenger.showSnackBar(
-        SnackBar(content: Text('Trailing stop placed at IBKR — #${result.orderId}')),
+        SnackBar(
+          content: Text('Trailing stop placed at ${widget.position.desk.short} '
+              '— #${result.orderId}'),
+        ),
       );
       ref.read(positionsProvider.notifier).refresh();
       ref.read(ordersProvider.notifier).refresh();
@@ -113,7 +121,7 @@ class _TrailStopSheetState extends ConsumerState<TrailStopSheet> {
     final c = context.nova;
     final p = widget.position;
     final long = p.quantity > 0;
-    final preview = Ibkr.trailPreview(p.entryPrice, p.currentPrice, p.quantity, _pct);
+    final preview = Broker.trailPreview(p.entryPrice, p.currentPrice, p.quantity, _pct);
     final tooWide = _inProfit && _pct > _maxSafe;
 
     return Padding(

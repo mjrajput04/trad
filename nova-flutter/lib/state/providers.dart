@@ -5,8 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' hide Snapshot;
 
+import '../api/broker.dart';
+import '../api/multi_broker.dart';
 import '../api/config.dart';
-import '../api/etrade.dart';
 import '../api/ibkr.dart';
 import '../api/ts_api.dart';
 import '../models/alerts.dart';
@@ -91,6 +92,10 @@ class ActiveDeskCtl extends StateNotifier<BrokerId> {
       (b) => b.name == saved,
       orElse: () => BrokerId.ibkr,
     );
+    // The API layer has no Ref to watch, so it reads this mirror instead.
+    // Written here as well as in select() so a desk restored at launch is the
+    // one the first call goes to.
+    ActiveDesk.current = state;
   }
 
   /// Remember a desk. Called when the ticket's picker is used, so the next
@@ -98,6 +103,7 @@ class ActiveDeskCtl extends StateNotifier<BrokerId> {
   Future<void> select(BrokerId desk) async {
     if (state == desk) return;
     state = desk;
+    ActiveDesk.current = desk;
     final p = await SharedPreferences.getInstance();
     await p.setString(_key, desk.name);
   }
@@ -217,10 +223,14 @@ final extendedHoursProvider = Provider<bool>((ref) {
   return s == 'PRE' || s == 'POST';
 });
 
-/* ------------------------------------------------------- broker (IBKR) */
+/* ------------------------------------------------- broker (active desk) */
+// These read THE SELECTED DESK, through the facade. They used to name Ibkr
+// directly, so the desk picker changed only where a new ORDER went while
+// every read — the order book, the balance, a chart, a search — still came
+// from IBKR. The `all*` providers below report BOTH desks at once.
 
 final authStatusProvider = pollerProvider<AuthStatus>(
-  (ref) => Ibkr.authStatus(),
+  (ref) => Broker.authStatus(),
   interval: Poll.auth,
 );
 
@@ -229,58 +239,55 @@ final brokerConnectedProvider = Provider<bool>(
 );
 
 final positionsProvider = pollerProvider<List<Position>>(
-  (ref) => Ibkr.positions(),
+  (ref) => Broker.positions(),
   interval: Poll.positions,
   retries: 0,
 );
 
-/// Both desks at once, each row tagged with the broker that answered.
-///
-/// `positionsProvider` reads IBKR alone. That was fine when one firm held
-/// everything; with money at both it hid whole positions — on 23 Dec the phone
-/// could not show NUAI at all, which was 89% of the account. The Positions
-/// screen is a REPORT, and a report that silently omits most of the money is
-/// worse than no report.
-///
-/// One desk failing must not blank the other: an E*TRADE token that expired
-/// overnight cannot be allowed to hide the IBKR rows too. So each desk is
-/// caught on its own and a failure contributes nothing instead of throwing.
-/// Both failing is still a real error, and is reported as one.
-final allPositionsProvider = pollerProvider<List<Position>>(
-  (ref) async {
-    final results = await Future.wait([
-      Ibkr.positions().then<(List<Position>, Object?)>(
-        (r) => (r, null),
-        onError: (Object e) => (const <Position>[], e),
-      ),
-      Etrade.positions().then<(List<Position>, Object?)>(
-        (r) => (r, null),
-        onError: (Object e) => (const <Position>[], e),
-      ),
-    ]);
-    if (results.every((r) => r.$2 != null)) throw results.first.$2!;
-    final rows = [for (final r in results) ...r.$1]
-      ..sort((a, b) => b.marketValue.abs().compareTo(a.marketValue.abs()));
-    return rows;
-  },
+/* --------------------------------------------------- both desks at once */
+// A screen that REPORTS shows every account; a screen that ACTS picks one.
+// These mirror the web's multi-broker page set: positions, orders, portfolio
+// and the alerts strip all read both desks, and one desk failing never blanks
+// the other.
+
+final allPositionsProvider = pollerProvider<AllPositions>(
+  (ref) => getAllPositions(),
   interval: Poll.positions,
+  retries: 0,
+);
+
+final allOrdersProvider = pollerProvider<AllOrders>(
+  (ref) => getAllOrders(),
+  interval: Poll.orders,
+  retries: 0,
+);
+
+final allTradesProvider = pollerProvider<AllTrades>(
+  (ref) => getAllTrades(days: 7),
+  interval: Poll.trades,
+  retries: 0,
+);
+
+final allBalancesProvider = pollerProvider<AllBalances>(
+  (ref) => getAllBalances(),
+  interval: Poll.summary,
   retries: 0,
 );
 
 final ordersProvider = pollerProvider<List<BrokerOrder>>(
-  (ref) => Ibkr.orders(),
+  (ref) => Broker.orders(),
   interval: Poll.orders,
   retries: 0,
 );
 
 final summaryProvider = pollerProvider<AccountSummary>(
-  (ref) => Ibkr.accountSummary(),
+  (ref) => Broker.accountSummary(),
   interval: Poll.summary,
   retries: 0,
 );
 
 final tradesProvider = pollerProvider<List<Trade>>(
-  (ref) => Ibkr.trades(days: 7),
+  (ref) => Broker.trades(days: 7),
   interval: Poll.trades,
   retries: 0,
 );
@@ -300,7 +307,7 @@ final ownedQtyProvider = Provider<Map<String, double>>((ref) {
 
 /// Live quotes for the whole universe — what the ticker and the scanner read.
 final universeQuotesProvider = pollerProvider<List<Snapshot>>(
-  (ref) => Ibkr.quotes(universeSymbols),
+  (ref) => Broker.quotes(universeSymbols),
   interval: Poll.ibkrQuotes,
   retries: 1,
 );
@@ -334,7 +341,7 @@ final displayQuotesProvider =
         fetch: () async {
           final syms = ref.read(displaySymbolsProvider);
           if (syms.isEmpty) return const <Snapshot>[];
-          return Ibkr.quotes(syms);
+          return Broker.quotes(syms);
         },
         interval: Poll.ibkrQuotes,
         retries: 1,
@@ -391,7 +398,8 @@ final adhocQuotesProvider =
             ...?ref
                 .read(allPositionsProvider)
                 .data
-                ?.where((p) => p.quantity != 0)
+                ?.rows
+                .where((p) => p.quantity != 0)
                 .map((p) => p.symbol),
           }.toList()..sort();
           if (held.isEmpty) return const <TsAdhocQuote>[];

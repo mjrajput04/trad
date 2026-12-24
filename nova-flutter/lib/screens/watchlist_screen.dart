@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../api/watchlist.dart';
 import '../models/broker.dart';
 import '../state/poller.dart';
@@ -54,11 +54,12 @@ class Sparklines extends StateNotifier<Map<String, List<double>>> {
     }
     _busy = true;
     try {
-      final conids = await Ibkr.resolveConids(next);
+      final conids = await Broker.resolveConids(next);
       final out = <String, List<double>>{...state};
       for (final e in conids.entries) {
         try {
-          final bars = await Ibkr.chart(e.value, period: '1d', bar: '5min');
+          final bars = await Broker.chart(
+              conid: e.value, symbol: e.key, period: '1d', bar: '5min');
           final closes = bars.map((b) => b.c).toList();
           final tail = closes.length > 20
               ? closes.sublist(closes.length - 20)

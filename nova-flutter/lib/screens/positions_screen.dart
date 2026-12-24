@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
+import '../api/multi_broker.dart';
 import '../models/broker.dart';
 import '../state/poller.dart';
 import '../state/providers.dart';
 import '../theme/theme.dart';
 import '../util/format.dart';
+import '../util/session.dart';
 import '../widgets/data_table.dart';
 import '../widgets/glass.dart';
 import '../widgets/primitives.dart';
@@ -36,23 +38,14 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
   ];
 
   Future<void> _confirmClose(Position p) async {
-    // The phone can only close at IBKR. Etrade here has placeOrder but no
-    // closePosition, and a sell outside regular hours has to go as a LIMIT or
-    // E*TRADE rejects it — that rule lives in the engine, not in this client.
-    // Wiring a half-built exit to real money is worse than sending the user to
-    // the web, so the button says so instead of trying.
-    if (p.isEtrade) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'E*TRADE positions close from the web terminal — '
-            'the phone cannot place that exit yet.',
-          ),
-        ),
-      );
-      return;
-    }
     final side = p.quantity > 0 ? 'SELL' : 'BUY';
+    // Outside regular hours neither desk takes a market order, so the close
+    // goes as a LIMIT at the price on the row. Say which it will be BEFORE
+    // the confirm, because "@ market" and "@ 5.35 limit" are not the same
+    // promise and the difference matters most in a thin book.
+    final outside = extendedSessionNow(broker: p.desk);
+    final refPx = p.currentPrice > 0 ? p.currentPrice : p.entryPrice;
+    final how = outside ? '@ ${fmtMoney(refPx)} limit' : '@ market';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) {
@@ -63,7 +56,8 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
             style: NovaText.display(size: 16, weight: FontWeight.w600, color: c.foreground),
           ),
           content: Text(
-            '$side ${p.quantity.abs().toStringAsFixed(0)} @ market — send to IBKR?',
+            '$side ${p.quantity.abs().toStringAsFixed(0)} $how — '
+            'send to ${p.desk.short}?',
             style: NovaText.display(size: 13, color: c.mutedFg, height: 1.45),
           ),
           actions: [
@@ -92,10 +86,20 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
     setState(() => _closing = true);
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final result = await Ibkr.closePosition(p.conid, p.quantity);
+      // Aimed at the row's OWN desk. Using the active-desk facade here would
+      // send an E*TRADE close to IBKR whenever IBKR happened to be selected.
+      final result = await Broker.closePositionAt(
+        p.desk,
+        conid: p.conid,
+        symbol: p.symbol,
+        quantity: p.quantity,
+        outsideRth: outside,
+        refPrice: refPx,
+      );
       messenger.showSnackBar(
         SnackBar(
-          content: Text('Close order sent to IBKR — #${result.orderId} (${result.status})'),
+          content: Text('Close order sent to ${p.desk.short} — '
+              '#${result.orderId} (${result.status})'),
         ),
       );
       ref.read(allPositionsProvider.notifier).refresh();
@@ -120,8 +124,10 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
     // the web showed NUAI at $5.11 / -$1,547 while Alerts had $5.35 / -$184.
     final prices = ref.watch(priceBookProvider);
     final positions = [
-      for (final p in state.data ?? const <Position>[]) p.atPrice(prices(p.symbol)),
+      for (final p in state.data?.rows ?? const <Position>[])
+        p.atPrice(prices(p.symbol)),
     ];
+    final down = failures(state.data?.results ?? const []);
     final tradingOff = !ref.watch(tradingAllowedProvider);
     final total = positions.fold<double>(0, (a, r) => a + r.pnl);
 
@@ -188,6 +194,27 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
             ],
           ),
           const SizedBox(height: 18),
+          // A desk that could not be read is NAMED. The alternative is a total
+          // that quietly leaves an account out and still looks authoritative.
+          if (down.isNotEmpty) ...[
+            Glass(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              radius: R.lg,
+              child: Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, size: 16, color: c.bear),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      down.map((f) => '${f.label}: ${f.error}').join(' · '),
+                      style: NovaText.display(size: 11.5, color: c.mutedFg, height: 1.35),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (state.loading && state.data == null)
             const Spinner()
           else if (state.data == null && state.hasError)
@@ -263,19 +290,15 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
                               mainAxisAlignment: MainAxisAlignment.end,
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                // Both exits speak IBKR only. Leaving them live
-                                // on an E*TRADE row would aim a real order at
-                                // the wrong desk, so they are shut off there
-                                // and say why rather than failing on tap.
+                                // Both exits are aimed at the row's own desk,
+                                // so both work at either firm.
                                 _RowBtn(
                                   icon: Icons.shield_outlined,
                                   tone: c.primary,
-                                  tooltip: r.isEtrade
-                                      ? 'Trailing stops for E*TRADE are set from the web terminal'
-                                      : tradingOff
-                                          ? tradingDisabledMessage
-                                          : 'Protect with a trailing stop',
-                                  enabled: !tradingOff && !r.isEtrade,
+                                  tooltip: tradingOff
+                                      ? tradingDisabledMessage
+                                      : 'Protect with a trailing stop at ${r.desk.short}',
+                                  enabled: !tradingOff,
                                   onTap: () => showTrailStop(context, position: r),
                                 ),
                                 const SizedBox(width: 5),
@@ -283,15 +306,13 @@ class _PositionsScreenState extends ConsumerState<PositionsScreen> {
                                   icon: tradingOff
                                       ? Icons.lock_outline_rounded
                                       : Icons.close_rounded,
-                                  tone: tradingOff || r.isEtrade ? c.mutedFg : c.bear,
-                                  tooltip: r.isEtrade
-                                      ? 'E*TRADE positions close from the web terminal'
-                                      : tradingOff
-                                          ? tradingDisabledMessage
-                                          : 'Close position '
-                                              '(${r.quantity > 0 ? 'SELL' : 'BUY'} '
-                                              '${r.quantity.abs().toStringAsFixed(0)} @ MKT)',
-                                  enabled: !tradingOff && !_closing && !r.isEtrade,
+                                  tone: tradingOff ? c.mutedFg : c.bear,
+                                  tooltip: tradingOff
+                                      ? tradingDisabledMessage
+                                      : 'Close at ${r.desk.short} '
+                                          '(${r.quantity > 0 ? 'SELL' : 'BUY'} '
+                                          '${r.quantity.abs().toStringAsFixed(0)})',
+                                  enabled: !tradingOff && !_closing,
                                   onTap: () => _confirmClose(r),
                                 ),
                               ],

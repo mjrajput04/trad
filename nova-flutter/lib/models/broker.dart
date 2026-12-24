@@ -71,6 +71,9 @@ class Position {
 
   bool get isEtrade => broker == 'etrade';
 
+  /// The desk as the enum the rest of the app passes around.
+  BrokerId get desk => isEtrade ? BrokerId.etrade : BrokerId.ibkr;
+
   factory Position.fromIbkr(Map<String, dynamic> p) {
     final avgCost = parseNum(p['avgCost']);
     final mktPrice = parseNum(p['mktPrice']);
@@ -223,6 +226,16 @@ class BrokerOrder {
   final int timeMs;
   final String time;
 
+  /// What the broker ACTUALLY called it. BUY/SELL cannot say whether a sale
+  /// opened a short or closed a long, and at E*TRADE roughly half the book is
+  /// SELL_SHORT or BUY_TO_COVER. Collapsed to SELL, a short ENTRY renders as a
+  /// bullish exit. IBKR has no equivalent, so there it is just the side.
+  final String action;
+
+  /// Fees plus commission for the order as placed. A stock sale carries fees
+  /// and no commission; an "or" between them would lose one.
+  final double fees;
+
   const BrokerOrder({
     required this.orderId,
     required this.conid,
@@ -239,6 +252,8 @@ class BrokerOrder {
     required this.session,
     required this.timeMs,
     required this.time,
+    this.action = '',
+    this.fees = 0,
   });
 
   /// `mapStatus` from ibkr.ts.
@@ -271,7 +286,62 @@ class BrokerOrder {
       timeMs: ms,
       time: '${h12.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')} '
           '${t.hour < 12 ? 'AM' : 'PM'}',
+      action: (o['side'] == 'B' || o['side'] == 'BUY') ? 'BUY' : 'SELL',
     );
+  }
+
+  /// A row from the E*TRADE proxy's order book.
+  factory BrokerOrder.fromEtrade(Map<String, dynamic> o) {
+    final sym = (o['symbol'] ?? '').toString().toUpperCase();
+    final action = (o['action'] ?? '').toString().toUpperCase();
+    final ms = parseNum(o['executedTime']).toInt() != 0
+        ? parseNum(o['executedTime']).toInt()
+        : parseNum(o['placedTime']).toInt();
+    final t = ms > 0 ? DateTime.fromMillisecondsSinceEpoch(ms) : DateTime.now();
+    final h12 = t.hour % 12 == 0 ? 12 : t.hour % 12;
+    return BrokerOrder(
+      orderId: (o['orderId'] ?? '').toString(),
+      conid: etradeConid(sym),
+      symbol: sym,
+      // BUY, BUY_TO_COVER, BUY_OPEN and BUY_CLOSE all buy.
+      side: action.startsWith('BUY') ? 'BUY' : 'SELL',
+      type: (o['priceType'] ?? '').toString(),
+      quantity: parseNum(o['quantity']),
+      filled: parseNum(o['filledQuantity']),
+      // Stop orders keep their trigger in stopPrice, limits in limitPrice.
+      price: parseNum(o['limitPrice']) != 0
+          ? parseNum(o['limitPrice'])
+          : (parseNum(o['stopPrice']) != 0
+              ? parseNum(o['stopPrice'])
+              : parseNum(o['avgExecutionPrice'])),
+      status: mapEtradeStatus((o['status'] ?? '').toString()),
+      rawStatus: (o['status'] ?? '').toString(),
+      tif: (o['orderTerm'] ?? '').toString(),
+      avgPrice: parseNum(o['avgExecutionPrice']),
+      session: (o['marketSession'] ?? '').toString(),
+      timeMs: ms,
+      time: '${h12.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')} '
+          '${t.hour < 12 ? 'AM' : 'PM'}',
+      action: action,
+      fees: parseNum(o['estimatedFees']) + parseNum(o['estimatedCommission']),
+    );
+  }
+
+  /// E*TRADE's own statuses, reduced to the four the app shows. Anything not
+  /// final — OPEN, PARTIAL, INDIVIDUAL_FILLS, CANCEL_REQUESTED — is Working.
+  static OrderStatus mapEtradeStatus(String s) {
+    switch (s.toUpperCase()) {
+      case 'EXECUTED':
+        return 'Filled';
+      case 'CANCELLED':
+      case 'CANCEL_REQUESTED':
+      case 'EXPIRED':
+        return 'Canceled';
+      case 'REJECTED':
+        return 'Rejected';
+      default:
+        return 'Working';
+    }
   }
 
   /// `orderRole` from routes/_app.orders.tsx — what the order is FOR, which is

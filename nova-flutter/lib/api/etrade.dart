@@ -1,5 +1,7 @@
 import 'package:dio/dio.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
+// Supabase exports a Snapshot of its own (storage iceberg); ours is the
+// market-data one from models/broker.dart.
+import 'package:supabase_flutter/supabase_flutter.dart' hide Snapshot;
 
 import '../models/broker.dart';
 import '../util/format.dart';
@@ -256,6 +258,290 @@ class Etrade {
       }
     }
     return null;
+  }
+
+  // ---- the order book ------------------------------------------------------
+
+  /// The WHOLE book, not the newest hundred.
+  ///
+  /// P&L upstream is reconstructed by walking fills in order and carrying the
+  /// running position, so the OLDEST fills are the ones that must not go
+  /// missing: a cover with no short in front of it reads as opening a long.
+  /// The web learned this at 104 orders, where four missing NVDA opens turned
+  /// a +$803 day into -$180 of invented loss.
+  static Future<List<BrokerOrder>> orders() async {
+    final raw = await _call<List<dynamic>>(
+      'GET',
+      '/accounts/${await account()}/orders?count=1000',
+    );
+    final out = <BrokerOrder>[];
+    for (final o in raw ?? const []) {
+      if (o is! Map) continue;
+      out.add(BrokerOrder.fromEtrade(Map<String, dynamic>.from(o)));
+    }
+    return out;
+  }
+
+  /// Filled orders, as executions. E*TRADE has no separate executions feed —
+  /// a fill is an order that reached a final status having filled something.
+  /// A partially filled order that was then cancelled still traded those
+  /// shares, so it counts.
+  static Future<List<Trade>> trades() async {
+    final out = <Trade>[];
+    for (final o in await orders()) {
+      if (o.filled <= 0) continue;
+      if (o.status == 'Working') continue;
+      final px = o.avgPrice > 0 ? o.avgPrice : o.price;
+      if (px <= 0) continue;
+      out.add(Trade(
+        executionId: 'etrade:${o.orderId}',
+        symbol: o.symbol,
+        side: o.side,
+        quantity: o.filled,
+        price: px,
+        time: o.timeMs,
+        // E*TRADE's book carries no commission on equities; they are free.
+        commission: 0,
+        netAmount: px * o.filled,
+        orderRef: o.orderId,
+      ));
+    }
+    out.sort((a, b) => b.time.compareTo(a.time));
+    return out;
+  }
+
+  static Future<void> cancelOrder(String orderId) async {
+    await _call<Map<String, dynamic>>(
+      'POST',
+      '/accounts/${await account()}/orders/cancel',
+      {'orderId': orderId},
+    );
+  }
+
+  // ---- exits ---------------------------------------------------------------
+
+  /// Flatten a holding.
+  ///
+  /// Size and direction come from what the account holds NOW, not from the row
+  /// that was on screen when the button was pressed. E*TRADE refuses a closing
+  /// order larger than the position outright, and the protective stop cancelled
+  /// just above may already have covered part of it. IBKR never needed this
+  /// because it infers the closing side from the signed position itself.
+  ///
+  /// `outsideRth` is not optional in the way it looks: outside regular hours
+  /// E*TRADE takes no market order, so the close goes as a LIMIT at `ref`.
+  /// Without a price there is no order to send, and saying so beats sending a
+  /// market order that will be rejected.
+  static Future<OrderResult> closePosition(
+    String symbol,
+    double quantity, {
+    bool outsideRth = false,
+    double? refPrice,
+  }) async {
+    if (quantity == 0) throw const EtradeException('Nothing to close');
+    final sym = symbol.trim().toUpperCase();
+
+    // Kill working orders BEFORE measuring: a stop that fills in between would
+    // leave this order larger than what is left to close.
+    await cancelWorkingOrders(sym);
+
+    final live = await heldQuantity(sym);
+    if (live == 0) {
+      throw EtradeException('$sym is already flat — nothing left to close.');
+    }
+    final signed = live ?? quantity;
+    final size = quantity.abs() < signed.abs() ? quantity.abs() : signed.abs();
+    if (outsideRth && !(refPrice != null && refPrice > 0)) {
+      throw EtradeException(
+        'No quote for $sym, and outside regular hours E*TRADE takes no market '
+        'order. Nothing was sent.',
+      );
+    }
+
+    final acct = await account();
+    final spec = <String, dynamic>{
+      'symbol': sym,
+      'securityType': 'EQ',
+      'quantity': size,
+      'priceType': outsideRth ? 'LIMIT' : 'MARKET',
+      if (outsideRth) 'limitPrice': refPrice,
+      'orderTerm': outsideRth ? 'GOOD_FOR_DAY' : 'GOOD_UNTIL_CANCEL',
+      'marketSession': outsideRth ? 'EXTENDED' : 'REGULAR',
+      'action': signed > 0 ? 'SELL' : 'BUY_TO_COVER',
+    };
+    final out = await _call<Map<String, dynamic>>('POST', '/accounts/$acct/orders/submit', spec);
+    final id = out?['orderId'];
+    if (id == null) {
+      throw EtradeException(
+        (out?['warning'] ?? 'E*TRADE returned no order id — treat as NOT placed').toString(),
+      );
+    }
+    return OrderResult(
+      orderId: id.toString(),
+      status: (out?['verified'] == true ? 'Submitted' : 'Unverified'),
+      warning: out?['warning']?.toString(),
+    );
+  }
+
+  /// A trailing stop on a holding, as a real broker-held order.
+  ///
+  /// One protective order per position: an older stop left in place would mean
+  /// two live exits for one holding, and whichever fired second would open the
+  /// opposite position.
+  static Future<OrderResult> protectPosition(
+    String symbol,
+    double quantity,
+    double trailPct,
+  ) async {
+    if (quantity == 0) throw const EtradeException('Nothing to protect');
+    if (!(trailPct > 0)) {
+      throw const EtradeException('Trail percent must be greater than zero');
+    }
+    final sym = symbol.trim().toUpperCase();
+    await cancelWorkingOrders(sym);
+
+    final live = await heldQuantity(sym);
+    if (live == 0) {
+      throw EtradeException('$sym is already flat — there is nothing to protect.');
+    }
+    final signed = live ?? quantity;
+    final acct = await account();
+    final spec = <String, dynamic>{
+      'symbol': sym,
+      'securityType': 'EQ',
+      'quantity': quantity.abs() < signed.abs() ? quantity.abs() : signed.abs(),
+      'priceType': 'TRAILING_STOP_PRCT',
+      'trailingAmount': trailPct,
+      'orderTerm': 'GOOD_UNTIL_CANCEL',
+      // A trailing stop only triggers in regular hours at E*TRADE.
+      'marketSession': 'REGULAR',
+      'action': signed > 0 ? 'SELL' : 'BUY_TO_COVER',
+    };
+    final out = await _call<Map<String, dynamic>>('POST', '/accounts/$acct/orders/submit', spec);
+    final id = out?['orderId'];
+    if (id == null) {
+      throw EtradeException(
+        (out?['warning'] ?? 'E*TRADE returned no order id — treat as NOT placed').toString(),
+      );
+    }
+    return OrderResult(
+      orderId: id.toString(),
+      status: (out?['verified'] == true ? 'Submitted' : 'Unverified'),
+      warning: out?['warning']?.toString(),
+    );
+  }
+
+  // ---- market data ---------------------------------------------------------
+
+  /// Quotes for a list of symbols, in IBKR's Snapshot shape so the screens
+  /// cannot tell which desk answered.
+  static Future<List<Snapshot>> snapshot(List<String> symbols) async {
+    final list = symbols
+        .map((s) => s.trim().toUpperCase())
+        .where((s) => s.isNotEmpty)
+        .toSet()
+        .toList();
+    if (list.isEmpty) return const [];
+    final rows = await _call<List<dynamic>>(
+      'GET',
+      '/market/quote?symbols=${Uri.encodeComponent(list.join(','))}',
+    );
+    final out = <Snapshot>[];
+    for (final r in rows ?? const []) {
+      if (r is! Map) continue;
+      final m = Map<String, dynamic>.from(r);
+      final sym = (m['symbol'] ?? '').toString().toUpperCase();
+      final last = parseNum(m['last'] ?? m['lastPrice'] ?? m['price']);
+      final prevClose = parseNum(m['previousClose'] ?? m['prevClose']);
+      final change = m['change'] != null
+          ? parseNum(m['change'])
+          : (last > 0 && prevClose > 0 ? last - prevClose : 0.0);
+      out.add(Snapshot(
+        conid: etradeConid(sym),
+        symbol: sym,
+        last: last,
+        change: change,
+        changePct: m['changePct'] != null
+            ? parseNum(m['changePct'])
+            : (prevClose > 0 ? (change / prevClose) * 100 : 0.0),
+        bid: parseNum(m['bid']),
+        ask: parseNum(m['ask']),
+        high: parseNum(m['high']),
+        low: parseNum(m['low']),
+        open: parseNum(m['open']),
+        prevClose: prevClose,
+        volume: parseNum(m['volume']),
+      ));
+    }
+    return out;
+  }
+
+  /// Alias matching Ibkr.quotes, so the facade can forward either name.
+  static Future<List<Snapshot>> quotes(List<String> symbols) => snapshot(symbols);
+
+  static Future<List<ChartBar>> chart(
+    String symbol, {
+    String period = '1M',
+    String bar = '1d',
+  }) async {
+    final rows = await _call<List<dynamic>>(
+      'GET',
+      '/market/chart?symbol=${Uri.encodeComponent(symbol.trim().toUpperCase())}'
+      '&period=${Uri.encodeComponent(period)}&bar=${Uri.encodeComponent(bar)}',
+    );
+    final out = <ChartBar>[];
+    for (final r in rows ?? const []) {
+      if (r is! Map) continue;
+      final m = Map<String, dynamic>.from(r);
+      out.add(ChartBar(
+        t: parseNum(m['t'] ?? m['time'] ?? m['timestamp']).toInt(),
+        o: parseNum(m['o'] ?? m['open']),
+        h: parseNum(m['h'] ?? m['high']),
+        l: parseNum(m['l'] ?? m['low']),
+        c: parseNum(m['c'] ?? m['close']),
+        v: parseNum(m['v'] ?? m['volume']),
+      ));
+    }
+    return out;
+  }
+
+  /// Free-text symbol search. Returns exactly the record shape
+  /// `Ibkr.searchSymbols` returns, synthetic conid and all, so the facade can
+  /// forward either without the caller noticing.
+  static Future<List<({int conid, String symbol, String name, String exchange})>>
+      searchSymbols(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return const [];
+    final rows = await _call<List<dynamic>>(
+      'GET',
+      '/market/lookup/${Uri.encodeComponent(q)}',
+    );
+    final out = <({int conid, String symbol, String name, String exchange})>[];
+    for (final r in rows ?? const []) {
+      if (r is! Map) continue;
+      final m = Map<String, dynamic>.from(r);
+      final sym = (m['symbol'] ?? '').toString().toUpperCase();
+      if (sym.isEmpty) continue;
+      out.add((
+        conid: etradeConid(sym),
+        symbol: sym,
+        name: (m['description'] ?? m['name'] ?? sym).toString(),
+        // The proxy's lookup is US-only already, so there is no exchange tag
+        // to filter on and none is invented.
+        exchange: '',
+      ));
+    }
+    return out;
+  }
+
+  /// E*TRADE has no conids. These are minted locally from the symbol so the
+  /// rest of the app can keep passing an int around; they are negative, which
+  /// is what keeps them from colliding with a real IBKR conid.
+  static Future<Map<String, int>> resolveConids(List<String> symbols) async {
+    return {
+      for (final s in symbols.map((s) => s.trim().toUpperCase()).where((s) => s.isNotEmpty))
+        s: etradeConid(s),
+    };
   }
 
   /// Cancel the leftover GTC stop/target orders on a symbol before closing it.

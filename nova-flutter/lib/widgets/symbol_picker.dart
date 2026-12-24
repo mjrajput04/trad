@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../api/ibkr.dart';
+import '../api/broker.dart';
 import '../theme/theme.dart';
 import '../util/symbols.dart';
 import 'glass.dart';
@@ -51,7 +51,7 @@ class SymbolSheetState extends State<SymbolSheet> {
     }
     setState(() => _searching = true);
     try {
-      final hits = await Ibkr.searchSymbols(q.trim());
+      final hits = await Broker.searchSymbols(q.trim());
       if (mounted) setState(() => _remote = hits);
     } catch (_) {
       if (mounted) setState(() => _remote = []);
