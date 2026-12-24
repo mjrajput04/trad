@@ -336,6 +336,23 @@ class AutoStatus {
   /// engine build that still trades one desk at a time.
   final List<EngineDesk> desks;
 
+  /// True when AUTO only SIMULATES. Armed means real money unless this is set.
+  final bool paper;
+
+  /// Size of a practice trade, in dollars — practice has no balance to size
+  /// from. Null on an engine build with no practice mode, where the switch is
+  /// shown disabled with the reason rather than hidden.
+  final double? paperNotionalUsd;
+
+  /// Widest bid/ask the scan will touch, as % of mid. Null where the engine
+  /// does not report it.
+  final double? maxSpreadPct;
+
+  /// Which sessions outside regular hours the auto-trader may open in. Null
+  /// where the engine does not report the switch, which is not the same as
+  /// off — a null one is not shown rather than shown unchecked.
+  final bool? premarket, afterHours, overnight;
+
   /// The engine's single open position — what every caller written before the
   /// desks existed reads. Still sent, and still the IBKR one when both are on.
   final AutoPosition? position;
@@ -361,6 +378,12 @@ class AutoStatus {
     this.broker,
     this.etrade,
     this.desks = const [],
+    this.paper = false,
+    this.paperNotionalUsd,
+    this.maxSpreadPct,
+    this.premarket,
+    this.afterHours,
+    this.overnight,
     required this.position,
     required this.closed,
   });
@@ -412,6 +435,14 @@ class AutoStatus {
         etrade: j['etrade'] is Map
             ? EngineEtrade.fromJson(Map<String, dynamic>.from(j['etrade'] as Map))
             : null,
+        paper: j['paper'] == true || j['live'] == false,
+        paperNotionalUsd:
+            j['paperNotionalUsd'] == null ? null : _num(j['paperNotionalUsd']),
+        maxSpreadPct:
+            j['maxSpreadPct'] == null ? null : _num(j['maxSpreadPct']),
+        premarket: j['premarket'] is bool ? j['premarket'] as bool : null,
+        afterHours: j['afterHours'] is bool ? j['afterHours'] as bool : null,
+        overnight: j['overnight'] is bool ? j['overnight'] as bool : null,
         desks: ((j['desks'] as List?) ?? const [])
             .whereType<Map>()
             .map((e) => EngineDesk.fromJson(Map<String, dynamic>.from(e)))

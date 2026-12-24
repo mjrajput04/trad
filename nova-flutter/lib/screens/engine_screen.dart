@@ -421,6 +421,11 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
           for (final t in auto.closed.take(20)) _ClosedRow(p: t),
 
           const SizedBox(height: 16),
+
+          /* ---- settings ---- */
+          _EngineSettings(auto: auto),
+
+          const SizedBox(height: 16),
           /* ---- what this actually is ---- */
           Glass(
             padding: const EdgeInsets.all(14),
@@ -472,6 +477,539 @@ class _EngineScreenState extends ConsumerState<EngineScreen> {
     return 'Average win ${money(avgWin)}, average loss ${money(avgLoss)}. '
         'This needs a ${be.toStringAsFixed(0)}% hit rate just to break even; '
         'you are running ${auto.hitRate.toStringAsFixed(0)}%.';
+  }
+}
+
+/// The auto-trader's own numbers — a port of components/EngineSettings.tsx.
+///
+/// Four figures and the sessions it may open in, plus the practice/real money
+/// switch. A field the engine does not report comes back null and is shown
+/// disabled rather than hidden: an older engine on the server is a thing to
+/// say, not a thing to pretend away.
+class _EngineSettings extends ConsumerStatefulWidget {
+  final AutoStatus auto;
+  const _EngineSettings({required this.auto});
+
+  @override
+  ConsumerState<_EngineSettings> createState() => _EngineSettingsState();
+}
+
+/// One editable number, with the range the engine itself enforces.
+class _Field {
+  final String key;
+  final String label;
+  final double min;
+  final double max;
+  final String Function(AutoStatus) hint;
+  final double? Function(AutoStatus) read;
+  const _Field(this.key, this.label,
+      {required this.min,
+      required this.max,
+      required this.hint,
+      required this.read});
+}
+
+final _engineFields = <_Field>[
+  _Field(
+    'autoMaxNotionalUsd',
+    'Most per trade (\$)',
+    min: 500,
+    max: 200000,
+    hint: (a) => 'A real trade is ${a.fundsPct.toStringAsFixed(0)}% of the '
+        "desk's free cash, never more than this.",
+    read: (a) => a.maxNotionalUsd,
+  ),
+  _Field(
+    'autoPaperNotionalUsd',
+    'Practice trade size (\$)',
+    min: 500,
+    max: 200000,
+    hint: (_) => 'Practice has no balance to size from, so it uses this '
+        '(under the cap above).',
+    read: (a) => a.paperNotionalUsd,
+  ),
+  _Field(
+    'autoMinProfitUsd',
+    'Take profit from (\$)',
+    min: 10,
+    max: 5000,
+    hint: (_) => 'Once a trade is this far ahead its profit stop goes in, '
+        'right under the price.',
+    read: (a) => a.minProfitUsd,
+  ),
+  _Field(
+    'autoMaxSpreadPct',
+    'Widest bid/ask allowed (%)',
+    min: 0.05,
+    max: 5,
+    hint: (_) => 'Buying costs half the spread at once: 0.2% of \$30,000 is '
+        '\$30 before the trade starts.',
+    read: (a) => a.maxSpreadPct,
+  ),
+];
+
+class _EngineSettingsState extends ConsumerState<_EngineSettings> {
+  final _ctl = <String, TextEditingController>{};
+  String _sig = '';
+  bool _saving = false;
+
+  AutoStatus get _auto => widget.auto;
+
+  /// The engine's own values, as one string. When it changes, the fields are
+  /// refilled from the engine — so a value changed elsewhere shows up here
+  /// instead of being masked by a stale draft.
+  String get _engineSig =>
+      _engineFields.map((f) => '${f.read(_auto)}').join('|');
+
+  @override
+  void initState() {
+    super.initState();
+    _fill();
+  }
+
+  @override
+  void didUpdateWidget(_EngineSettings old) {
+    super.didUpdateWidget(old);
+    if (_engineSig != _sig) _fill();
+  }
+
+  void _fill() {
+    _sig = _engineSig;
+    for (final f in _engineFields) {
+      final v = f.read(_auto);
+      final text = v == null ? '' : _plain(v);
+      _ctl.putIfAbsent(f.key, () => TextEditingController()).text = text;
+    }
+  }
+
+  /// 50000 rather than 50000.0, 0.25 rather than 0.25000000000000001.
+  static String _plain(double v) =>
+      v == v.roundToDouble() ? v.toStringAsFixed(0) : '$v';
+
+  @override
+  void dispose() {
+    for (final c in _ctl.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _save(Map<String, dynamic> cfg, String ok) async {
+    setState(() => _saving = true);
+    try {
+      await EngineApi.setConfig(cfg);
+      ref.read(engineStatusProvider.notifier).refresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(ok)));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content:
+              Text(e is EngineException ? e.message : 'Could not save: $e'),
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  /// Fields the owner has changed to a value the engine does not already hold.
+  List<_Field> get _dirty => [
+        for (final f in _engineFields)
+          if (f.read(_auto) != null &&
+              (double.tryParse(_ctl[f.key]!.text.trim()) ?? f.read(_auto)) !=
+                  f.read(_auto))
+            f,
+      ];
+
+  bool _bad(_Field f) {
+    final text = _ctl[f.key]!.text.trim();
+    if (text.isEmpty) return false;
+    final v = double.tryParse(text);
+    return v == null || v < f.min || v > f.max;
+  }
+
+  Future<void> _setMoney(bool toPaper) async {
+    if (toPaper == _auto.paper) return;
+    if (!toPaper) {
+      final c = context.nova;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: c.popover,
+          title: Text('Switch to REAL money?',
+              style: NovaText.display(size: 16, color: c.foreground)),
+          content: Text(
+            'The auto-trader will be turned OFF. Nothing is sent until you arm '
+            'it again.',
+            style: NovaText.display(size: 12.5, color: c.mutedFg, height: 1.45),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Stay on practice',
+                  style: NovaText.display(size: 12.5, color: c.mutedFg)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Real money',
+                  style: NovaText.display(size: 12.5, color: c.bear)),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await _save({'autoPaper': toPaper},
+        toPaper ? 'Practice mode — nothing is sent' : 'Real money');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    final auto = _auto;
+    // An engine from before practice mode sends no paperNotionalUsd; the
+    // switch would be refused there, so it is shown disabled with the reason.
+    final supported = auto.paperNotionalUsd != null;
+    final holding = auto.desks.isNotEmpty
+        ? auto.desks.any((d) => d.position != null && d.position!.status != 'closed')
+        : auto.position != null && auto.position!.status != 'closed';
+    final dirty = _dirty;
+    final anyBad = _engineFields.any(_bad);
+
+    final sessions = <({String key, String label, bool? on})>[
+      (key: 'autoPremarket', label: 'Pre-market', on: auto.premarket),
+      (key: 'autoAfterHours', label: 'After-hours', on: auto.afterHours),
+      (key: 'autoOvernight', label: 'Overnight (IBKR)', on: auto.overnight),
+    ].where((s) => s.on != null).toList();
+
+    return Glass(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.tune_rounded, size: 15, color: c.primary),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text('Settings',
+                    style: NovaText.display(
+                        size: 13.5,
+                        weight: FontWeight.w600,
+                        color: c.foreground)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+
+          // Practice / real. Two buttons rather than a toggle: the state has
+          // to be readable at a glance, because one of them spends money.
+          Row(
+            children: [
+              for (final m in [(paper: true, label: 'Practice'), (paper: false, label: 'Real money')]) ...[
+                if (!m.paper) const SizedBox(width: 8),
+                Expanded(
+                  child: _MoneyBtn(
+                    label: m.label,
+                    active: auto.paper == m.paper,
+                    tone: m.paper ? c.info : c.bear,
+                    enabled: supported && !holding && !_saving,
+                    disabledHint: !supported
+                        ? 'The engine on the server is older than this switch'
+                        : holding
+                            ? 'Close the open trade first'
+                            : null,
+                    onTap: () => _setMoney(m.paper),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (auto.paper)
+            _Note(
+              'PRACTICE MODE. Nothing is sent to IBKR or E*TRADE. The scans, '
+              'the picks, the profit stop and the notifications (marked '
+              '[PAPER]) all run on the live market with '
+              '${money(auto.paperNotionalUsd ?? 0)} of pretend money per trade.',
+              c.info,
+            )
+          else
+            _Note(
+              supported
+                  ? holding
+                      ? 'A trade is open, so the money cannot be switched '
+                          'until it closes.'
+                      : 'Practice runs the same auto-trader on the live market '
+                          'without sending an order — a way to watch a rule '
+                          'for a week before paying for it.'
+                  : 'Practice mode needs the newer engine on the server.',
+              c.mutedFg,
+            ),
+
+          const SizedBox(height: 12),
+          for (final f in _engineFields) ...[
+            _SettingField(
+              field: f,
+              auto: auto,
+              controller: _ctl[f.key]!,
+              bad: _bad(f),
+              onChanged: () => setState(() {}),
+            ),
+            const SizedBox(height: 10),
+          ],
+
+          if (sessions.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            for (final s in sessions)
+              _Check(
+                label: s.label,
+                value: s.on!,
+                onChanged: _saving
+                    ? null
+                    : (v) => _save({s.key: v},
+                        '${s.label} ${v ? 'on' : 'off'}'),
+              ),
+            const SizedBox(height: 6),
+            Text(
+              'Regular hours are always on. Outside them quotes are wide, and '
+              'at E*TRADE the profit stop cannot trigger until 09:30 ET.',
+              style: NovaText.display(size: 10.5, color: c.mutedFg, height: 1.4),
+            ),
+          ],
+
+          const SizedBox(height: 12),
+          _ActionBtn(
+            label: dirty.isEmpty ? 'Saved' : 'Save ${dirty.length} change'
+                '${dirty.length == 1 ? '' : 's'}',
+            busy: _saving,
+            enabled: dirty.isNotEmpty && !anyBad,
+            tone: c.primary,
+            onTap: () => _save(
+              {
+                for (final f in dirty)
+                  f.key: double.parse(_ctl[f.key]!.text.trim()),
+              },
+              'Saved',
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One number of the engine's settings, with its range and what it means.
+class _SettingField extends StatelessWidget {
+  final _Field field;
+  final AutoStatus auto;
+  final TextEditingController controller;
+  final bool bad;
+  final VoidCallback onChanged;
+
+  const _SettingField({
+    required this.field,
+    required this.auto,
+    required this.controller,
+    required this.bad,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    // Null means this engine does not report it: the field is shown, disabled,
+    // rather than hidden — an older server is worth saying.
+    final reported = field.read(auto) != null;
+    return Opacity(
+      opacity: reported ? 1 : 0.5,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            field.label.toUpperCase(),
+            style: NovaText.display(
+                size: 9.5, weight: FontWeight.w600, color: c.mutedFg),
+          ),
+          const SizedBox(height: 4),
+          TextField(
+            controller: controller,
+            enabled: reported,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: NovaText.mono(size: 14, color: c.foreground),
+            onChanged: (_) => onChanged(),
+            decoration: InputDecoration(
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 11, vertical: 11),
+              filled: true,
+              fillColor: c.surface1,
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(R.lg),
+                borderSide: BorderSide(color: bad ? c.bear : c.border),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(R.lg),
+                borderSide: BorderSide(color: bad ? c.bear : c.primary),
+              ),
+              disabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(R.lg),
+                borderSide: BorderSide(color: c.border),
+              ),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            bad
+                ? 'Between ${field.min} and ${field.max}'
+                : reported
+                    ? field.hint(auto)
+                    : 'This engine does not report it.',
+            style: NovaText.display(
+                size: 10, color: bad ? c.bear : c.mutedFg, height: 1.35),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MoneyBtn extends StatelessWidget {
+  final String label;
+  final bool active;
+  final Color tone;
+  final bool enabled;
+  final String? disabledHint;
+  final VoidCallback onTap;
+
+  const _MoneyBtn({
+    required this.label,
+    required this.active,
+    required this.tone,
+    required this.enabled,
+    required this.disabledHint,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    return Opacity(
+      opacity: enabled ? 1 : 0.5,
+      child: InkWell(
+        onTap: enabled
+            ? onTap
+            : disabledHint == null
+                ? null
+                : () => ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text(disabledHint!))),
+        borderRadius: BorderRadius.circular(R.lg),
+        child: Container(
+          height: 36,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: active ? tone.withValues(alpha: 0.20) : c.surface1,
+            borderRadius: BorderRadius.circular(R.lg),
+            border: Border.all(color: active ? tone.withValues(alpha: 0.5) : c.border),
+          ),
+          child: Text(
+            label,
+            style: NovaText.display(
+              size: 12,
+              weight: FontWeight.w600,
+              color: active ? tone : c.mutedFg,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Check extends StatelessWidget {
+  final String label;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  const _Check({required this.label, required this.value, this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.nova;
+    return InkWell(
+      onTap: onChanged == null ? null : () => onChanged!(!value),
+      borderRadius: BorderRadius.circular(R.sm),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 22,
+              height: 22,
+              child: Checkbox(
+                value: value,
+                onChanged: onChanged == null ? null : (v) => onChanged!(v == true),
+                activeColor: c.primary,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(label,
+                style: NovaText.display(size: 12, color: c.foreground)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionBtn extends StatelessWidget {
+  final String label;
+  final bool busy;
+  final bool enabled;
+  final Color tone;
+  final VoidCallback onTap;
+
+  const _ActionBtn({
+    required this.label,
+    required this.busy,
+    required this.enabled,
+    required this.tone,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Opacity(
+      opacity: enabled && !busy ? 1 : 0.45,
+      child: InkWell(
+        onTap: enabled && !busy ? onTap : null,
+        borderRadius: BorderRadius.circular(R.lg),
+        child: Container(
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: tone.withValues(alpha: 0.15),
+            borderRadius: BorderRadius.circular(R.lg),
+          ),
+          child: busy
+              ? SizedBox(
+                  width: 16,
+                  height: 16,
+                  child:
+                      CircularProgressIndicator(strokeWidth: 2, color: tone),
+                )
+              : Text(
+                  label,
+                  style: NovaText.display(
+                      size: 12.5, weight: FontWeight.w600, color: tone),
+                ),
+        ),
+      ),
+    );
   }
 }
 
