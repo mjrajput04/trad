@@ -1567,10 +1567,18 @@ async function autoScan(session, t = et()) {
       // is never a candidate, however hard it is moving.
       const chgPct = (q.last / q.prevClose - 1) * 100;
       if (chgPct < cfg.autoMinMovePct) continue;
-      // A two-sided quote is required OUTSIDE regular hours and merely sane
-      // inside it: with no bid there is nothing to sell into later.
+      // A two-sided quote is required OUTSIDE regular hours — with no bid
+      // there is nothing to sell into later — but WHOSE book settles that is
+      // a per-desk question, so it is asked in autoEnterDesk and not here.
+      //
+      // It used to be asked here, against IBKR's book, for both desks. IBKR
+      // serves this account delayed data (field 6509 = "D") and a delayed US
+      // equity feed publishes no extended-hours book at all, so on a morning
+      // when IBKR went quiet every single pre-market candidate was dropped —
+      // including the ones E*TRADE was quoting two-sided and would have
+      // filled. The E*TRADE desk is now judged on E*TRADE's own quote; the
+      // IBKR desk is still judged on this one, below, exactly as before.
       const twoSided = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
-      if (session !== "rth" && !twoSided) continue;
       const mid = twoSided ? (q.bid + q.ask) / 2 : q.last;
       const spreadPct = twoSided ? ((q.ask - q.bid) / mid) * 100 : 0;
       if (twoSided && spreadPct > cfg.autoMaxSpreadPct) continue;
@@ -1599,6 +1607,9 @@ async function autoScan(session, t = et()) {
       rows.push({
         conid: m.conid, symbol: m.symbol, name: m.name, industry: q.industry,
         dir: 1,
+        // Whether IBKR had a book on it. Final for the IBKR desk; for the
+        // E*TRADE desk it says nothing, and is re-asked at that venue.
+        twoSided,
         chgPct: round2(chgPct), spreadPct: round2(spreadPct),
         rvol: rvol == null ? null : round2(rvol),
         rangePos: rangePos == null ? null : round2(rangePos),
@@ -1630,7 +1641,7 @@ async function autoScan(session, t = et()) {
       at: Date.now(), session, scanned: movers.length, skipped,
       rows: ranked.map((r) => ({
         symbol: r.symbol, chgPct: r.chgPct, spreadPct: r.spreadPct, last: r.last, dir: r.dir,
-        rvol: r.rvol, score: r.score, industry: r.industry,
+        rvol: r.rvol, score: r.score, industry: r.industry, twoSided: r.twoSided,
       })),
     };
     return ranked;
@@ -1786,6 +1797,21 @@ function autoReentryReady(desk, t) {
   return Date.now() - (state.auto.lastScanAt[desk] || 0) >= cfg.autoReentryMinutes * 60000;
 }
 
+/**
+ * Can THIS desk trade this candidate, on what the scan already knows?
+ *
+ * Outside regular hours a two-sided quote is required: with no bid there is
+ * nothing to sell into. The scan can only see IBKR's book, so that answer is
+ * final for the IBKR desk and says nothing at all about E*TRADE's — which is
+ * asked again, against E*TRADE's own quote, in autoEnterDesk. Inside regular
+ * hours neither desk needs it; both fall back to last.
+ */
+function deskMayTake(desk, c, session) {
+  if (session === "rth") return true;
+  if (desk === "etrade") return true; // decided on E*TRADE's own quote
+  return c.twoSided === true;
+}
+
 async function autoEnterDesk(t, desk, session, picks) {
   const cfg = state.config;
   const day = state.day;
@@ -1800,11 +1826,21 @@ async function autoEnterDesk(t, desk, session, picks) {
   const taken = autoHeldSymbols();
   const cooling = autoCoolingSymbols(t);
   const sym = (c) => String(c.symbol || "").toUpperCase();
-  const p = picks.find((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
+  // Only the names THIS desk could trade. The IBKR desk needs IBKR's book
+  // outside regular hours; the E*TRADE desk is answered by E*TRADE's own
+  // quote further down, so nothing is ruled out for it here. Filtering before
+  // the pick matters: picks.find takes one name and gives up, so a top-ranked
+  // name this desk cannot trade used to cost it the whole cycle.
+  const usable = picks.filter((c) => deskMayTake(desk, c, session));
+  const p = usable.find((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
   if (!p) {
+    if (picks.length && !usable.length && session !== "rth") {
+      autoSay(desk, `${picks.length} name(s) found, but ${deskName(desk)} has no two-sided quote on any of them yet`);
+      return;
+    }
     // Say which it was, or a desk that is deliberately standing down looks
     // identical to one that found nothing at all.
-    const blocked = picks.filter((c) => cooling.has(sym(c))).map(sym);
+    const blocked = usable.filter((c) => cooling.has(sym(c))).map(sym);
     if (blocked.length) {
       const mins = state.config.autoSymbolCooldownMin;
       autoSay(desk, `${blocked.join(", ")} already traded ${mins > 0 ? `in the last ${mins} min` : "today"} — waiting for a different name`);
@@ -1812,8 +1848,46 @@ async function autoEnterDesk(t, desk, session, picks) {
     return;
   }
 
-  // Price off the side we have to cross, from the scan's own quote.
-  const ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
+  // Price off the side we have to cross, from the venue that will fill it.
+  //
+  // The scan's quote is IBKR's, which is the right one for the IBKR desk and
+  // the wrong one for E*TRADE's: different books, and on this account IBKR's
+  // is delayed, so its "ask" can be a quarter of an hour old. An entry limit
+  // built from a stale ask is either unfillable or far too generous, and the
+  // per-cent move the whole filter rests on is stale with it.
+  let ref = p.dir > 0 ? p.ask || p.last : p.bid || p.last;
+  let chgPct = p.chgPct;
+  if (desk === "etrade" && autoLive()) {
+    let q = null;
+    try {
+      q = (await etrade.quotes([p.symbol])).get(sym(p)) || null;
+    } catch (e) {
+      log("warn", `auto ${p.symbol}: E*TRADE quote failed (${e.message})`);
+      autoSay(desk, `${p.symbol}: E*TRADE did not answer with a quote — looking again shortly`);
+      return;
+    }
+    if (!q) { autoSay(desk, `${p.symbol}: E*TRADE has no quote for it`); return; }
+
+    const two = q.bid > 0 && q.ask > 0 && q.ask >= q.bid;
+    if (session !== "rth" && !two) {
+      autoSay(desk, `${p.symbol}: no two-sided E*TRADE quote yet — nothing to sell into`);
+      return;
+    }
+    const mid = two ? (q.bid + q.ask) / 2 : q.last;
+    const spreadPct = two && mid > 0 ? ((q.ask - q.bid) / mid) * 100 : 0;
+    if (two && spreadPct > cfg.autoMaxSpreadPct) {
+      autoSay(desk, `${p.symbol}: E*TRADE spread is ${spreadPct.toFixed(2)}%, wider than the ${cfg.autoMaxSpreadPct}% allowed`);
+      return;
+    }
+    // Re-measure the move where the trade happens. Without this the desk is
+    // still trading IBKR's opinion of the price with E*TRADE's money.
+    if (q.prevClose > 0) chgPct = round2((q.last / q.prevClose - 1) * 100);
+    if (chgPct < cfg.autoMinMovePct) {
+      autoSay(desk, `${p.symbol}: up ${chgPct}% at E*TRADE, under the ${cfg.autoMinMovePct}% it needs`);
+      return;
+    }
+    ref = p.dir > 0 ? q.ask || q.last : q.bid || q.last;
+  }
   if (!(ref > 0)) { log("warn", `auto ${p.symbol}: no live quote`); return; }
 
   // Never trade a symbol the account is already in. Auto's exit sizing, its
@@ -1851,7 +1925,7 @@ async function autoEnterDesk(t, desk, session, picks) {
     symbol: p.symbol, conid: p.conid, dir: p.dir, qty,
     qtyBefore,                        // shares of this symbol held before auto entered
     session,                          // which session it was opened in — decides MKT vs marketable LMT
-    chgPct: p.chgPct,                 // the move that got it picked
+    chgPct,                           // the move that got it picked, as THIS desk's venue measures it
     entry: null, ref: round2(ref),
     // The worst price the entry may pay. Outside regular hours this IS the
     // order; inside them it is kept for the record.
@@ -1897,7 +1971,7 @@ async function autoEnterDesk(t, desk, session, picks) {
     }
   }
   log("trade", `AUTO ${pos.kind.toUpperCase()} ${deskName(desk)} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
-    `(${SESSION_LABEL[session]}, ${p.chgPct > 0 ? "+" : ""}${p.chgPct}% today, $${round2(qty * ref)} cash) — ` +
+    `(${SESSION_LABEL[session]}, ${chgPct > 0 ? "+" : ""}${chgPct}% today, $${round2(qty * ref)} cash) — ` +
     `runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
   notify.entered(pos);
   save();

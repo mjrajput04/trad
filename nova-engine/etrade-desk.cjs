@@ -113,6 +113,53 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
     return { cash: n(b.cash), netValue: n(b.netAccountValue), accountType: b.accountType || null };
   }
 
+  /**
+   * E*TRADE's own quotes, keyed by UPPERCASE symbol.
+   *
+   * WHICH NAMES to look at still comes from IBKR's scanner — E*TRADE has none
+   * — but the PRICES this desk trades on have to come from the venue the order
+   * goes to. They were IBKR's, and that broke the desk outright: IBKR serves
+   * this account delayed data (field 6509 = "D"), and a delayed US equity feed
+   * publishes no book at all outside regular hours. Every pre-market candidate
+   * was therefore thrown away for want of a bid at a broker that was never
+   * going to see the order.
+   *
+   * A symbol E*TRADE does not answer for is simply absent from the Map. A
+   * missing quote must never arrive as a zero: zero reads as "no bid", and the
+   * caller refuses to trade on that — which is right, but only when it is true.
+   */
+  async function quotes(symbols) {
+    const list = [
+      ...new Set((symbols || []).map((s) => String(s || "").trim().toUpperCase()).filter(Boolean)),
+    ];
+    const out = new Map();
+    if (!list.length) return out;
+    // 25 a request: the proxy passes the list straight to E*TRADE, which wants
+    // overrideSymbolCount past 25 and is happier below it.
+    for (let i = 0; i < list.length; i += 25) {
+      const chunk = list.slice(i, i + 25).map(encodeURIComponent).join(",");
+      const rows = await call("GET", `/api/market/quote?symbols=${chunk}`, null, 12000);
+      for (const q of Array.isArray(rows) ? rows : []) {
+        const sym = String((q && q.symbol) || "").toUpperCase();
+        if (!sym || !(n(q.last) > 0)) continue;
+        out.set(sym, {
+          symbol: sym,
+          last: n(q.last),
+          bid: n(q.bid),
+          ask: n(q.ask),
+          prevClose: n(q.prevClose),
+          volume: n(q.volume),
+          changePct: n(q.changePct),
+          // REALTIME | DELAYED | EH_REALTIME | CLOSING … — E*TRADE says for
+          // itself how fresh the quote is, which beats guessing from a clock.
+          status: String((q && q.quoteStatus) || ""),
+          extendedHours: q && q.extendedHours === true,
+        });
+      }
+    }
+    return out;
+  }
+
   /** Signed shares of one stock held in the account (+ long, - short). */
   async function positionQty(symbol) {
     const rows = await call("GET", `/api/accounts/${await key()}/portfolio`);
@@ -196,7 +243,7 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
     );
   }
 
-  return { status, balance, positionQty, orders, submit, cancel, waitFinal, findRecent, hasToken: () => !!token() };
+  return { status, balance, quotes, positionQty, orders, submit, cancel, waitFinal, findRecent, hasToken: () => !!token() };
 }
 
 module.exports = { createDesk, normStatus, TOKEN_FILE };

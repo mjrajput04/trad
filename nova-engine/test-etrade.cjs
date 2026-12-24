@@ -38,7 +38,7 @@ const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: n
 // ("Technology"), holding its high, on ten times its normal volume.
 function quote(conid, last, prevClose, o = {}) {
   ibkr.quotes.set(conid, {
-    conid, 31: last, 84: +(last - 0.02).toFixed(2), 86: last, 7741: prevClose,
+    conid, 31: last, 84: o.bid ?? +(last - 0.02).toFixed(2), 86: o.ask ?? last, 7741: prevClose,
     70: o.high ?? last, 71: o.low ?? +(Math.min(last, prevClose) * 0.99).toFixed(2),
     7762: o.volume ?? 10000000, 7282: o.avg ?? "1.0M",
     ...(o.industry === null ? {} : { 7280: o.industry ?? "Technology" }),
@@ -56,6 +56,11 @@ const et = {
   submitMode: "ok",      // ok | lost-landed | lost-nothing
   submits: [],
   cancels: [],
+  // Symbol -> { last, bid, ask, prevClose } when a test wants the two venues
+  // to disagree. Empty means E*TRADE quotes whatever IBKR quotes, which is
+  // what every test written before the desks had separate books assumes.
+  quotes: new Map(),
+  quoteCalls: [],
   headers: [],
 };
 const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
@@ -117,6 +122,29 @@ global.fetch = async (url, opts = {}) => {
     if (p === "/api/status") return json({ state: et.state, accountIdKey: et.state === "CONNECTED" ? "KEY1" : null });
     et.headers.push(opts.headers && opts.headers["X-Nova-Engine"]);
     if (!opts.headers || opts.headers["X-Nova-Engine"] !== TOKEN) return json({ error: "engine access refused" }, 403);
+    // E*TRADE's own book. Mirrors IBKR's unless a test puts a symbol in
+    // et.quotes to make the two venues disagree on purpose.
+    if (p === "/api/market/quote" && method === "GET") {
+      const want = (u.searchParams.get("symbols") || "")
+        .split(",").map((s) => decodeURIComponent(s.trim()).toUpperCase()).filter(Boolean);
+      et.quoteCalls.push(want.join(","));
+      const out = [];
+      for (const s of want) {
+        const own = et.quotes.get(s);
+        if (own) { out.push({ symbol: s, quoteStatus: "REALTIME", ...own }); continue; }
+        const m = (ibkr.movers || []).find((x) => String(x.symbol).toUpperCase() === s);
+        const q = m && ibkr.quotes.get(m.conid);
+        if (!q) continue;
+        const last = Number(q[31]);
+        const prev = Number(q[7741]);
+        out.push({
+          symbol: s, last, bid: Number(q[84]), ask: Number(q[86]), prevClose: prev,
+          volume: Number(q[7762]), quoteStatus: "REALTIME",
+          changePct: prev > 0 ? +(((last / prev) - 1) * 100).toFixed(2) : 0,
+        });
+      }
+      return json(out);
+    }
     if (p === "/api/accounts/KEY1/balance") return json({ cash: et.cash, netAccountValue: et.netValue, accountType: "MARGIN" });
     if (p === "/api/accounts/KEY1/portfolio") {
       return json(et.positions.map((x) => ({ symbol: x.symbol, securityType: "EQ", quantity: x.quantity, raw: { positionType: x.quantity < 0 ? "SHORT" : "LONG" } })));
@@ -1358,6 +1386,80 @@ async function test(name, fn) {
     fresh("LLL", 1012, 108, 100, { high: 115, low: 100 });
     await E.autoDecide(T(600));
     assert.ok(!ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"), ibkr.scanTypes.join(","));
+  });
+
+  // ---- each desk is priced at its own venue ----------------------------------
+  //
+  // The scan can only see IBKR's book. Judging BOTH desks on it meant that the
+  // morning IBKR's feed went delayed — it publishes no extended-hours book at
+  // all in that state — the E*TRADE desk was handed an empty board and stood
+  // still all through pre-market, with E*TRADE quoting those very names
+  // two-sided and ready to fill.
+
+  const etNote = (desk) => (E.autoStatus().desks.find((d) => d.id === desk) || {}).note;
+
+  await test("pre-market: no IBKR book, but E*TRADE has one — the E*TRADE desk still trades", async () => {
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade", autoSymbolCooldownMin: 0 });
+    E.state.config.autoEnabled = true;
+    E.state.auto.closed = [];
+    et.quotes.clear();
+    et.quoteCalls.length = 0;
+    fresh("CCC", 1003, 106, 100, { bid: 0, ask: 0 });   // IBKR: a price, no book
+    et.quotes.set("CCC", { last: 106, bid: 105.9, ask: 106.1, prevClose: 100 });
+    await E.autoDecide(T(5 * 60));                      // 05:00 ET, pre-market
+    const p = posAt("etrade");
+    assert.ok(p, `the E*TRADE desk should have opened: ${etNote("etrade") && etNote("etrade").text}`);
+    assert.strictEqual(p.symbol, "CCC");
+    assert.ok(et.quoteCalls.includes("CCC"), "it must have asked E*TRADE for the price");
+    // Priced off E*TRADE's ask, not IBKR's last.
+    assert.strictEqual(p.ref, 106.1, "the reference price is E*TRADE's ask");
+  });
+
+  await test("the same name, same moment: the IBKR desk stands down — it has no bid", async () => {
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false, autoBroker: "ibkr" });
+    E.state.config.autoEnabled = true;
+    fresh("CCC", 1003, 106, 100, { bid: 0, ask: 0 });
+    await E.autoDecide(T(5 * 60));
+    assert.strictEqual(posAt("ibkr"), null, "nothing to sell into at IBKR: it must not buy");
+    assert.match(etNote("ibkr").text, /two-sided/i, `the card must say why: ${etNote("ibkr").text}`);
+  });
+
+  await test("a wide E*TRADE spread is refused, however tight IBKR looks", async () => {
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade", autoMaxSpreadPct: 1 });
+    E.state.config.autoEnabled = true;
+    et.quotes.clear();
+    fresh("DDD", 1004, 106, 100);                       // IBKR: a 2c spread
+    et.quotes.set("DDD", { last: 106, bid: 100, ask: 112, prevClose: 100 });  // E*TRADE: ~11%
+    await E.autoDecide(T(5 * 60));
+    assert.strictEqual(posAt("etrade"), null, "it must not cross an 11% spread");
+    assert.match(etNote("etrade").text, /spread/i, etNote("etrade").text);
+  });
+
+  await test("the move is re-measured at E*TRADE, so a stale IBKR per-cent cannot buy", async () => {
+    // Exactly what a delayed feed does: IBKR still showing the spike that has
+    // already faded at the venue the order would go to.
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade", autoMinMovePct: 2, autoMaxSpreadPct: 1 });
+    E.state.config.autoEnabled = true;
+    et.quotes.clear();
+    fresh("EEE", 1005, 108, 100);                       // IBKR: +8%, quarter of an hour old
+    et.quotes.set("EEE", { last: 100.5, bid: 100.45, ask: 100.55, prevClose: 100 }); // really +0.5%
+    await E.autoDecide(T(5 * 60));
+    assert.strictEqual(posAt("etrade"), null, "+0.5% is under the 2% it needs");
+    assert.match(etNote("etrade").text, /under the 2% it needs/, etNote("etrade").text);
+    et.quotes.clear();
+  });
+
+  await test("in regular hours neither desk needs a book — last still works", async () => {
+    // The two-sided rule is an extended-hours rule. Inside regular hours a
+    // missing book must not stop a trade, or this change would have switched
+    // the engine off for the session it does most of its work in.
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false, autoBroker: "ibkr", autoMinMovePct: 2 });
+    E.state.config.autoEnabled = true;
+    et.quotes.clear();
+    fresh("FFF", 1006, 106, 100, { bid: 0, ask: 0, high: 107, low: 100 });
+    await E.autoDecide(T(600));                         // 10:00 ET, regular hours
+    assert.ok(posAt("ibkr"), `regular hours must still trade: ${etNote("ibkr") && etNote("ibkr").text}`);
+    assert.strictEqual(posAt("ibkr").symbol, "FFF");
   });
 
   quiet.log(`\n${passed} passed`);
