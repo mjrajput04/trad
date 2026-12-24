@@ -412,6 +412,12 @@ export interface DeskData {
   positions: Position[] | null;
   /** The broker's own realized P&L for today, where it publishes one. */
   ownRealized: number | null;
+  /**
+   * Realized after costs over every fill, those before the desk's counting
+   * start included, and when the first of them was. null when nothing was
+   * left out, so the desk's own total already is this.
+   */
+  whole: { realized: number; firstMs: number | null } | null;
 }
 
 /**
@@ -437,7 +443,10 @@ export function countedFrom(broker: BrokerId, h: BrokerHistory): BrokerHistory {
  * apart.
  */
 export async function loadDesk(broker: BrokerId): Promise<DeskData> {
-  const history = countedFrom(broker, await getBrokerHistoryLive(broker));
+  const read = await getBrokerHistoryLive(broker);
+  const history = countedFrom(broker, read);
+  const all = history.trades.length === read.trades.length ? null : summarizeDesk(read.trades, null, "");
+  const whole = all && { realized: all.realized.total, firstMs: all.firstMs };
   // A fill known from the order list alone is seconds old, and one IBKR has
   // only just listed is not much older: both are newer than anything the
   // gateway may still have cached about what is open. A desk whose fills went
@@ -459,7 +468,7 @@ export async function loadDesk(broker: BrokerId): Promise<DeskData> {
     await new Promise((r) => setTimeout(r, POSITIONS_SETTLE_MS));
     positions = (await getBrokerPositions(broker, true)) ?? positions;
   }
-  return { broker, history, positions, ownRealized };
+  return { broker, history, positions, ownRealized, whole };
 }
 
 /** A desk nothing could be read from: no broker session and nothing saved to stand in. */

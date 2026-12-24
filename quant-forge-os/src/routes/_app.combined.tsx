@@ -69,6 +69,11 @@ interface Side {
   today: number;
   /** When this desk's history starts. */
   firstMs: number | null;
+  /** After costs over every fill, those before the desk's counting start included. */
+  wholeRealized: number;
+  wholeFirstMs: number | null;
+  /** Whether this desk has fills from before its counting start. */
+  hasEarlier: boolean;
   /** null, not 0: "we could not ask" and "nothing open" are different answers. */
   unrealized: number | null;
   trips: number;
@@ -206,6 +211,9 @@ function Combined() {
       realized: r.total,
       today: desk.today,
       firstMs: desk.firstMs,
+      wholeRealized: d.whole ? d.whole.realized : r.total,
+      wholeFirstMs: d.whole ? d.whole.firstMs : desk.firstMs,
+      hasEarlier: d.whole !== null,
       unrealized:
         d.positions === null
           ? null
@@ -433,6 +441,27 @@ function Combined() {
           sub={winRate === null ? "no closed trips yet" : `${wins} won · ${trips - wins} lost`}
         />
       </div>
+
+      {sides.some((s) => s.hasEarlier) && (
+        <div className="rounded-2xl px-4 py-3 bg-card border border-border text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">Whole history, earlier trades included: </span>
+          <span className={`font-mono font-semibold ${tone(sides.reduce((a, s) => a + s.wholeRealized, 0))}`}>
+            {signed(sides.reduce((a, s) => a + s.wholeRealized, 0))}
+          </span>
+          {" · "}
+          {sides
+            .map(
+              (s) =>
+                `${s.short} ${s.unread ? "—" : signed(s.wholeRealized)}${s.wholeFirstMs !== null ? ` since ${shortDate(s.wholeFirstMs)}` : ""}`,
+            )
+            .join(" · ")}
+          {" · after costs. "}
+          {sides
+            .filter((s) => s.hasEarlier)
+            .map((s) => `Everything else on this page counts ${s.short}${s.firstMs !== null ? ` from ${shortDate(s.firstMs)}` : " from its later start"}.`)
+            .join(" ")}
+        </div>
+      )}
 
       {pending > 0 && (
         <p className="text-[11px] text-muted-foreground -mt-2">

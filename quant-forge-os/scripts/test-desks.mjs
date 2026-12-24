@@ -256,6 +256,8 @@ section("3. When the gateway is told to drop its copy of the positions before th
   const cut = await secondRead({ fills: [...bought(3 * 86_400_000), old], orders: [], positions: HELD, history: "empty" });
   ok("a fill from before IBKR's counting start is left out of the desk", cut.desk.history.trades.length === 1 && cut.desk.history.trades[0].time >= quiet.store.COUNT_FROM_MS.ibkr);
   ok("…and E*TRADE has no such start: its history is handed on whole", quiet.store.countedFrom("etrade", { trades: [{ time: 1 }] }).trades.length === 1);
+  ok("the desk still carries its whole history's total, dated from the earlier fill", cut.desk.whole !== null && cut.desk.whole.firstMs === before);
+  ok("…and a desk with nothing left out carries none", quiet.desk.whole === null);
 
   const busy = await secondRead({ fills: bought(30_000), orders: [], positions: HELD, history: "empty" });
   ok("a desk that traded half a minute ago: the copy is dropped first", busy.drops === 1 && busy.asked.indexOf(DROP_POSITIONS) < busy.asked.indexOf(READ_POSITIONS), busy.asked.join(" | "));
