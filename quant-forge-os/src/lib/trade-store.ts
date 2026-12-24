@@ -425,9 +425,12 @@ export async function loadDesk(broker: BrokerId): Promise<DeskData> {
   const history = await getBrokerHistoryLive(broker);
   // A fill known from the order list alone is seconds old, and one IBKR has
   // only just listed is not much older: both are newer than anything the
-  // gateway may still have cached about what is open.
+  // gateway may still have cached about what is open. A desk whose fills went
+  // unread altogether (see orderListCounts) has no fill in hand to say whether
+  // it has just traded, and what it holds is still counted: so that is asked
+  // for fresh on every read, or a lot sold a moment ago stays open for a minute.
   const now = Date.now();
-  const justFilled = history.trades.some((t) => t.orderRef === "provisional" || now - t.time < RECENT_FILL_MS);
+  const justFilled = !orderListCounts(history) || history.trades.some((t) => t.orderRef === "provisional" || now - t.time < RECENT_FILL_MS);
   const [first, ownRealized] = await Promise.all([
     getBrokerPositions(broker, justFilled),
     // IBKR's own figure, to stand beside ours. E*TRADE's API publishes none.

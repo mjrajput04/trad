@@ -430,6 +430,10 @@ section("4. Where the archive and the broker disagree, the broker stands");
   );
   ok("where no fill's cost is known at all, nothing says the desk is free: they are named", fillsWithoutCost(live22.slice(1), noon).length === 4);
   ok(
+    "one listed zero beside a listed charge: the desk is charged, and the four are named",
+    fillsWithoutCost([{ ...DEC23[0], commission: 0 }, ...live22], noon).length === 4,
+  );
+  ok(
     "a fill known from the order list alone does not say so either",
     fillsWithoutCost([{ ...listedFree, orderRef: "provisional" }, ...live22.slice(1)], noon).length === 4,
   );
@@ -872,6 +876,7 @@ section("8b. The two-year order book is not taken on trust");
   const keptAt = { at: 1_000_000, account: "U1", rows: whole };
   const emptyKept = { ...keptAt, rows: [] };
   ok("a kept list with orders stands in, for this account and for a while", keptOrderList(keptAt, "U1", 1_000_000 + 119_999, 120_000) === whole);
+  ok("…a list of one order as well", keptOrderList({ ...keptAt, rows: [whole[0]] }, "U1", 1_000_001, 120_000)?.length === 1);
   ok("…not once it is as old as it may get", keptOrderList(keptAt, "U1", 1_000_000 + 120_000, 120_000) === null);
   ok("…and not for another account", keptOrderList(keptAt, "U2", 1_000_001, 120_000) === null);
   ok("an EMPTY kept list is nothing to stand on", keptOrderList(emptyKept, "U1", 1_000_001, 120_000) === null);
@@ -947,6 +952,7 @@ section("10. What is said about a desk whose list of fills could not be read");
   ok("nothing to go on, the saved history included: nothing is counted, reconnect", all === "IBKR — IBKR /iserver/account/trades?days=7 → 503, and its saved history has nothing to stand in. Nothing from it is counted. Reconnect it and this page will add it in.", all);
   const held = say({ unread: true, ordersOk: true, positionsRead: true });
   ok("…but its open positions answered: those are counted, and it is said", held === "IBKR — IBKR /iserver/account/trades?days=7 → 503, and its saved history has nothing to stand in. None of its fills are counted; its open positions were read and are counted.", held);
+  ok("…and the same when its order list did not answer, or was not asked", say({ unread: true, ordersOk: false, positionsRead: true }) === held);
   const plain = say();
   ok("no session, saved history only: what was traded since it was saved and what is open are not counted, reconnect", plain === "IBKR — IBKR /iserver/account/trades?days=7 → 503. Its saved history is counted; anything traded since it was last saved, and what is open, is not. Reconnect it and this page will add them in.", plain);
   const only = say({ ordersOk: true, positionsRead: true });
