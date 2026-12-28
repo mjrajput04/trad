@@ -34,7 +34,7 @@ export const BROKERS: readonly BrokerInfo[] = [
     id: "ibkr",
     name: "Interactive Brokers",
     short: "IBKR",
-    blurb: "US stocks, options and F&O through the Client Portal Gateway.",
+    blurb: "US stocks through the Client Portal Gateway.",
     session: "Sign in at the gateway once a day with your phone's two-factor.",
     reportsRealizedPnl: true,
   },

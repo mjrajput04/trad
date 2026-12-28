@@ -18,9 +18,7 @@ import { Route as AppScannerRouteImport } from './routes/_app.scanner'
 import { Route as AppPositionsRouteImport } from './routes/_app.positions'
 import { Route as AppPortfolioRouteImport } from './routes/_app.portfolio'
 import { Route as AppOrdersRouteImport } from './routes/_app.orders'
-import { Route as AppOptionsRouteImport } from './routes/_app.options'
 import { Route as AppHistoryRouteImport } from './routes/_app.history'
-import { Route as AppFnoAlertsRouteImport } from './routes/_app.fno-alerts'
 import { Route as AppEngineRouteImport } from './routes/_app.engine'
 import { Route as AppCombinedRouteImport } from './routes/_app.combined'
 import { Route as AppBrokerRouteImport } from './routes/_app.broker'
@@ -72,19 +70,9 @@ const AppOrdersRoute = AppOrdersRouteImport.update({
   path: '/orders',
   getParentRoute: () => AppRoute,
 } as any)
-const AppOptionsRoute = AppOptionsRouteImport.update({
-  id: '/options',
-  path: '/options',
-  getParentRoute: () => AppRoute,
-} as any)
 const AppHistoryRoute = AppHistoryRouteImport.update({
   id: '/history',
   path: '/history',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppFnoAlertsRoute = AppFnoAlertsRouteImport.update({
-  id: '/fno-alerts',
-  path: '/fno-alerts',
   getParentRoute: () => AppRoute,
 } as any)
 const AppEngineRoute = AppEngineRouteImport.update({
@@ -126,9 +114,7 @@ export interface FileRoutesByFullPath {
   '/broker': typeof AppBrokerRoute
   '/combined': typeof AppCombinedRoute
   '/engine': typeof AppEngineRoute
-  '/fno-alerts': typeof AppFnoAlertsRoute
   '/history': typeof AppHistoryRoute
-  '/options': typeof AppOptionsRoute
   '/orders': typeof AppOrdersRoute
   '/portfolio': typeof AppPortfolioRoute
   '/positions': typeof AppPositionsRoute
@@ -144,9 +130,7 @@ export interface FileRoutesByTo {
   '/broker': typeof AppBrokerRoute
   '/combined': typeof AppCombinedRoute
   '/engine': typeof AppEngineRoute
-  '/fno-alerts': typeof AppFnoAlertsRoute
   '/history': typeof AppHistoryRoute
-  '/options': typeof AppOptionsRoute
   '/orders': typeof AppOrdersRoute
   '/portfolio': typeof AppPortfolioRoute
   '/positions': typeof AppPositionsRoute
@@ -165,9 +149,7 @@ export interface FileRoutesById {
   '/_app/broker': typeof AppBrokerRoute
   '/_app/combined': typeof AppCombinedRoute
   '/_app/engine': typeof AppEngineRoute
-  '/_app/fno-alerts': typeof AppFnoAlertsRoute
   '/_app/history': typeof AppHistoryRoute
-  '/_app/options': typeof AppOptionsRoute
   '/_app/orders': typeof AppOrdersRoute
   '/_app/portfolio': typeof AppPortfolioRoute
   '/_app/positions': typeof AppPositionsRoute
@@ -187,9 +169,7 @@ export interface FileRouteTypes {
     | '/broker'
     | '/combined'
     | '/engine'
-    | '/fno-alerts'
     | '/history'
-    | '/options'
     | '/orders'
     | '/portfolio'
     | '/positions'
@@ -205,9 +185,7 @@ export interface FileRouteTypes {
     | '/broker'
     | '/combined'
     | '/engine'
-    | '/fno-alerts'
     | '/history'
-    | '/options'
     | '/orders'
     | '/portfolio'
     | '/positions'
@@ -225,9 +203,7 @@ export interface FileRouteTypes {
     | '/_app/broker'
     | '/_app/combined'
     | '/_app/engine'
-    | '/_app/fno-alerts'
     | '/_app/history'
-    | '/_app/options'
     | '/_app/orders'
     | '/_app/portfolio'
     | '/_app/positions'
@@ -308,25 +284,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppOrdersRouteImport
       parentRoute: typeof AppRoute
     }
-    '/_app/options': {
-      id: '/_app/options'
-      path: '/options'
-      fullPath: '/options'
-      preLoaderRoute: typeof AppOptionsRouteImport
-      parentRoute: typeof AppRoute
-    }
     '/_app/history': {
       id: '/_app/history'
       path: '/history'
       fullPath: '/history'
       preLoaderRoute: typeof AppHistoryRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/fno-alerts': {
-      id: '/_app/fno-alerts'
-      path: '/fno-alerts'
-      fullPath: '/fno-alerts'
-      preLoaderRoute: typeof AppFnoAlertsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/engine': {
@@ -380,9 +342,7 @@ interface AppRouteChildren {
   AppBrokerRoute: typeof AppBrokerRoute
   AppCombinedRoute: typeof AppCombinedRoute
   AppEngineRoute: typeof AppEngineRoute
-  AppFnoAlertsRoute: typeof AppFnoAlertsRoute
   AppHistoryRoute: typeof AppHistoryRoute
-  AppOptionsRoute: typeof AppOptionsRoute
   AppOrdersRoute: typeof AppOrdersRoute
   AppPortfolioRoute: typeof AppPortfolioRoute
   AppPositionsRoute: typeof AppPositionsRoute
@@ -399,9 +359,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppBrokerRoute: AppBrokerRoute,
   AppCombinedRoute: AppCombinedRoute,
   AppEngineRoute: AppEngineRoute,
-  AppFnoAlertsRoute: AppFnoAlertsRoute,
   AppHistoryRoute: AppHistoryRoute,
-  AppOptionsRoute: AppOptionsRoute,
   AppOrdersRoute: AppOrdersRoute,
   AppPortfolioRoute: AppPortfolioRoute,
   AppPositionsRoute: AppPositionsRoute,

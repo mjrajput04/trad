@@ -1,7 +1,7 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import {
-  BellRing, Sparkles, Layers, ListOrdered, Wallet, Eye, Coins,
+  BellRing, Layers, ListOrdered, Wallet, Eye,
   BarChart3, History, Radar, Plug, Settings as SettingsIcon,
   TrendingUp, ChevronDown, Loader2, LogOut, Sun, Moon, Lock, Search, X, Scale } from "lucide-react";
 import { SymbolSearch } from "./SymbolSearch";
@@ -21,12 +21,10 @@ import { BrokerSessions } from "@/components/BrokerSessions";
 
 const NAV = [
   { to: "/alerts", label: "Alerts", icon: BellRing },
-  { to: "/fno-alerts", label: "F&O", icon: Sparkles },
   { to: "/positions", label: "Positions", icon: Layers },
   { to: "/orders", label: "Orders", icon: ListOrdered },
   { to: "/portfolio", label: "Portfolio", icon: Wallet },
   { to: "/watchlist", label: "Watchlist", icon: Eye },
-  { to: "/options", label: "Options", icon: Coins },
   { to: "/analysis", label: "Analysis", icon: BarChart3 },
   { to: "/combined", label: "Combined", icon: Scale },
   { to: "/history", label: "History", icon: History },

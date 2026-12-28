@@ -7,10 +7,8 @@ import {
   Layers,
   ListOrdered,
   BellRing,
-  Sparkles,
   History,
   BarChart3,
-  Coins,
   Plug,
   Settings,
   TrendingUp,
@@ -24,9 +22,7 @@ import { isControlAccount } from "@/lib/app-flags";
 
 const NAV = [
   { to: "/alerts", label: "AI Stock Alerts", icon: BellRing },
-  { to: "/fno-alerts", label: "AI F&O Alerts", icon: Sparkles },
   { to: "/watchlist", label: "Watchlist", icon: Eye },
-  { to: "/options", label: "F&O Options", icon: Coins },
   { to: "/scanner", label: "Scanner", icon: Radar },
   { to: "/portfolio", label: "Portfolio", icon: Wallet },
   { to: "/positions", label: "Positions", icon: Layers },
@@ -247,7 +243,7 @@ export function AppSidebar() {
       >
         <div className="grid grid-cols-5 h-16">
           <BottomTab to="/alerts" label="Stocks" icon={BellRing} />
-          <BottomTab to="/fno-alerts" label="F&O" icon={Sparkles} />
+          <BottomTab to="/positions" label="Positions" icon={Layers} />
           <BottomTab to="/orders" label="Orders" icon={ListOrdered} />
           <BottomTab to="/broker" label="Broker" icon={Plug} />
           <button
