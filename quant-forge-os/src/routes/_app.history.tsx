@@ -1,6 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Loader2, History as HistoryIcon } from "lucide-react";
+import { AlertTriangle, FileSpreadsheet, FileText, Loader2, History as HistoryIcon } from "lucide-react";
+import { buildPdf, buildXlsx, exportRows, nyDay, PDF_MIME, pickTrades, saveFile, XLSX_MIME } from "@/lib/export-trades";
+import { BROKERS, type BrokerId } from "@/lib/broker";
 import { getAllTimeHistoryAllBrokers } from "@/lib/trade-store";
 import { BrokerBadge } from "@/components/BrokerBadge";
 import { fmtMoney } from "@/lib/market-data";
@@ -31,8 +34,31 @@ function History() {
     refetchInterval: 10_000, // provisional fills make fresh trades visible in seconds
   });
 
-  const trades = data?.trades ?? [];
+  const all = data?.trades ?? [];
   const brokenSources = (data?.sources ?? []).filter((s) => s.error);
+
+  // What is listed, counted and exported: the days and the desk picked here.
+  // Dates are New York dates, like the day headings below. An empty box is
+  // open-ended, so with both empty it is everything since the first trade.
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [desk, setDesk] = useState("all");
+  const trades = pickTrades(all, from, to, desk);
+  const firstDay = all.length ? nyDay(Math.min(...all.map((t) => t.time))) : "";
+  const today = nyDay(Date.now());
+
+  const exportAs = (kind: "xlsx" | "pdf") => {
+    const rows = exportRows(trades, (b) => brokerInfo(b as BrokerId).short);
+    const span = `${from || firstDay || today} to ${to || today}`;
+    const about = [
+      "NOVA Terminal - trade history",
+      `${desk === "all" ? "All desks" : brokerInfo(desk as BrokerId).short} | ${span} (New York dates) | ${rows.length} executions`,
+      `Made ${new Date().toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" })} New York time`,
+    ];
+    const name = `nova-trades_${desk}_${from || firstDay || today}_to_${to || today}`;
+    if (kind === "xlsx") saveFile(buildXlsx(rows, about), `${name}.xlsx`, XLSX_MIME);
+    else saveFile(buildPdf(rows, about), `${name}.pdf`, PDF_MIME);
+  };
 
   const buys = trades.filter((t) => t.side === "BUY").length;
   const sells = trades.length - buys;
@@ -59,6 +85,70 @@ function History() {
         </p>
       </div>
 
+      <div className="rounded-2xl glass p-4 flex flex-wrap items-end gap-3">
+        <label className="text-[10px] uppercase tracking-wider text-muted-foreground">
+          From
+          <input
+            type="date"
+            value={from}
+            min={firstDay || undefined}
+            max={to || today}
+            onChange={(e) => setFrom(e.target.value)}
+            className="mt-1 block h-9 rounded-lg bg-surface-2 border border-border px-2 text-sm text-foreground num"
+          />
+        </label>
+        <label className="text-[10px] uppercase tracking-wider text-muted-foreground">
+          To
+          <input
+            type="date"
+            value={to}
+            min={from || firstDay || undefined}
+            max={today}
+            onChange={(e) => setTo(e.target.value)}
+            className="mt-1 block h-9 rounded-lg bg-surface-2 border border-border px-2 text-sm text-foreground num"
+          />
+        </label>
+        <label className="text-[10px] uppercase tracking-wider text-muted-foreground">
+          Desk
+          <select
+            value={desk}
+            onChange={(e) => setDesk(e.target.value)}
+            className="mt-1 block h-9 rounded-lg bg-surface-2 border border-border px-2 text-sm text-foreground"
+          >
+            <option value="all">All desks</option>
+            {BROKERS.map((b) => (
+              <option key={b.id} value={b.id}>{b.short}</option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => { setFrom(""); setTo(""); }}
+          disabled={!from && !to}
+          className="h-9 rounded-lg border border-border px-3 text-xs font-medium hover:bg-surface-2 disabled:opacity-50"
+        >
+          All time{firstDay ? ` (since ${firstDay})` : ""}
+        </button>
+        <div className="flex gap-2 sm:ml-auto">
+          <button
+            type="button"
+            onClick={() => exportAs("xlsx")}
+            disabled={trades.length === 0}
+            className="h-9 rounded-lg bg-bull/15 text-bull px-3 text-xs font-semibold flex items-center gap-1.5 hover:bg-bull/25 disabled:opacity-50"
+          >
+            <FileSpreadsheet className="h-4 w-4" /> Excel
+          </button>
+          <button
+            type="button"
+            onClick={() => exportAs("pdf")}
+            disabled={trades.length === 0}
+            className="h-9 rounded-lg bg-bear/15 text-bear px-3 text-xs font-semibold flex items-center gap-1.5 hover:bg-bear/25 disabled:opacity-50"
+          >
+            <FileText className="h-4 w-4" /> PDF
+          </button>
+        </div>
+      </div>
+
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <Mini label="Executions" value={String(trades.length)} color="text-info" />
         <Mini label="Buys / Sells" value={`${buys} / ${sells}`} color="text-violet" />
@@ -77,7 +167,9 @@ function History() {
         </div>
       ) : trades.length === 0 ? (
         <div className="rounded-2xl glass p-10 text-center text-muted-foreground text-sm">
-          No executed trades in the last 7 days. Trades placed from this app or {brokerInfo().short} will appear here.
+          {all.length === 0
+            ? `No executed trades in the last 7 days. Trades placed from this app or ${brokerInfo().short} will appear here.`
+            : "No executed trades in the dates and desk picked above."}
         </div>
       ) : (
         <div className="space-y-4">
