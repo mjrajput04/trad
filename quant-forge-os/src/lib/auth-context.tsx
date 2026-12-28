@@ -34,7 +34,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user: session?.user ?? null,
         loading,
         signOut: async () => {
-          await supabase.auth.signOut();
+          // This browser only. The default ends the account's sign-in on every
+          // device, and the other ones find out when the engine refuses them.
+          await supabase.auth.signOut({ scope: "local" });
         },
       }}
     >

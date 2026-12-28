@@ -257,15 +257,31 @@ export interface EngineDay {
   positions: Pick<EnginePosition, "symbol" | "dir" | "qty" | "entry" | "exit" | "why" | "pnl" | "kind">[];
 }
 
+/** Said when the engine will not take this browser's sign-in, even renewed. */
+export const SIGN_IN_ENDED = "Sign-in on this browser has ended. Sign out, then sign in again.";
+
 async function engineFetch<T>(path: string, body?: unknown): Promise<T> {
   const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
+  let token = data.session?.access_token;
   if (!token) throw new Error("Not signed in");
-  const res = await fetch(`/engine-api${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const ask = (t: string) =>
+    fetch(`/engine-api${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  let res = await ask(token);
+  if (res.status === 401) {
+    // The engine checks every token with the sign-in service, and that
+    // refuses one whose session has ended — signed out on another device,
+    // say — while this browser still holds it. Renew it once and ask again;
+    // if that fails too, the engine is fine and it is the sign-in that is not.
+    const renewed = await supabase.auth.refreshSession().catch(() => null);
+    token = renewed?.data.session?.access_token;
+    if (!token) throw new Error(SIGN_IN_ENDED);
+    res = await ask(token);
+    if (res.status === 401) throw new Error(SIGN_IN_ENDED);
+  }
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(json.error || `Engine request failed (${res.status})`);
   return json as T;

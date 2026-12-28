@@ -87,7 +87,10 @@ function EnginePage() {
           <AlertTriangle className="h-7 w-7 text-warn mx-auto mb-3" />
           <div className="text-base font-semibold mb-1">Auto-trader not reachable</div>
           <div className="text-xs text-muted-foreground">
-            {(error as Error)?.message ?? "No response"} — the nova-engine service on the server may be stopped.
+            {(error as Error)?.message ?? "No response"}
+            {/sign/i.test((error as Error)?.message ?? "")
+              ? " The auto-trader itself keeps running on the server."
+              : " — the nova-engine service on the server may be stopped."}
           </div>
         </div>
       </div>
