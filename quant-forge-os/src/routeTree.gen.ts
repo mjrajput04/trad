@@ -14,7 +14,6 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as AppIndexRouteImport } from './routes/_app.index'
 import { Route as AppWatchlistRouteImport } from './routes/_app.watchlist'
 import { Route as AppSettingsRouteImport } from './routes/_app.settings'
-import { Route as AppScannerRouteImport } from './routes/_app.scanner'
 import { Route as AppPositionsRouteImport } from './routes/_app.positions'
 import { Route as AppPortfolioRouteImport } from './routes/_app.portfolio'
 import { Route as AppOrdersRouteImport } from './routes/_app.orders'
@@ -48,11 +47,6 @@ const AppWatchlistRoute = AppWatchlistRouteImport.update({
 const AppSettingsRoute = AppSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
-  getParentRoute: () => AppRoute,
-} as any)
-const AppScannerRoute = AppScannerRouteImport.update({
-  id: '/scanner',
-  path: '/scanner',
   getParentRoute: () => AppRoute,
 } as any)
 const AppPositionsRoute = AppPositionsRouteImport.update({
@@ -118,7 +112,6 @@ export interface FileRoutesByFullPath {
   '/orders': typeof AppOrdersRoute
   '/portfolio': typeof AppPortfolioRoute
   '/positions': typeof AppPositionsRoute
-  '/scanner': typeof AppScannerRoute
   '/settings': typeof AppSettingsRoute
   '/watchlist': typeof AppWatchlistRoute
   '/stock/$symbol': typeof AppStockSymbolRoute
@@ -134,7 +127,6 @@ export interface FileRoutesByTo {
   '/orders': typeof AppOrdersRoute
   '/portfolio': typeof AppPortfolioRoute
   '/positions': typeof AppPositionsRoute
-  '/scanner': typeof AppScannerRoute
   '/settings': typeof AppSettingsRoute
   '/watchlist': typeof AppWatchlistRoute
   '/': typeof AppIndexRoute
@@ -153,7 +145,6 @@ export interface FileRoutesById {
   '/_app/orders': typeof AppOrdersRoute
   '/_app/portfolio': typeof AppPortfolioRoute
   '/_app/positions': typeof AppPositionsRoute
-  '/_app/scanner': typeof AppScannerRoute
   '/_app/settings': typeof AppSettingsRoute
   '/_app/watchlist': typeof AppWatchlistRoute
   '/_app/': typeof AppIndexRoute
@@ -173,7 +164,6 @@ export interface FileRouteTypes {
     | '/orders'
     | '/portfolio'
     | '/positions'
-    | '/scanner'
     | '/settings'
     | '/watchlist'
     | '/stock/$symbol'
@@ -189,7 +179,6 @@ export interface FileRouteTypes {
     | '/orders'
     | '/portfolio'
     | '/positions'
-    | '/scanner'
     | '/settings'
     | '/watchlist'
     | '/'
@@ -207,7 +196,6 @@ export interface FileRouteTypes {
     | '/_app/orders'
     | '/_app/portfolio'
     | '/_app/positions'
-    | '/_app/scanner'
     | '/_app/settings'
     | '/_app/watchlist'
     | '/_app/'
@@ -254,13 +242,6 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof AppSettingsRouteImport
-      parentRoute: typeof AppRoute
-    }
-    '/_app/scanner': {
-      id: '/_app/scanner'
-      path: '/scanner'
-      fullPath: '/scanner'
-      preLoaderRoute: typeof AppScannerRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/positions': {
@@ -346,7 +327,6 @@ interface AppRouteChildren {
   AppOrdersRoute: typeof AppOrdersRoute
   AppPortfolioRoute: typeof AppPortfolioRoute
   AppPositionsRoute: typeof AppPositionsRoute
-  AppScannerRoute: typeof AppScannerRoute
   AppSettingsRoute: typeof AppSettingsRoute
   AppWatchlistRoute: typeof AppWatchlistRoute
   AppIndexRoute: typeof AppIndexRoute
@@ -363,7 +343,6 @@ const AppRouteChildren: AppRouteChildren = {
   AppOrdersRoute: AppOrdersRoute,
   AppPortfolioRoute: AppPortfolioRoute,
   AppPositionsRoute: AppPositionsRoute,
-  AppScannerRoute: AppScannerRoute,
   AppSettingsRoute: AppSettingsRoute,
   AppWatchlistRoute: AppWatchlistRoute,
   AppIndexRoute: AppIndexRoute,

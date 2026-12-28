@@ -2,7 +2,7 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import {
   BellRing, Layers, ListOrdered, Wallet, Eye,
-  BarChart3, History, Radar, Plug, Settings as SettingsIcon,
+  BarChart3, History, Plug, Settings as SettingsIcon,
   TrendingUp, ChevronDown, Loader2, LogOut, Sun, Moon, Lock, Search, X, Scale } from "lucide-react";
 import { SymbolSearch } from "./SymbolSearch";
 import { useAuth } from "@/lib/auth-context";
@@ -28,7 +28,6 @@ const NAV = [
   { to: "/analysis", label: "Analysis", icon: BarChart3 },
   { to: "/combined", label: "Combined", icon: Scale },
   { to: "/history", label: "History", icon: History },
-  { to: "/scanner", label: "Scanner", icon: Radar },
 ] as const;
 
 function NavItem({ to, label, icon: Icon }: { to: string; label: string; icon: any }) {

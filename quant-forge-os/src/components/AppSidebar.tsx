@@ -2,7 +2,6 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import {
   Eye,
-  Radar,
   Wallet,
   Layers,
   ListOrdered,
@@ -23,7 +22,6 @@ import { isControlAccount } from "@/lib/app-flags";
 const NAV = [
   { to: "/alerts", label: "AI Stock Alerts", icon: BellRing },
   { to: "/watchlist", label: "Watchlist", icon: Eye },
-  { to: "/scanner", label: "Scanner", icon: Radar },
   { to: "/portfolio", label: "Portfolio", icon: Wallet },
   { to: "/positions", label: "Positions", icon: Layers },
   { to: "/orders", label: "Orders", icon: ListOrdered },
