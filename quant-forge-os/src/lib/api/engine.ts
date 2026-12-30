@@ -98,6 +98,17 @@ export interface AutoPosition {
   last: number;
   heldDays?: number;
   downPct?: number;
+  /** Where a closed trade's figure came from: the broker's own fills, the
+   *  engine's last quote (an ESTIMATE, to be corrected), or a practice trade.
+   *  Absent on a trade the engine has not yet asked the broker about. */
+  settled?: "broker" | "estimate" | "paper";
+  /** What the broker charged for it, when the figure is the broker's. */
+  fees?: number;
+  /** Shares that joined the position by hand after the engine's own entry.
+   *  The result covers them: the broker keeps one average for the symbol. */
+  addedQty?: number;
+  /** When the last share was sold, by the broker's clock. */
+  exitAt?: number;
 }
 
 export interface AutoStatus {
@@ -201,6 +212,9 @@ export interface AutoStatus {
   wins: number;
   losses: number;
   realized: number;
+  /** How many of those results are the engine's estimate, not the broker's
+   *  fills. Absent on an engine that predates the books. */
+  estimated?: number;
 }
 
 export interface EngineStatus {

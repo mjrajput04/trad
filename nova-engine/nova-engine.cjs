@@ -437,6 +437,7 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 const round2 = (n) => Math.round(n * 100) / 100;
+const round4 = (n) => Math.round(n * 10000) / 10000;
 // IBKR formats volumes for people: "52.1M", "980K". num() would read 52.1.
 const vol = (v) => {
   const m = String(v ?? "").trim().match(/^([0-9]*\.?[0-9]+)\s*([KMB])?$/i);
@@ -884,9 +885,17 @@ async function liveEquityOk() {
   return !info.blocked;
 }
 
-function costs(sh, entry, exit, dir) {
-  const comm = (px) => Math.min(Math.max(1, 0.005 * sh), 0.01 * sh * px);
+// What a round trip costs, BY DESK. IBKR charges a commission per share each
+// way plus the regulatory fees. E*TRADE charges no commission on US stocks —
+// only the regulatory fee on the sale, $20.60 per million sold on every fill
+// in this account's book. The IBKR figure used to be applied at both desks,
+// which made every E*TRADE trade read about a cent a share worse than it was:
+// on a few thousand shares that is most of the profit the trade was after.
+const ETRADE_SELL_FEE = 0.0000206;
+function costs(sh, entry, exit, dir, desk) {
   const sellPx = dir > 0 ? exit : entry;
+  if (desk === "etrade") return ETRADE_SELL_FEE * sh * sellPx;
+  const comm = (px) => Math.min(Math.max(1, 0.005 * sh), 0.01 * sh * px);
   return comm(entry) + comm(exit) + 0.0000278 * sh * sellPx + Math.min(0.000166 * sh, 8.3);
 }
 
@@ -2225,7 +2234,7 @@ async function autoTrailEtrade(pos, want, price, t = et()) {
       await etrade.cancel(pos.orders.trailId);
       const old = await etrade.waitFinal(pos.symbol, pos.orders.trailId);
       if (old.status === "Filled") {
-        return autoClosePos(pos, old.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+        return autoBookClose(pos, old.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
       }
       if (old.status === "Working") {
         pos.trailAt = Date.now();
@@ -2290,10 +2299,12 @@ async function autoManageOne(pos, t = et()) {
 
   const q = (await snapshot([pos.conid])).get(pos.conid);
   if (q && q.last > 0) pos.last = q.last;
+  // A live E*TRADE position is priced at E*TRADE (see autoMarkEtrade).
+  if (pos.kind === "live" && posBroker(pos) === "etrade") await autoMarkEtrade(pos);
 
   if (pos.kind === "paper") {
     if (pos.status === "open" && q && q.last > 0) {
-      const live = round2(pos.dir * (q.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, q.last, pos.dir));
+      const live = round2(pos.dir * (q.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, q.last, pos.dir, posBroker(pos)));
       pos.peakPnl = Math.max(pos.peakPnl || 0, live);
       const want = autoTrailLevelUsd(pos);
       if (want != null) {
@@ -2311,7 +2322,7 @@ async function autoManageOne(pos, t = et()) {
     // the shares are still there and the take-profit has been cancelled.
     const held = await positionQtyOrThrow(pos.conid).catch(() => null);
     if (held !== null && autoHeldQty(pos, held) < 1) {
-      return autoClosePos(pos, pos.last, pos.closeWhy || "manual");
+      return autoBookClose(pos, pos.last, pos.closeWhy || "manual");
     }
     const book = await liveOrders();
     const co = book && (book.get(pos.orders.close) ||
@@ -2362,7 +2373,7 @@ async function autoManageOne(pos, t = et()) {
       if (tr) pos.orders.trailId = tr.orderId;
       if (pos.status === "open" && tr && tr.status === "Filled") {
         const px = num(tr.avgPrice) || pos.trailStop || pos.last;
-        return autoClosePos(pos, px, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+        return autoBookClose(pos, px, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
       }
       // A cancelled/rejected stop leaves the profit unprotected — rearm next tick.
       if (tr && ["Cancelled", "Inactive", "Rejected"].includes(tr.status)) {
@@ -2374,14 +2385,14 @@ async function autoManageOne(pos, t = et()) {
       if (pos.status === "open") {
         const live = await livePositionQty(pos.conid).catch(() => null);
         if (live !== null && autoHeldQty(pos, live) < 1) {
-          return autoClosePos(pos, pos.last, "closed at broker");
+          return autoBookClose(pos, pos.last, "closed at broker");
         }
       }
     }
   }
 
   if (pos.status === "open" && pos.entry) {
-    pos.pnl = round2(pos.dir * (pos.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, pos.last, pos.dir));
+    pos.pnl = round2(pos.dir * (pos.last - pos.entry) * pos.qty - costs(pos.qty, pos.entry, pos.last, pos.dir, posBroker(pos)));
     // The peak is what the trail hangs from, so it is recorded before anything
     // else can act on it, and it only ever rises.
     pos.peakPnl = Math.max(pos.peakPnl || 0, pos.pnl);
@@ -2427,7 +2438,7 @@ async function autoManageEtrade(pos) {
     const held = await etrade.positionQty(pos.symbol).catch(() => null);
     const co = pos.orders.closeId ? byId.get(String(pos.orders.closeId)) : null;
     if (held !== null && autoHeldQty(pos, held) < 1) {
-      autoClosePos(pos, (co && co.avgPrice) || pos.last, pos.closeWhy || "manual");
+      await autoBookClose(pos, (co && co.avgPrice) || pos.last, pos.closeWhy || "manual");
       return true;
     }
     if (co && (co.status === "Cancelled" || co.status === "Rejected")) {
@@ -2503,7 +2514,7 @@ async function autoManageEtrade(pos) {
   // The profit stop filled: out, at its own price.
   const tr = pos.orders.trailId ? byId.get(String(pos.orders.trailId)) : null;
   if (pos.status === "open" && tr && tr.status === "Filled") {
-    autoClosePos(pos, tr.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+    await autoBookClose(pos, tr.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
     return true;
   }
   // Cancelled or rejected from outside (the E*TRADE app, an expiry): the
@@ -2522,7 +2533,7 @@ async function autoManageEtrade(pos) {
     if (live !== null && autoHeldQty(pos, live) < 1) {
       if (!pos.flatSeenAt) pos.flatSeenAt = Date.now();
       else if (Date.now() - pos.flatSeenAt > 30000 && Date.now() - (pos.filledAt || pos.opened) > 60000) {
-        autoClosePos(pos, pos.last, "closed at broker");
+        await autoBookClose(pos, pos.last, "closed at broker");
         return true;
       }
     } else if (live !== null) {
@@ -2532,20 +2543,267 @@ async function autoManageEtrade(pos) {
   return pos.status !== "open";
 }
 
-function autoClosePos(pos, px, why) {
-  pos.exit = round2(px);
+// ---------------------------------------------------------------------------
+// What a closed trade made: the broker's fills, not the engine's last quote
+// ---------------------------------------------------------------------------
+//
+// A trade used to be booked out at pos.last — whatever price the engine had
+// last been shown. That is a quote, and a quote is not a sale. For a position
+// sold by hand at the broker it was not even a recent quote: the E*TRADE desk
+// was marked from IBKR's feed, which is delayed and publishes nothing outside
+// regular hours. Sales made above the entry were written down below it, and
+// the notice, the page and the running total all said "loss" for a trade the
+// account had been paid a profit on.
+//
+// So the result is now read from where it actually happened. Every fill of
+// the symbol since the trade's own entry, at the price and fee the broker
+// reports, walked at average cost until the shares are gone. When the fills
+// cannot be read the old figure still stands in, but it is marked an
+// ESTIMATE, the notice waits for the real one, and autoReconcile() keeps
+// asking until the broker answers.
+
+/** IBKR's executions since `sinceMs`, oldest first, shaped like etrade.fills(). */
+async function ibkrFills(sinceMs) {
+  // `days` reaches back past today; the plain route is the current day only.
+  const rows = await gw("/iserver/account/trades?days=7");
+  if (!Array.isArray(rows)) throw new Error("IBKR executions unreadable");
+  return rows
+    .map((r) => ({
+      id: String(r.execution_id || ""),
+      ref: r.order_ref || null,
+      conid: Number(r.conid),
+      symbol: String(r.symbol || "").toUpperCase(),
+      t: Number(r.trade_time_r) || 0,
+      side: String(r.side || "").toUpperCase().startsWith("B") ? "B" : "S",
+      qty: Math.abs(num(r.size)),
+      px: num(r.price),
+      fee: Math.abs(num(r.commission)),
+      // IBKR drops the commission off an execution after a day or so. A
+      // missing figure is not a free trade: the caller prices it instead.
+      feeKnown: r.commission !== undefined && r.commission !== null && String(r.commission).trim() !== "",
+    }))
+    .filter((f) => f.qty > 0 && f.px > 0 && f.t >= (sinceMs || 0) - 60000)
+    .sort((a, b) => a.t - b.t);
+}
+
+/**
+ * One trade's result from the fills that made it. Pure: fills in, figures out.
+ *
+ * It starts at the trade's own entry order and walks forward at average cost
+ * until the shares are gone. Shares bought by hand along the way belong to the
+ * same position — the broker keeps ONE average for a symbol, and the sale that
+ * ends it sells them all — so they are part of the result. A sale of more than
+ * is held counts only up to what is held.
+ *
+ * Returns null when the entry is not among the fills; `flat: false` when the
+ * fills do not yet account for every share (a read that is behind the tape).
+ */
+function settleWalk(pos, fills) {
+  const openSide = pos.dir > 0 ? "B" : "S";
+  const o = pos.orders || {};
+  let start = fills.findIndex((f) =>
+    (f.id && o.parentId && f.id === String(o.parentId)) || (f.ref && o.parent && f.ref === String(o.parent)));
+  if (start < 0) start = fills.findIndex((f) => f.side === openSide && f.t >= (pos.opened || 0) - 5000);
+  if (start < 0) return null;
+
+  const dir = pos.dir > 0 ? 1 : -1;
+  let held = 0, cost = 0, gross = 0, fees = 0, feesKnown = true;
+  let inQty = 0, outQty = 0, outVal = 0, endAt = 0, flat = false;
+  for (let i = start; i < fills.length; i++) {
+    const f = fills[i];
+    if (f.side === openSide) {
+      held += f.qty;
+      cost += f.qty * f.px;
+      inQty += f.qty;
+      fees += f.fee || 0;
+      if (!f.feeKnown) feesKnown = false;
+      continue;
+    }
+    const q = Math.min(f.qty, held);
+    if (!(q > 0)) continue;
+    const avg = cost / held;
+    gross += dir * (f.px - avg) * q;
+    cost -= avg * q;
+    held -= q;
+    outQty += q;
+    outVal += q * f.px;
+    fees += (f.fee || 0) * (q / f.qty);
+    if (!f.feeKnown) feesKnown = false;
+    endAt = f.t;
+    if (held < 0.5) { flat = true; break; }
+  }
+  if (!(outQty > 0)) return { flat: false };
+  return { flat, exit: outVal / outQty, gross, fees, feesKnown, inQty, outQty, endAt };
+}
+
+/** This position's result as its own broker reports it, or null. */
+async function autoBrokerResult(pos) {
+  const since = (pos.opened || Date.now()) - 60000;
+  if (posBroker(pos) === "etrade") return settleWalk(pos, await etrade.fills(pos.symbol, since));
+  return settleWalk(pos, (await ibkrFills(since)).filter((f) => f.conid === Number(pos.conid)));
+}
+
+/** Write a result read from the broker onto a position. */
+function applySettle(pos, res) {
+  // The broker's fee when it gave one. IBKR's goes missing after a day, and
+  // then the commission is worked out rather than left at nothing.
+  const fees = res.feesKnown ? res.fees : costs(res.outQty, pos.entry ?? pos.ref, res.exit, pos.dir, posBroker(pos));
+  pos.exit = round4(res.exit);
+  pos.last = pos.exit;
+  pos.fees = round2(fees);
+  pos.pnl = round2(res.gross - fees);
+  pos.settled = "broker";
+  pos.soldQty = Math.round(res.outQty);
+  // Shares that joined the position after the engine's own entry.
+  pos.addedQty = Math.max(0, Math.round(res.inQty - pos.qty));
+  if (res.endAt) pos.exitAt = res.endAt;
+}
+
+const signedUsd = (v) => `${v >= 0 ? "+" : "−"}$${Math.abs(v).toFixed(2)}`;
+
+/**
+ * Book a LIVE position out: ask the broker what it sold for first. `px` is
+ * only what stands in when the broker cannot be read.
+ */
+async function autoBookClose(pos, px, why) {
+  let res = null;
+  if (pos.kind === "live") {
+    res = await autoBrokerResult(pos).catch((e) => {
+      log("warn", `AUTO ${pos.symbol}: cannot read the ${deskName(posBroker(pos))} fills yet (${e.message}) — booking an estimate, to be corrected`);
+      return null;
+    });
+  }
+  autoClosePos(pos, px, why, res && res.flat ? res : null);
+}
+
+function autoClosePos(pos, px, why, res = null) {
   pos.why = why;
   pos.status = "closed";
   pos.closed = Date.now();
-  pos.last = pos.exit;
-  pos.pnl = round2(pos.dir * (pos.exit - (pos.entry ?? pos.ref)) * pos.qty - costs(pos.qty, pos.entry ?? pos.ref, pos.exit, pos.dir));
+  if (res) {
+    applySettle(pos, res);
+  } else {
+    pos.exit = round2(px);
+    pos.last = pos.exit;
+    pos.pnl = round2(pos.dir * (pos.exit - (pos.entry ?? pos.ref)) * pos.qty - costs(pos.qty, pos.entry ?? pos.ref, pos.exit, pos.dir, posBroker(pos)));
+    // A practice trade has no broker to ask, so its figure IS the result. A
+    // live one booked from a quote is an estimate until the fills are read.
+    pos.settled = pos.kind === "live" ? "estimate" : "paper";
+  }
   state.auto.closed.unshift(pos);
   state.auto.closed = state.auto.closed.slice(0, 200);
   setAutoPos(posBroker(pos), null);
   state.auto.warnedAt = 0;
-  log("trade", `AUTO ${pos.symbol} closed (${why}) @ ${pos.exit} → ${pos.pnl >= 0 ? "+" : "−"}$${Math.abs(pos.pnl).toFixed(2)}`);
-  notify.exited(pos);
+  const note = pos.settled === "broker"
+    ? ` — ${deskName(posBroker(pos))}'s own fill${pos.addedQty ? `, ${pos.addedQty} shares added by hand included` : ""}`
+    : pos.settled === "estimate" ? " — ESTIMATE from the last quote, the broker's fill is not read yet" : "";
+  log("trade", `AUTO ${pos.symbol} closed (${why}) @ ${pos.exit} → ${signedUsd(pos.pnl)}${note}`);
+  // An estimate is not sent out as a result. The notice waits for the real
+  // figure; autoReconcile() sends it, or the estimate — labelled — if the
+  // broker stays unreadable for three minutes.
+  if (pos.settled === "estimate") pos.notifyPending = Date.now();
+  else notify.exited(pos);
   save();
+}
+
+/**
+ * Put the broker's figure on every closed trade that is still an estimate.
+ *
+ * Runs beside the trading loop, never inside it: reading two order books must
+ * not hold up managing an open position. One read per desk covers every
+ * waiting trade. It also repairs the trades booked before this existed — they
+ * carry no `settled` mark, so they are asked about once like any other.
+ */
+let settleBusy = false;
+let settleAt = 0;
+const SETTLE_EVERY_MS = 20000;
+const IBKR_FILL_REACH_MS = 6.5 * 86400000; // /trades?days=7 goes no further back
+async function autoReconcile(force = false) {
+  if (settleBusy || (!force && Date.now() - settleAt < SETTLE_EVERY_MS)) return 0;
+  const waiting = state.auto.closed.filter((p) => p.kind === "live" && p.settled !== "broker" && !p.settleDone);
+  if (!waiting.length) return 0;
+  settleBusy = true;
+  settleAt = Date.now();
+  let fixed = 0;
+  try {
+    for (const desk of DESKS) {
+      const mine = waiting.filter((p) => posBroker(p) === desk);
+      if (!mine.length) continue;
+      const readable = desk === "etrade" ? !!etradeSeen.connected : !!gwStatus.authenticated;
+      let fills = null;
+      if (readable) {
+        const since = Math.min(...mine.map((p) => p.opened || p.closed || Date.now())) - 60000;
+        try {
+          fills = desk === "etrade" ? await etrade.fills(null, since) : await ibkrFills(since);
+        } catch (_) {
+          fills = null;
+        }
+        // An empty IBKR list is what a session flap looks like. It is not
+        // "nothing traded", and it does not use up a trade's attempts.
+        if (desk === "ibkr" && fills && !fills.length) fills = null;
+      }
+      for (const p of mine) {
+        if (fills) {
+          const own = desk === "etrade"
+            ? fills.filter((f) => f.symbol === String(p.symbol || "").toUpperCase())
+            : fills.filter((f) => f.conid === Number(p.conid));
+          const res = settleWalk(p, own);
+          p.settleTries = (p.settleTries || 0) + 1;
+          if (res && res.flat) {
+            const was = p.pnl;
+            applySettle(p, res);
+            fixed++;
+            if (Math.abs(was - p.pnl) >= 0.01) {
+              log("info", `AUTO ${p.symbol}: ${deskName(desk)}'s fills read — sold @ ${p.exit}, ${signedUsd(p.pnl)} (was booked ${signedUsd(was)} from a quote)`);
+            }
+            if (p.notifyPending) { p.notifyPending = 0; notify.exited(p); }
+            continue;
+          }
+          // Past the broker's reach, or asked many times with a readable book:
+          // the estimate is all there will ever be, and it stays marked as one.
+          const old = Date.now() - (p.closed || 0);
+          if ((desk === "ibkr" && old > IBKR_FILL_REACH_MS) || (p.settleTries >= 30 && old > 10 * 60000)) {
+            p.settleDone = true;
+            p.settled = "estimate";
+          }
+        }
+        if (p.notifyPending && Date.now() - p.notifyPending > 180000) {
+          p.notifyPending = 0;
+          p.settled = "estimate";
+          notify.exited(p);
+        }
+      }
+    }
+  } finally {
+    settleBusy = false;
+  }
+  save();
+  return fixed;
+}
+
+/**
+ * The price a live E*TRADE position is marked at: E*TRADE's own.
+ *
+ * It was IBKR's snapshot, the same feed the entry stopped trusting — delayed
+ * for this account, and silent outside regular hours. So the open P&L on the
+ * page lagged what E*TRADE itself showed, the profit stop was asked for at
+ * prices E*TRADE's bid had not reached (and refused), and a position that
+ * left the account was booked at a price nobody had traded at. IBKR's price
+ * still stands in whenever E*TRADE does not answer.
+ */
+async function autoMarkEtrade(pos) {
+  if (Date.now() - (pos.etMarkAt || 0) >= 4000) {
+    pos.etMarkAt = Date.now();
+    try {
+      const q = (await etrade.quotes([pos.symbol])).get(String(pos.symbol || "").toUpperCase());
+      if (q && q.last > 0) { pos.etLast = q.last; pos.etLastAt = Date.now(); }
+    } catch (_) {
+      // IBKR's price stands in. E*TRADE is asked again in half a minute, not in
+      // four seconds: a proxy that is hanging must not be waited on every pass.
+      pos.etMarkAt = Date.now() + 26000;
+    }
+  }
+  if (pos.etLast > 0 && Date.now() - (pos.etLastAt || 0) < 60000) pos.last = pos.etLast;
 }
 
 /**
@@ -2624,7 +2882,7 @@ async function autoCloseManual(why = "manual", desk, t = et()) {
     await cancelOrder(pos.orders.parentId || pos.orders.parent);
   }
 
-  if (sellQty < 1) { autoClosePos(pos, pos.last, why); return pos; }
+  if (sellQty < 1) { await autoBookClose(pos, pos.last, why); return pos; }
   if (sellQty < pos.qty) {
     log("warn", `AUTO ${pos.symbol}: only ${sellQty} of ${pos.qty} shares still held — closing that much`);
   }
@@ -2686,7 +2944,7 @@ async function autoCloseEtrade(pos, why, t = et()) {
       pos.trailArmed = false;
       if (o.status === "Filled") {
         // The profit stop beat us to it: already out, at its price.
-        autoClosePos(pos, o.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
+        await autoBookClose(pos, o.avgPrice || pos.trailStop || pos.last, `trail +$${(pos.trailLevelUsd || 0).toFixed(0)}`);
         return pos;
       }
     } else if (o.filledQty > 0 && pos.status === "pending") {
@@ -2704,7 +2962,7 @@ async function autoCloseEtrade(pos, why, t = et()) {
 
   const mine = Math.abs(acctQty) - Math.abs(pos.qtyBefore || 0);
   const sellQty = Math.min(pos.qty, Math.max(0, Math.round(mine)));
-  if (sellQty < 1) { autoClosePos(pos, pos.last, why); return pos; }
+  if (sellQty < 1) { await autoBookClose(pos, pos.last, why); return pos; }
   if (sellQty < pos.qty) {
     log("warn", `AUTO ${pos.symbol}: only ${sellQty} of ${pos.qty} shares still held at E*TRADE — closing that much`);
   }
@@ -2834,6 +3092,9 @@ function autoStatus(nowEt = et()) {
     wins,
     losses: closed.length - wins,
     realized: round2(closed.reduce((a, p) => a + p.pnl, 0)),
+    // How many of those results are the engine's estimate, not the broker's
+    // own fills — so a page can say so instead of printing them as fact.
+    estimated: closed.filter((p) => p.kind === "live" && p.settled !== "broker").length,
   };
 }
 
@@ -2857,6 +3118,9 @@ async function tick() {
     const marketWindow = !!session;
     if (Date.now() - lastGwCheck > (marketWindow ? 20000 : 120000)) { lastGwCheck = Date.now(); await checkGateway(); }
     if (Date.now() - lastEtCheck > (marketWindow ? 20000 : 120000)) { lastEtCheck = Date.now(); etradeSeen = await etrade.status(true); }
+    // Closed trades still booked from a quote: ask the brokers. Not awaited —
+    // an open position is never kept waiting on a bookkeeping read.
+    autoReconcile().catch((e) => log("error", `autoReconcile: ${e.message}`));
     // Say where each desk stands first — this pass may stop right here, and
     // "closed" is precisely when someone checks whether the thing is alive.
     autoSayState(t);
@@ -3250,5 +3514,8 @@ module.exports = {
   // deskSessionNow / deskOpensAt are the per-desk half of it — the two desks
   // keep different hours and every entry, stop and status line turns on that.
   sessionNow, nextSessionAt, autoSession, deskSessionNow, deskOpensAt, autoDeskSession,
+  // The books: what a closed trade made, read from the broker's own fills.
+  settleWalk, autoReconcile, costs,
   _setEtradeDesk: (d) => { etrade = d; },
+  _setEtradeSeen: (s) => { etradeSeen = s; },
 };

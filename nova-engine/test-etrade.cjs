@@ -33,7 +33,9 @@ Object.assign(process.env, {
 // ------------------------------------------------------------------ fake IBKR
 const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map(),
   summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0,
-  cancels: [], holdings: new Map() };
+  cancels: [], holdings: new Map(),
+  // IBKR's executions, as /iserver/account/trades sends them.
+  trades: [] };
 // A quote as IBKR's snapshot sends it. By default an operating company
 // ("Technology"), holding its high, on ten times its normal volume.
 function quote(conid, last, prevClose, o = {}) {
@@ -97,11 +99,13 @@ global.fetch = async (url, opts = {}) => {
       return json([{ order_id: String(9000 + ibkr.orders.length) }]);
     }
     if (p === "/iserver/account/orders") return json({ orders: [] });
+    if (p === "/iserver/account/trades") return json(ibkr.trades);
     const hold = p.match(/^\/portfolio\/U1\/position\/(\d+)$/);
     if (hold) {
       const conid = Number(hold[1]);
-      const q = ibkr.holdings.get(conid);
-      return json(q ? [{ conid, position: q }] : []);
+      // A symbol sold out still has its row for a while, at zero — which is
+      // how a position closed at the broker is told from one never read.
+      return json(ibkr.holdings.has(conid) ? [{ conid, position: ibkr.holdings.get(conid) }] : []);
     }
     if (p === "/portfolio/accounts") { ibkr.portfolioPrimed++; return json([{ id: "U1", accountId: "U1" }]); }
     if (/^\/portfolio\/U1\/summary$/.test(p)) {
@@ -128,6 +132,7 @@ global.fetch = async (url, opts = {}) => {
       const want = (u.searchParams.get("symbols") || "")
         .split(",").map((s) => decodeURIComponent(s.trim()).toUpperCase()).filter(Boolean);
       et.quoteCalls.push(want.join(","));
+      if (et.quoteFail) return json({ error: "quote service unavailable" }, 500);
       const out = [];
       for (const s of want) {
         const own = et.quotes.get(s);
@@ -153,6 +158,9 @@ global.fetch = async (url, opts = {}) => {
       // a requested cancel lands on the next read, unless told to hang
       for (const o of et.orders) if (o.status === "CANCEL_REQUESTED" && !et.stickyCancel) o.status = "CANCELLED";
       const sym = u.searchParams.get("symbol");
+      // The dated list is the one a closed trade is booked from; a test can
+      // take it away while the plain one — the open order book — still answers.
+      if (et.failDated && u.searchParams.get("fromDate")) return json({ error: "order history unavailable" }, 500);
       return json(et.orders.filter((o) => !sym || o.symbol === sym).slice().reverse());
     }
     if (p === "/api/accounts/KEY1/orders/submit") {
@@ -201,7 +209,7 @@ const pos = () => posAt("ibkr") || posAt("etrade");
 // than read off the wall. Without it these tests would pass or fail by the
 // hour they happened to be run at. 10:00 ET unless a test says otherwise.
 async function manage(t = T(600)) {
-  if (pos()) pos().etCheckAt = 0;
+  for (const d of ["ibkr", "etrade"]) if (posAt(d)) { posAt(d).etCheckAt = 0; posAt(d).etMarkAt = 0; }
   await E.autoManage(t);
 }
 // AUTO caches the scanner's universe for five minutes, so every symbol the
@@ -1498,6 +1506,347 @@ async function test(name, fn) {
     assert.ok(posAt("ibkr"), `regular hours must still trade: ${etNote("ibkr") && etNote("ibkr").text}`);
     assert.strictEqual(posAt("ibkr").symbol, "FFF");
   });
+
+  // ===================================================================
+  // THE BOOKS. What a closed trade made is what the broker's own fills say
+  // it made — not the last quote the engine happened to be holding.
+  // ===================================================================
+  const N = require("./engine-notify.cjs");
+  const realExited = N.exited;
+  const notes = [];
+  N.exited = (p) => notes.push({ symbol: p.symbol, pnl: p.pnl, settled: p.settled });
+  const r2 = (v) => Math.round(v * 100) / 100;
+  // An order as E*TRADE lists it once it has traded.
+  const etFill = (symbol, action, qty, px, fees = 0, ordered = qty) => {
+    const o = { orderId: String(et.nextId++), status: "EXECUTED", symbol, action, priceType: "LIMIT",
+      quantity: ordered, filledQuantity: qty, avgExecutionPrice: px, estimatedFees: fees, estimatedCommission: 0,
+      placedTime: Date.now(), executedTime: Date.now() };
+    et.orders.push(o);
+    return o;
+  };
+  // One E*TRADE trade, entered by the engine and filled.
+  async function etOpen(symbol, conid, px) {
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade", autoMinMovePct: 2, autoSymbolCooldownMin: 0 });
+    E.state.config.autoEnabled = true;
+    E._setEtradeSeen({ state: "CONNECTED", connected: true });
+    et.quotes.clear();
+    et.cash = 30000;
+    fresh(symbol, conid, px, +(px * 0.95).toFixed(2));
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === symbol, `${symbol} was opened at E*TRADE`);
+    fill(p.orders.parentId, px);
+    et.positions = [{ symbol, quantity: p.qty }];
+    await manage();
+    assert.strictEqual(p.status, "open");
+    return p;
+  }
+  // The account is flat in it: seen twice, the way the engine insists.
+  async function etGone(p) {
+    et.positions = [];
+    await manage();
+    p.filledAt -= 120000;
+    p.flatSeenAt -= 31000;
+    await manage();
+    assert.strictEqual(posAt("etrade"), null, "the slot is free");
+    return E.state.auto.closed[0];
+  }
+  et.orders.length = 0;
+  et.positions = [];
+  ibkr.holdings.clear();
+  E.state.auto.closed = [];
+  E.state.auto.positions.ibkr = null;
+  E.state.auto.positions.etrade = null;
+
+  await test("sold by hand at E*TRADE: booked at the price it SOLD at, not at the engine's quote", async () => {
+    notes.length = 0;
+    const p = await etOpen("AAA", 1001, 100);          // 270 shares at 100
+    quote(1001, 98, 95);                               // the engine's price: two dollars under water
+    await manage();
+    assert.ok(p.pnl < -500, "by its own quote the trade is losing");
+    etFill("AAA", "SELL", 270, 100.4, 0.56);           // by hand, at E*TRADE: sold ABOVE the entry
+    const c = await etGone(p);
+    assert.strictEqual(c.why, "closed at broker");
+    assert.strictEqual(c.settled, "broker");
+    assert.strictEqual(c.exit, 100.4, "the sale price, not the 98 quote");
+    assert.strictEqual(c.fees, 0.56, "E*TRADE's own fee, and no commission");
+    assert.strictEqual(c.pnl, r2(270 * 0.4 - 0.56), "a profit, as the account was paid");
+    assert.deepStrictEqual(notes, [{ symbol: "AAA", pnl: 107.44, settled: "broker" }], "and that is the figure sent out");
+    assert.strictEqual(E.autoStatus().realized, 107.44);
+    assert.strictEqual(E.autoStatus().wins, 1);
+    assert.strictEqual(E.autoStatus().estimated, 0);
+  });
+
+  await test("a sale in two pieces is booked at what both pieces fetched", async () => {
+    const p = await etOpen("BBB", 1002, 50);           // 540 shares at 50
+    etFill("BBB", "SELL", 140, 50.2, 0.14);
+    et.positions = [{ symbol: "BBB", quantity: 400 }];
+    await manage();
+    assert.ok(posAt("etrade"), "400 still held: not closed");
+    etFill("BBB", "SELL", 400, 50.3, 0.41);
+    const c = await etGone(p);
+    assert.strictEqual(c.exit, Math.round(((140 * 50.2 + 400 * 50.3) / 540) * 10000) / 10000);
+    assert.strictEqual(c.pnl, r2(140 * 0.2 + 400 * 0.3 - 0.55));
+    assert.strictEqual(c.soldQty, 540);
+  });
+
+  await test("an order that ended short pays the fee on what traded, not on what was asked", async () => {
+    const p = await etOpen("CCC", 1003, 20);           // 1350 shares at 20
+    // 2,700 offered, 1,350 sold, the rest cancelled: E*TRADE still quotes the
+    // fee for all 2,700.
+    Object.assign(etFill("CCC", "SELL", 1350, 20.1, 1.12, 2700), { status: "CANCELLED" });
+    const c = await etGone(p);
+    assert.strictEqual(c.fees, 0.56);
+    assert.strictEqual(c.pnl, r2(1350 * 0.1 - 0.56));
+  });
+
+  await test("shares added by hand are part of the position: the result is the whole of it", async () => {
+    notes.length = 0;
+    const p = await etOpen("DDD", 1004, 50);           // the engine's own 540 at 50
+    etFill("DDD", "BUY", 460, 49);                     // 460 more by hand: E*TRADE holds 1,000 at one average
+    et.positions = [{ symbol: "DDD", quantity: 1000 }];
+    await manage();
+    etFill("DDD", "SELL", 1000, 49.8, 1.03);           // and sells them in one order
+    const c = await etGone(p);
+    // 540 @ 50 + 460 @ 49 cost 49,540; sold for 49,800
+    assert.strictEqual(c.pnl, r2(49800 - 49540 - 1.03));
+    assert.strictEqual(c.addedQty, 460);
+    assert.strictEqual(c.qty, 540, "the engine's own entry is still on the record as it was");
+    assert.strictEqual(c.exit, 49.8);
+    assert.strictEqual(notes[0].pnl, 258.97);
+  });
+
+  await test("fills not readable at the close: an ESTIMATE, and no result is sent out", async () => {
+    notes.length = 0;
+    E.state.auto.closed = [];
+    const p = await etOpen("EEE", 1005, 10);           // 2700 shares at 10
+    quote(1005, 9.9, 9.5);
+    await manage();
+    et.failDated = true;                               // sold by hand, but the history cannot be read
+    const sale = etFill("EEE", "SELL", 2700, 10.05, 0.56);
+    const c = await etGone(p);
+    assert.strictEqual(c.settled, "estimate");
+    assert.strictEqual(c.exit, 9.9, "all the engine has is its last quote");
+    assert.ok(c.pnl < 0);
+    assert.strictEqual(notes.length, 0, "a quote is not sent out as a result");
+    assert.strictEqual(E.autoStatus().estimated, 1, "and the page is told it is an estimate");
+    assert.ok(logs.some((l) => /EEE closed .* ESTIMATE/.test(l)));
+
+    // still unreadable a moment later: nothing changes, nothing is sent
+    assert.strictEqual(await E.autoReconcile(true), 0);
+    assert.strictEqual(notes.length, 0);
+
+    // E*TRADE answers: the estimate is replaced and only now does the notice go
+    et.failDated = false;
+    assert.strictEqual(await E.autoReconcile(true), 1);
+    assert.strictEqual(c.settled, "broker");
+    assert.strictEqual(c.exit, 10.05);
+    assert.strictEqual(c.pnl, r2(2700 * 0.05 - 0.56));
+    assert.deepStrictEqual(notes, [{ symbol: "EEE", pnl: 134.44, settled: "broker" }]);
+    assert.strictEqual(E.autoStatus().estimated, 0);
+    assert.strictEqual(E.autoStatus().realized, 134.44);
+    assert.ok(sale);
+    // and it is not asked about again
+    assert.strictEqual(await E.autoReconcile(true), 0);
+  });
+
+  await test("a broker that stays unreadable: the estimate goes out after three minutes, marked as one", async () => {
+    notes.length = 0;
+    E.state.auto.closed = [];
+    const p = await etOpen("FFF", 1006, 30);
+    et.failDated = true;
+    const c = await etGone(p);
+    assert.strictEqual(notes.length, 0);
+    c.notifyPending -= 181000;
+    await E.autoReconcile(true);
+    assert.deepStrictEqual(notes.map((n) => [n.symbol, n.settled]), [["FFF", "estimate"]]);
+    await E.autoReconcile(true);
+    assert.strictEqual(notes.length, 1, "sent once");
+    et.failDated = false;
+  });
+
+  await test("trades booked before the books existed are put right from E*TRADE's history", async () => {
+    notes.length = 0;
+    const buy = etFill("GGG", "BUY", 1000, 6.65);
+    const sell = etFill("GGG", "SELL", 1000, 6.67, 0.14);
+    buy.placedTime = buy.executedTime = Date.now() - 3 * 86400000;
+    sell.placedTime = sell.executedTime = Date.now() - 2 * 86400000;
+    // exactly what the old engine left behind: a loss, booked from a stale quote
+    E.state.auto.closed = [{
+      id: "auto-old-GGG", kind: "live", broker: "etrade", symbol: "GGG", conid: 1007, dir: 1, qty: 1000,
+      entry: 6.65, ref: 6.65, status: "closed", opened: buy.placedTime - 500, closed: sell.executedTime + 40000,
+      exit: 6.53, why: "closed at broker", pnl: -130.31, last: 6.53, orders: { parent: buy.orderId, parentId: buy.orderId },
+    }];
+    assert.strictEqual(E.autoStatus().realized, -130.31);
+    assert.strictEqual(await E.autoReconcile(true), 1);
+    const c = E.state.auto.closed[0];
+    assert.strictEqual(c.exit, 6.67);
+    assert.strictEqual(c.pnl, r2(1000 * 0.02 - 0.14));
+    assert.strictEqual(E.autoStatus().realized, 19.86);
+    assert.strictEqual(E.autoStatus().wins, 1);
+    assert.strictEqual(notes.length, 0, "an old trade is corrected quietly, not announced again");
+    assert.ok(logs.some((l) => /GGG: E\*TRADE's fills read .*was booked −\$130\.31 from a quote/.test(l)));
+  });
+
+  await test("the same name traded twice in a day: each trade is its own", async () => {
+    const t0 = Date.now() - 86400000;
+    const mk = (action, qty, px, fees, dt) => Object.assign(etFill("HHH", action, qty, px, fees), { placedTime: t0 + dt, executedTime: t0 + dt });
+    const b1 = mk("BUY", 500, 6.0, 0, 0);
+    mk("SELL", 500, 6.1, 0.06, 60000);
+    const b2 = mk("BUY", 400, 6.2, 0, 120000);
+    mk("BUY", 100, 6.1, 0, 180000);                    // by hand, into the second trade
+    mk("SELL", 500, 6.3, 0.07, 240000);
+    const old = (id, b, qty, entry, dt) => ({ id, kind: "live", broker: "etrade", symbol: "HHH", conid: 1008, dir: 1, qty,
+      entry, ref: entry, status: "closed", opened: t0 + dt - 500, closed: t0 + dt + 100000, exit: entry, why: "closed at broker",
+      pnl: 0, last: entry, orders: { parent: b.orderId, parentId: b.orderId } });
+    E.state.auto.closed = [old("auto-2", b2, 400, 6.2, 120000), old("auto-1", b1, 500, 6.0, 0)];
+    assert.strictEqual(await E.autoReconcile(true), 2);
+    const [second, first] = E.state.auto.closed;
+    assert.strictEqual(first.pnl, r2(500 * 0.1 - 0.06), "the first stops at its own sale");
+    assert.strictEqual(second.pnl, r2(500 * 6.3 - (400 * 6.2 + 100 * 6.1) - 0.07), "the second starts at its own entry");
+    assert.strictEqual(second.addedQty, 100);
+  });
+
+  await test("closed at IBKR: booked from IBKR's executions, with IBKR's commission", async () => {
+    notes.length = 0;
+    E.state.auto.closed = [];
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false, autoBroker: "ibkr", autoMinMovePct: 2 });
+    E.state.config.autoEnabled = true;
+    fresh("III", 1009, 25, 23.5);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));            // 180 shares at 25
+    ibkr.trades = [
+      { execution_id: "x1", conid: 1009, symbol: "III", side: "B", size: 180, price: "25.00", commission: "1.00", order_ref: p.orders.parent, trade_time_r: Date.now() },
+      { execution_id: "x2", conid: 1009, symbol: "III", side: "S", size: 100, price: "25.60", commission: "1.00", order_ref: "by-hand", trade_time_r: Date.now() + 1 },
+      { execution_id: "x3", conid: 1009, symbol: "III", side: "S", size: 80, price: "25.50", commission: "0.45", order_ref: "by-hand", trade_time_r: Date.now() + 2 },
+      // another stock's trade in the same list is no part of this one
+      { execution_id: "x4", conid: 1010, symbol: "JJJ", side: "S", size: 50, price: "9.00", commission: "1.00", order_ref: "other", trade_time_r: Date.now() + 3 },
+    ];
+    quote(1009, 24, 23.5);                             // the engine's own price says a loss
+    ibkr.holdings.set(1009, 0);                        // sold out at the broker
+    await manage();
+    assert.strictEqual(posAt("ibkr"), null);
+    const c = E.state.auto.closed[0];
+    assert.strictEqual(c.settled, "broker");
+    assert.strictEqual(c.exit, Math.round((4600 / 180) * 10000) / 10000);
+    assert.strictEqual(c.fees, 2.45);
+    assert.strictEqual(c.pnl, r2(4600 - 4500 - 2.45));
+    assert.deepStrictEqual(notes, [{ symbol: "III", pnl: 97.55, settled: "broker" }]);
+  });
+
+  await test("IBKR dropped the commission off its executions: it is worked out, not left at nothing", async () => {
+    E.state.auto.closed = [];
+    fresh("KKK", 1011, 25, 23.5);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    ibkr.trades = [
+      { execution_id: "y1", conid: 1011, symbol: "KKK", side: "B", size: 180, price: "25.00", order_ref: p.orders.parent, trade_time_r: Date.now() },
+      { execution_id: "y2", conid: 1011, symbol: "KKK", side: "S", size: 180, price: "25.50", order_ref: "by-hand", trade_time_r: Date.now() + 1 },
+    ];
+    ibkr.holdings.set(1011, 0);
+    await manage();
+    const c = E.state.auto.closed[0];
+    const fee = E.costs(180, 25, 25.5, 1, "ibkr");
+    assert.ok(fee > 2, "a commission each way");
+    assert.strictEqual(c.fees, r2(fee));
+    assert.strictEqual(c.pnl, r2(90 - fee));
+  });
+
+  await test("an empty IBKR execution list is a flap, not a verdict", async () => {
+    notes.length = 0;
+    E.state.auto.closed = [];
+    fresh("LLL", 1012, 25, 23.5);
+    await E.autoDecide(T(600));
+    const p = fillIbkrEntry(posAt("ibkr"));
+    ibkr.trades = [];                                  // the gateway answers, with nothing
+    quote(1012, 25.4, 23.5);
+    ibkr.holdings.set(1012, 0);
+    await manage();
+    const c = E.state.auto.closed[0];
+    assert.strictEqual(c.settled, "estimate");
+    for (let i = 0; i < 40; i++) await E.autoReconcile(true);
+    assert.ok(!c.settleDone, "forty empty answers do not close the question");
+    assert.strictEqual(notes.length, 0);
+    ibkr.trades = [
+      { execution_id: "z1", conid: 1012, symbol: "LLL", side: "B", size: 180, price: "25.00", commission: "1.00", order_ref: p.orders.parent, trade_time_r: Date.now() },
+      { execution_id: "z2", conid: 1012, symbol: "LLL", side: "S", size: 180, price: "25.70", commission: "1.10", order_ref: "by-hand", trade_time_r: Date.now() + 1 },
+    ];
+    assert.strictEqual(await E.autoReconcile(true), 1);
+    assert.strictEqual(c.pnl, r2(180 * 0.7 - 2.1));
+    assert.strictEqual(notes.length, 1);
+    ibkr.trades = [];
+  });
+
+  await test("an IBKR trade older than IBKR's history stays an estimate, and says so", async () => {
+    E.state.auto.closed = [{
+      id: "auto-old-MMM", kind: "live", broker: "ibkr", symbol: "MMM", conid: 3001, dir: 1, qty: 100,
+      entry: 40, ref: 40, status: "closed", opened: Date.now() - 9 * 86400000, closed: Date.now() - 8 * 86400000,
+      exit: 40.5, why: "closed at broker", pnl: 48, last: 40.5, orders: { parent: "auto-old-MMM-1" },
+    }];
+    ibkr.trades = [{ execution_id: "w1", conid: 9999, symbol: "ZZZ", side: "B", size: 1, price: "1.00", commission: "1.00", order_ref: "x", trade_time_r: Date.now() }];
+    assert.strictEqual(await E.autoReconcile(true), 0);
+    const c = E.state.auto.closed[0];
+    assert.strictEqual(c.settled, "estimate");
+    assert.strictEqual(c.settleDone, true);
+    assert.strictEqual(c.pnl, 48, "the figure is left alone");
+    assert.strictEqual(E.autoStatus().estimated, 1);
+    assert.strictEqual(await E.autoReconcile(true), 0, "and it is not asked about again");
+    ibkr.trades = [];
+  });
+
+  await test("an open E*TRADE trade is priced at E*TRADE, with E*TRADE's costs", async () => {
+    E.state.auto.closed = [];
+    const p = await etOpen("EEE", 1005, 10);           // 2700 shares at 10
+    quote(1005, 9.9, 9.5);                             // IBKR's feed: behind, and down
+    et.quotes.set("EEE", { last: 10.02, bid: 10.01, ask: 10.03, prevClose: 9.5 });
+    await manage();
+    assert.strictEqual(p.last, 10.02, "E*TRADE's own price");
+    // no commission at E*TRADE: only the fee on the sale
+    assert.strictEqual(p.pnl, r2(2700 * 0.02 - 0.0000206 * 2700 * 10.02));
+    assert.ok(p.pnl > 53 && p.pnl < 54, `+$54 less cents, not less a commission: ${p.pnl}`);
+
+    // E*TRADE's quotes stop: its last price holds for a minute, then IBKR's stands in
+    et.quoteFail = true;
+    await manage();
+    assert.strictEqual(p.last, 10.02);
+    p.etLastAt -= 61000;
+    await manage();
+    assert.strictEqual(p.last, 9.9);
+    et.quoteFail = false;
+    et.quotes.clear();
+
+    // tidy: sold by hand
+    etFill("EEE", "SELL", 2700, 10.02, 0.56);
+    await etGone(p);
+  });
+
+  await test("the cost of a round trip is the desk's own", async () => {
+    const ib = E.costs(5000, 6.65, 6.67, 1, "ibkr");
+    const etc = E.costs(5000, 6.65, 6.67, 1, "etrade");
+    assert.ok(ib > 50, `IBKR: a commission a share, each way (${ib.toFixed(2)})`);
+    assert.ok(etc > 0.6 && etc < 0.8, `E*TRADE: the fee on the sale only (${etc.toFixed(2)})`);
+    assert.strictEqual(E.costs(5000, 6.65, 6.67, 1), ib, "no desk named means IBKR, as it always did");
+  });
+
+  await test("the walk itself: no entry, a short read, an oversale", async () => {
+    const pos = { dir: 1, qty: 100, opened: 1000000, orders: { parentId: "7" } };
+    const f = (id, side, qty, px, t, fee = 0) => ({ id, side, qty, px, t, fee, feeKnown: true });
+    assert.strictEqual(E.settleWalk(pos, [f("9", "S", 100, 5, 2000000)]), null, "no entry among the fills: nothing is concluded");
+    const short = E.settleWalk(pos, [f("7", "B", 100, 5, 1000100), f("8", "S", 40, 5.5, 1000200)]);
+    assert.strictEqual(short.flat, false, "60 shares unaccounted for: not a result yet");
+    // 150 sold where 100 were held: only the 100 are this trade's
+    const over = E.settleWalk(pos, [f("7", "B", 100, 5, 1000100), f("8", "S", 150, 6, 1000200, 0.3)]);
+    assert.strictEqual(over.flat, true);
+    assert.strictEqual(over.outQty, 100);
+    assert.strictEqual(Math.round(over.gross * 100) / 100, 100);
+    assert.strictEqual(Math.round(over.fees * 100) / 100, 0.2, "and two thirds of that order's fee");
+    // without an order id, the first buy at or after the trade was opened
+    const byTime = E.settleWalk({ dir: 1, qty: 100, opened: 1000000, orders: {} },
+      [f("1", "B", 100, 4, 500000), f("2", "S", 100, 4.5, 600000), f("3", "B", 100, 5, 1000100), f("4", "S", 100, 5.2, 1000200)]);
+    assert.strictEqual(Math.round(byTime.gross * 100) / 100, 20, "an earlier round trip in the same name is not this trade");
+  });
+
+  N.exited = realExited;
 
   quiet.log(`\n${passed} passed`);
   try { fs.rmSync(DATA, { recursive: true, force: true }); } catch (_) {}

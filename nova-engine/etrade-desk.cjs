@@ -56,6 +56,26 @@ const n = (v) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// MMDDYYYY in New York — the day E*TRADE files an order under.
+const NY_DAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+function mmddyyyy(ms) {
+  const p = {};
+  for (const x of NY_DAY.formatToParts(new Date(ms))) p[x.type] = x.value;
+  return `${p.month}${p.day}${p.year}`;
+}
+
+// What E*TRADE charged for the part of an order that traded. It charges no
+// commission on US stocks; estimatedFees carries the sell-side regulatory
+// charge. That figure is worked out on the quantity ORDERED and does not come
+// down when the order ends short, so it is shared out by what filled — the
+// same rule the web's profit pages use, so the two agree to the cent.
+function feeFor(o) {
+  const fees = n(o.estimatedFees) + n(o.estimatedCommission);
+  if (!(fees > 0)) return 0;
+  const ordered = n(o.quantity);
+  return ordered > 0 ? fees * Math.min(1, Math.max(0, n(o.filledQuantity) / ordered)) : fees;
+}
+
 function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = readToken, pollMs = 1000 } = {}) {
   async function call(method, p, body, timeoutMs = 15000) {
     const t = token();
@@ -193,7 +213,47 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
       stopPrice: n(o.stopPrice),
       limitPrice: n(o.limitPrice),
       placedTime: n(o.placedTime),
+      executedTime: n(o.executedTime),
+      fee: feeFor(o),
     }));
+  }
+
+  /**
+   * What actually traded since `sinceMs`, oldest first: one row per order that
+   * filled at all, at the price E*TRADE filled it and with the fee it charged.
+   * `symbol` null means every symbol.
+   *
+   * This is what a closed trade is booked from. The engine's own last price is
+   * a quote, and a quote is not a sale: a position sold by hand above its entry
+   * was written down at a stale quote below it, and a profit went out as a loss.
+   *
+   * The DATED list, not the plain one: without a date range E*TRADE answers
+   * with recent orders only, and a position held over a weekend would lose its
+   * own entry.
+   */
+  async function fills(symbol, sinceMs) {
+    const from = mmddyyyy((sinceMs || Date.now()) - 86400000);
+    const to = mmddyyyy(Date.now() + 86400000);
+    const q = `?count=${symbol ? 200 : 2500}&fromDate=${from}&toDate=${to}` +
+      (symbol ? `&symbol=${encodeURIComponent(symbol)}` : "");
+    const rows = await call("GET", `/api/accounts/${await key()}/orders${q}`, null, 30000);
+    if (!Array.isArray(rows)) throw new Error("E*TRADE order book unreadable");
+    const want = symbol ? String(symbol).toUpperCase() : null;
+    return rows
+      .filter((o) => n(o.filledQuantity) > 0 && n(o.avgExecutionPrice) > 0)
+      .filter((o) => !o.securityType || o.securityType === "EQ")
+      .filter((o) => !want || String(o.symbol || "").toUpperCase() === want)
+      .map((o) => ({
+        id: String(o.orderId),
+        symbol: String(o.symbol || "").toUpperCase(),
+        t: n(o.executedTime) || n(o.placedTime),
+        side: /^BUY/i.test(String(o.action || "")) ? "B" : "S",
+        qty: n(o.filledQuantity),
+        px: n(o.avgExecutionPrice),
+        fee: feeFor(o),
+        feeKnown: true,
+      }))
+      .sort((a, b) => a.t - b.t || Number(a.id) - Number(b.id));
   }
 
   /**
@@ -243,7 +303,7 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
     );
   }
 
-  return { status, balance, quotes, positionQty, orders, submit, cancel, waitFinal, findRecent, hasToken: () => !!token() };
+  return { status, balance, quotes, positionQty, orders, fills, submit, cancel, waitFinal, findRecent, hasToken: () => !!token() };
 }
 
-module.exports = { createDesk, normStatus, TOKEN_FILE };
+module.exports = { createDesk, normStatus, feeFor, TOKEN_FILE };

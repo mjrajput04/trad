@@ -29,6 +29,13 @@ export const Route = createFileRoute("/_app/engine")({
 const time = (t: number | null | undefined) =>
   t ? new Date(t).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
 
+const dayTime = (t: number | null | undefined) =>
+  t ? new Date(t).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "—";
+
+/** A share price: to the cent, or to four places when the broker filled between cents. */
+const px = (n: number | null | undefined) =>
+  (n ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+
 /** A running clock. The status refetches every 2s; elapsed time ticks on its own. */
 function useNow(ms = 1000) {
   const [now, setNow] = useState(() => Date.now());
@@ -832,6 +839,45 @@ function AutoTrader({ auto, now }: { auto: AutoStatus; now: number }) {
           <span className={auto.realized >= 0 ? "text-bull" : "text-bear"}>
             {" "}{auto.realized >= 0 ? "+" : "−"}${fmtMoney(Math.abs(auto.realized))}
           </span>
+          {" "}after costs
+          {(auto.estimated ?? 0) > 0 && (
+            <span>
+              {" "}· {auto.estimated} of them {auto.estimated === 1 ? "is an estimate" : "are estimates"} (≈):
+              the broker's own fills could not be read for {auto.estimated === 1 ? "it" : "them"}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* The last trades, each at the price the broker actually sold it at.
+          A trade used to be written down at the engine's last quote, and a
+          sale made above the entry could read as a loss. The figure is the
+          broker's now — and where it is not, it carries "≈" and says so. */}
+      {auto.closed.length > 0 && (
+        <div className="rounded-xl hairline px-3 py-1">
+          {auto.closed.slice(0, 10).map((p) => {
+            const est = p.kind === "live" && p.settled !== "broker";
+            return (
+              <div key={`${p.id}-${p.closed}`} className="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1 text-[11px]">
+                <span className="font-semibold">{p.symbol}</span>
+                <BrokerBadge broker={p.broker === "etrade" ? "etrade" : "ibkr"} />
+                <span className="num text-muted-foreground">
+                  {p.qty}{p.addedQty ? ` + ${p.addedQty} by hand` : ""} sh · ${px(p.entry ?? p.ref)} → ${px(p.exit ?? p.last)}
+                </span>
+                <span className="text-muted-foreground">
+                  {dayTime(p.exitAt ?? p.closed)} ET{p.kind === "paper" ? " · PAPER" : ""}
+                </span>
+                <span
+                  className={cn("ml-auto num font-semibold", p.pnl >= 0 ? "text-bull" : "text-bear")}
+                  title={est
+                    ? "An estimate from the last quote the engine saw. The broker's own fill could not be read."
+                    : p.kind === "paper" ? "A practice trade: no order was sent." : "From the broker's own fills, after its fees."}
+                >
+                  {est ? "≈ " : ""}{p.pnl >= 0 ? "+" : "−"}${fmtMoney(Math.abs(p.pnl))}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
 

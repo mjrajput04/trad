@@ -78,6 +78,19 @@ const pool = Pool && PGHOST
 
 const money = (n) => `$${Math.abs(Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const signed = (n) => `${Number(n) >= 0 ? "+" : "−"}${money(n)}`;
+// A share price, to the cent when that is all there is and to four places
+// when the broker filled between cents.
+const price = (n) => `$${(Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`;
+
+// How long a trade was held, in the unit it was actually held for. It used to
+// be days rounded up to one, so a trade of twenty minutes read "held 1d".
+function heldFor(p) {
+  if (!p.opened) return "—";
+  const mins = Math.max(1, Math.round(((p.exitAt || p.closed || Date.now()) - p.opened) / 60000));
+  if (mins < 60) return `${mins}m`;
+  if (mins < 48 * 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  return `${Math.round(mins / 1440)}d`;
+}
 
 // The control account's phones. Looked up every time rather than cached: a
 // reinstall issues a new token, and a trade notice is exactly the one you do
@@ -165,23 +178,39 @@ function entered(p) {
   fire(title, body, html, { type: "fill", route: `/stock/${p.symbol}`, symbol: p.symbol });
 }
 
-/** A position was closed — at target, or by hand. */
+/**
+ * A position was closed — by the profit stop, by hand, or at the broker.
+ *
+ * The figure is the broker's: what its own fills paid, after its own fees.
+ * When those could not be read the engine has only its last quote to go on,
+ * and the notice says ESTIMATE in the title, where it cannot be missed — a
+ * quote dressed as a result is how a profitable sale once went out as a loss.
+ */
 function exited(p) {
   const win = p.pnl >= 0;
-  const held = p.opened ? `${Math.max(1, Math.round((Date.now() - p.opened) / 86400000))}d` : "—";
-  const title = `${p.kind === "live" ? "" : "[PAPER] "}${p.symbol} closed ${signed(p.pnl)}`;
-  const body = `${p.why} @ ${money(p.exit)} · held ${held} · scanning for the next trade`;
+  const est = p.kind === "live" && p.settled !== "broker";
+  const at = p.broker === "etrade" ? "E*TRADE" : "IBKR";
+  const held = heldFor(p);
+  const title = `${p.kind === "live" ? "" : "[PAPER] "}${p.symbol} closed ${signed(p.pnl)}${est ? " (ESTIMATE)" : ""}`;
+  const body = est
+    ? `${p.why} · ${at}'s fill is not read yet — this is the last quote, ${price(p.exit)}. The Engine page corrects it.`
+    : `${p.why} @ ${price(p.exit)} · held ${held} · ${at}'s own fill, after fees`;
   const html = shell(
-    `${win ? "✅" : "🔴"} Auto-trade closed — ${p.symbol} ${signed(p.pnl)}`,
+    `${win ? "✅" : "🔴"} Auto-trade closed — ${p.symbol} ${signed(p.pnl)}${est ? " (estimate)" : ""}`,
     [
-      ["Shares", p.qty],
-      ["Entry", money(p.entry)],
-      ["Exit", money(p.exit)],
+      ["Shares", p.addedQty ? `${p.qty} + ${p.addedQty} added by hand` : p.qty],
+      ["Entry", price(p.entry)],
+      [est ? "Exit (last quote)" : "Exit (sold at)", price(p.exit)],
+      ...(est ? [] : [["Fees", money(p.fees)]]),
       ["Reason", p.why],
       ["Held", held],
       ["P&L (net)", signed(p.pnl), win ? "#0a7d38" : "#b3232c"],
+      ...(est ? [["Figure", `ESTIMATE — ${at}'s fill could not be read`, "#b3232c"]] : []),
     ],
-    "The engine is flat again and will take the next qualifying setup. NOVA Auto-Trader · https://nassphx.com/engine"
+    (est
+      ? `This figure is worked out from the last quote the engine saw, not from the sale. It is corrected on the Engine page as soon as ${at} can be read. `
+      : `Booked from ${at}'s own fills, after its fees.${p.addedQty ? " Shares added by hand are included: the broker keeps one average for the position." : ""} `) +
+      "NOVA Auto-Trader · https://nassphx.com/engine"
   );
   fire(title, body, html, { type: "fill", route: `/stock/${p.symbol}`, symbol: p.symbol });
 }
