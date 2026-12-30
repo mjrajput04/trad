@@ -155,25 +155,34 @@ function shell(title, rows, footer) {
     </div>`;
 }
 
+// What gets an auto trade out. There is no price target and has not been for
+// some time: nothing rests at the broker until the trade is up by the floor,
+// then a stop goes in there and follows the price up. The notices went on
+// printing the target it no longer had, as "$0.00".
+const stopRule = (rule) =>
+  rule.minProfitUsd > 0
+    ? `goes in once the trade is up ${signed(rule.minProfitUsd)}, then follows the price up`
+    : "goes in once the trade is in profit, then follows the price up";
+
 // ---- the three events -----------------------------------------------------
 
 /** A position was opened. */
-function entered(p) {
+function entered(p, rule = {}) {
   const dirWord = p.dir > 0 ? "BUY" : "SHORT";
   const title = `${p.kind === "live" ? "" : "[PAPER] "}${dirWord} ${p.qty} ${p.symbol} @ ${money(p.ref)}`;
-  const body = `Target ${money(p.target)} (${signed(p.targetUsd)}) · no stop loss set`;
+  const body = `No stop loss. A profit stop ${stopRule(rule)}.`;
   const html = shell(
     `🟢 Auto-trade opened — ${dirWord} ${p.symbol}`,
     [
       ["Shares", p.qty],
       ["Entry (ref)", money(p.ref)],
       ["Notional", money(p.qty * p.ref)],
-      ["Target", `${money(p.target)} (${signed(p.targetUsd)})`, "#0a7d38"],
-      ["Stop loss", "NONE — held until target", "#b3232c"],
+      ["Profit stop", stopRule(rule), "#0a7d38"],
+      ["Stop loss", "NONE", "#b3232c"],
       ["Broker", p.broker === "etrade" ? "E*TRADE" : "IBKR"],
       ["Mode", p.kind.toUpperCase()],
     ],
-    "This position is held until the target fills. There is no stop and no end-of-day exit. NOVA Auto-Trader · https://nassphx.com/engine"
+    "This position is held until the profit stop fills or you sell it by hand. There is no stop loss and no end-of-day exit. NOVA Auto-Trader · https://nassphx.com/engine"
   );
   fire(title, body, html, { type: "fill", route: `/stock/${p.symbol}`, symbol: p.symbol });
 }
@@ -219,13 +228,15 @@ function exited(p) {
  * A warning about an open position that is deep in the red.
  *
  * With no stop loss and one position at a time, a trade that goes against you
- * does not just lose money — it blocks every future trade until it comes back.
+ * does not just lose money — it blocks every future trade at its desk until it
+ * comes back.
  * That is the single most important thing to know about this configuration, so
  * it is said out loud rather than left for someone to notice.
  */
-function underwater(p, pct) {
+function underwater(p, pct, rule = {}) {
+  const at = p.broker === "etrade" ? "E*TRADE" : "IBKR";
   const title = `⚠️ ${p.symbol} ${signed(p.pnl)} — no stop, still open`;
-  const body = `Down ${pct.toFixed(1)}%. No new trades until this closes at ${money(p.target)}.`;
+  const body = `Down ${pct.toFixed(1)}%. The auto-trader opens nothing new at ${at} until this is closed.`;
   const html = shell(
     `⚠️ Auto-trade underwater — ${p.symbol}`,
     [
@@ -234,10 +245,10 @@ function underwater(p, pct) {
       ["Last", money(p.last)],
       ["Open P&L", signed(p.pnl), "#b3232c"],
       ["Down", `${pct.toFixed(1)}%`, "#b3232c"],
-      ["Target", money(p.target)],
+      ["Profit stop", p.trailArmed && p.trailStop > 0 ? `resting at ${price(p.trailStop)}` : `none yet — ${stopRule(rule)}`],
       ["Stop loss", "NONE", "#b3232c"],
     ],
-    "No stop loss is set, so this will be held until the target fills however long that takes — and no new trade can open until then. Close it by hand on the Engine page if you want out. NOVA Auto-Trader · https://nassphx.com/engine"
+    `No stop loss is set, so this is held until it comes back to a profit or you close it, however long that takes — and the auto-trader opens nothing new at ${at} until then. Close it by hand on the Engine page if you want out. NOVA Auto-Trader · https://nassphx.com/engine`
   );
   fire(title, body, html, { type: "alert", route: `/stock/${p.symbol}`, symbol: p.symbol });
 }

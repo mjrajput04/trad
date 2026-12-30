@@ -56,6 +56,10 @@ const n = (v) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// E*TRADE stamps a quote in seconds. A stamp already in milliseconds is left
+// alone, and 0 means it did not say.
+const stampMs = (v) => (n(v) > 1e12 ? n(v) : n(v) * 1000);
+
 // MMDDYYYY in New York — the day E*TRADE files an order under.
 const NY_DAY = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 function mmddyyyy(ms) {
@@ -148,7 +152,7 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
    * missing quote must never arrive as a zero: zero reads as "no bid", and the
    * caller refuses to trade on that — which is right, but only when it is true.
    */
-  async function quotes(symbols) {
+  async function quotes(symbols, timeoutMs = 12000) {
     const list = [
       ...new Set((symbols || []).map((s) => String(s || "").trim().toUpperCase()).filter(Boolean)),
     ];
@@ -158,7 +162,7 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
     // overrideSymbolCount past 25 and is happier below it.
     for (let i = 0; i < list.length; i += 25) {
       const chunk = list.slice(i, i + 25).map(encodeURIComponent).join(",");
-      const rows = await call("GET", `/api/market/quote?symbols=${chunk}`, null, 12000);
+      const rows = await call("GET", `/api/market/quote?symbols=${chunk}`, null, timeoutMs);
       for (const q of Array.isArray(rows) ? rows : []) {
         const sym = String((q && q.symbol) || "").toUpperCase();
         if (!sym || !(n(q.last) > 0)) continue;
@@ -174,6 +178,9 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
           // itself how fresh the quote is, which beats guessing from a clock.
           status: String((q && q.quoteStatus) || ""),
           extendedHours: q && q.extendedHours === true,
+          // When `last` traded, in ms. It can be a trade of a session that is
+          // over: until the first print of the morning it is yesterday's close.
+          t: stampMs(q && q.dateTimeUTC),
         });
       }
     }

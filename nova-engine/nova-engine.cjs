@@ -1986,6 +1986,7 @@ async function autoEnterDesk(t, desk, session, picks) {
     notional: round2(qty * ref),
     status: "pending", opened: Date.now(), openedKey: day.key,
     closed: null, exit: null, why: "", pnl: 0, last: ref, orders: {},
+    ibSeen: p.last || 0,              // IBKR's price at this moment: see autoMark
   };
   setAutoPos(desk, pos);
   state.auto.lastEntryKey[desk] = day.key;
@@ -2020,7 +2021,7 @@ async function autoEnterDesk(t, desk, session, picks) {
   log("trade", `AUTO ${pos.kind.toUpperCase()} ${deskName(desk)} ${pos.dir > 0 ? "BUY" : "SHORT"} ${qty} ${p.symbol} @~${pos.ref} ` +
     `(${SESSION_LABEL[session]}, ${chgPct > 0 ? "+" : ""}${chgPct}% today, $${round2(qty * ref)} cash) — ` +
     `runs free, trail arms at +$${cfg.autoMinProfitUsd}, NO STOP LOSS`);
-  notify.entered(pos);
+  notify.entered(pos, exitRule());
   save();
 }
 
@@ -2298,9 +2299,10 @@ async function autoManageOne(pos, t = et()) {
   const cfg = state.config;
 
   const q = (await snapshot([pos.conid])).get(pos.conid);
-  if (q && q.last > 0) pos.last = q.last;
-  // A live E*TRADE position is priced at E*TRADE (see autoMarkEtrade).
-  if (pos.kind === "live" && posBroker(pos) === "etrade") await autoMarkEtrade(pos);
+  const ib = q && q.last > 0 ? q.last : 0;
+  // A live position is priced at E*TRADE, whichever desk holds it: autoMark().
+  const px = pos.kind === "live" ? await autoMark(pos, ib, t) : ib;
+  if (px > 0) pos.last = px;
 
   if (pos.kind === "paper") {
     if (pos.status === "open" && q && q.last > 0) {
@@ -2356,6 +2358,7 @@ async function autoManageOne(pos, t = et()) {
         if (parent.status === "Filled") {
           pos.entry = num(parent.avgPrice) || pos.ref;
           pos.status = "open";
+          pos.filledAt = Date.now();
           log("trade", `AUTO ${pos.symbol} entry filled @ ${pos.entry}`);
         } else if (["Cancelled", "Inactive"].includes(parent.status)) {
           pos.status = "closed";
@@ -2402,7 +2405,7 @@ async function autoManageOne(pos, t = et()) {
     if (downPct >= cfg.autoWarnPct && Date.now() - (state.auto.warnedAt || 0) > 86400000) {
       state.auto.warnedAt = Date.now();
       log("warn", `AUTO ${pos.symbol} down ${downPct.toFixed(1)}% — no stop, blocking new trades`);
-      notify.underwater(pos, downPct);
+      notify.underwater(pos, downPct, exitRule());
     }
   }
   save();
@@ -2414,9 +2417,9 @@ async function autoManageOne(pos, t = et()) {
  * Returns true when it has dealt with the position and autoManage() should
  * stop there; false lets the P&L and the trail run as usual.
  *
- * The broker is read at most every 5 s — E*TRADE is REST and rate-limited, and
- * the price itself still comes from IBKR every tick. An unreadable order book
- * or portfolio concludes NOTHING: empty during a hiccup is not gone.
+ * The broker is read at most every 5 s — E*TRADE is REST and rate-limited (the
+ * price has its own read, see autoMark). An unreadable order book or portfolio
+ * concludes NOTHING: empty during a hiccup is not gone.
  */
 async function autoManageEtrade(pos) {
   if (Date.now() - (pos.etCheckAt || 0) < 5000) return !!pos.closing || pos.status !== "open";
@@ -2472,7 +2475,7 @@ async function autoManageEtrade(pos) {
       pos.orders.parentId = found.id;
       log("warn", `AUTO ${pos.symbol}: the errored E*TRADE entry did land — order #${found.id}, tracking it`);
       delete pos.lostSubmit;
-      notify.entered(pos);
+      notify.entered(pos, exitRule());
       save();
     } else if (Date.now() - pos.lostSubmit.at > 90000) {
       pos.status = "closed";
@@ -2636,11 +2639,31 @@ function settleWalk(pos, fills) {
   return { flat, exit: outVal / outQty, gross, fees, feesKnown, inQty, outQty, endAt };
 }
 
+/**
+ * Put a trade's IBKR executions by, on the trade itself, and return them all.
+ *
+ * IBKR lists seven days and no more. A trade held longer than that has lost
+ * its own entry by the time it is sold, and its result could only ever be an
+ * estimate. The commission goes sooner still, a day after the fill. So what
+ * IBKR says while the trade is open is kept: one row per execution, and of two
+ * readings of one execution the one that still carries its commission.
+ */
+function keepFills(pos, rows) {
+  const by = new Map((pos.fills || []).map((f) => [f.id, f]));
+  for (const f of rows) {
+    if (f.conid !== Number(pos.conid) || f.t < (pos.opened || 0) - 60000) continue;
+    const had = by.get(f.id);
+    if (!had || (f.feeKnown && !had.feeKnown)) by.set(f.id, f);
+  }
+  pos.fills = [...by.values()].sort((a, b) => a.t - b.t);
+  return pos.fills;
+}
+
 /** This position's result as its own broker reports it, or null. */
 async function autoBrokerResult(pos) {
   const since = (pos.opened || Date.now()) - 60000;
   if (posBroker(pos) === "etrade") return settleWalk(pos, await etrade.fills(pos.symbol, since));
-  return settleWalk(pos, (await ibkrFills(since)).filter((f) => f.conid === Number(pos.conid)));
+  return settleWalk(pos, keepFills(pos, await ibkrFills(since)));
 }
 
 /** Write a result read from the broker onto a position. */
@@ -2657,26 +2680,42 @@ function applySettle(pos, res) {
   // Shares that joined the position after the engine's own entry.
   pos.addedQty = Math.max(0, Math.round(res.inQty - pos.qty));
   if (res.endAt) pos.exitAt = res.endAt;
+  delete pos.fills;                    // they have said what they had to say
 }
 
 const signedUsd = (v) => `${v >= 0 ? "+" : "−"}$${Math.abs(v).toFixed(2)}`;
 
+// Trades being booked out right now, by id. In memory only: a restart in the
+// middle of a booking simply finds the position still open and books it then.
+const booking = new Set();
+
 /**
  * Book a LIVE position out: ask the broker what it sold for first. `px` is
  * only what stands in when the broker cannot be read.
+ *
+ * Asking takes a moment, and the Close button does not wait for the trading
+ * loop: both can find the same position gone and come here with it. The second
+ * one leaves it to the first, or the trade would be in the books twice.
  */
 async function autoBookClose(pos, px, why) {
-  let res = null;
-  if (pos.kind === "live") {
-    res = await autoBrokerResult(pos).catch((e) => {
-      log("warn", `AUTO ${pos.symbol}: cannot read the ${deskName(posBroker(pos))} fills yet (${e.message}) — booking an estimate, to be corrected`);
-      return null;
-    });
+  if (pos.status === "closed" || booking.has(pos.id)) return;
+  booking.add(pos.id);
+  try {
+    let res = null;
+    if (pos.kind === "live") {
+      res = await autoBrokerResult(pos).catch((e) => {
+        log("warn", `AUTO ${pos.symbol}: cannot read the ${deskName(posBroker(pos))} fills yet (${e.message}) — booking an estimate, to be corrected`);
+        return null;
+      });
+    }
+    autoClosePos(pos, px, why, res && res.flat ? res : null);
+  } finally {
+    booking.delete(pos.id);
   }
-  autoClosePos(pos, px, why, res && res.flat ? res : null);
 }
 
 function autoClosePos(pos, px, why, res = null) {
+  if (pos.status === "closed") return;
   pos.why = why;
   pos.status = "closed";
   pos.closed = Date.now();
@@ -2692,7 +2731,8 @@ function autoClosePos(pos, px, why, res = null) {
   }
   state.auto.closed.unshift(pos);
   state.auto.closed = state.auto.closed.slice(0, 200);
-  setAutoPos(posBroker(pos), null);
+  // Only its own slot: never one a newer trade has taken since.
+  if (autoPos(posBroker(pos)) === pos) setAutoPos(posBroker(pos), null);
   state.auto.warnedAt = 0;
   const note = pos.settled === "broker"
     ? ` — ${deskName(posBroker(pos))}'s own fill${pos.addedQty ? `, ${pos.addedQty} shares added by hand included` : ""}`
@@ -2713,26 +2753,34 @@ function autoClosePos(pos, px, why, res = null) {
  * not hold up managing an open position. One read per desk covers every
  * waiting trade. It also repairs the trades booked before this existed — they
  * carry no `settled` mark, so they are asked about once like any other.
+ *
+ * The same read puts by the executions of the trade that is OPEN at IBKR,
+ * every ten minutes: see keepFills().
  */
 let settleBusy = false;
 let settleAt = 0;
 const SETTLE_EVERY_MS = 20000;
+const KEEP_FILLS_EVERY_MS = 10 * 60000;
 const IBKR_FILL_REACH_MS = 6.5 * 86400000; // /trades?days=7 goes no further back
 async function autoReconcile(force = false) {
   if (settleBusy || (!force && Date.now() - settleAt < SETTLE_EVERY_MS)) return 0;
   const waiting = state.auto.closed.filter((p) => p.kind === "live" && p.settled !== "broker" && !p.settleDone);
-  if (!waiting.length) return 0;
+  const held = autoPos("ibkr");
+  const keep = held && held.kind === "live" && held.status === "open" &&
+    Date.now() - (held.fillsAt || 0) > KEEP_FILLS_EVERY_MS ? held : null;
+  if (!waiting.length && !keep) return 0;
   settleBusy = true;
   settleAt = Date.now();
   let fixed = 0;
   try {
     for (const desk of DESKS) {
       const mine = waiting.filter((p) => posBroker(p) === desk);
-      if (!mine.length) continue;
+      const open = desk === "ibkr" ? keep : null;
+      if (!mine.length && !open) continue;
       const readable = desk === "etrade" ? !!etradeSeen.connected : !!gwStatus.authenticated;
       let fills = null;
       if (readable) {
-        const since = Math.min(...mine.map((p) => p.opened || p.closed || Date.now())) - 60000;
+        const since = Math.min(...(open ? [...mine, open] : mine).map((p) => p.opened || p.closed || Date.now())) - 60000;
         try {
           fills = desk === "etrade" ? await etrade.fills(null, since) : await ibkrFills(since);
         } catch (_) {
@@ -2742,13 +2790,16 @@ async function autoReconcile(force = false) {
         // "nothing traded", and it does not use up a trade's attempts.
         if (desk === "ibkr" && fills && !fills.length) fills = null;
       }
+      if (open && fills && open.status === "open") { keepFills(open, fills); open.fillsAt = Date.now(); }
       for (const p of mine) {
-        if (fills) {
-          const own = desk === "etrade"
-            ? fills.filter((f) => f.symbol === String(p.symbol || "").toUpperCase())
-            : fills.filter((f) => f.conid === Number(p.conid));
+        // What was put by while the trade was open counts even when IBKR has
+        // nothing to say at the moment.
+        const own = desk === "etrade"
+          ? fills && fills.filter((f) => f.symbol === String(p.symbol || "").toUpperCase())
+          : fills || (p.fills && p.fills.length) ? keepFills(p, fills || []) : null;
+        if (own) {
           const res = settleWalk(p, own);
-          p.settleTries = (p.settleTries || 0) + 1;
+          if (fills) p.settleTries = (p.settleTries || 0) + 1;
           if (res && res.flat) {
             const was = p.pnl;
             applySettle(p, res);
@@ -2762,9 +2813,10 @@ async function autoReconcile(force = false) {
           // Past the broker's reach, or asked many times with a readable book:
           // the estimate is all there will ever be, and it stays marked as one.
           const old = Date.now() - (p.closed || 0);
-          if ((desk === "ibkr" && old > IBKR_FILL_REACH_MS) || (p.settleTries >= 30 && old > 10 * 60000)) {
+          if (fills && ((desk === "ibkr" && old > IBKR_FILL_REACH_MS) || (p.settleTries >= 30 && old > 10 * 60000))) {
             p.settleDone = true;
             p.settled = "estimate";
+            delete p.fills;
           }
         }
         if (p.notifyPending && Date.now() - p.notifyPending > 180000) {
@@ -2782,29 +2834,85 @@ async function autoReconcile(force = false) {
 }
 
 /**
- * The price a live E*TRADE position is marked at: E*TRADE's own.
+ * Is this E*TRADE quote's price a trade of the session that is running?
  *
- * It was IBKR's snapshot, the same feed the entry stopped trusting — delayed
- * for this account, and silent outside regular hours. So the open P&L on the
- * page lagged what E*TRADE itself showed, the profit stop was asked for at
- * prices E*TRADE's bid had not reached (and refused), and a position that
- * left the account was booked at a price nobody had traded at. IBKR's price
- * still stands in whenever E*TRADE does not answer.
+ * `last` is the last trade of whichever session E*TRADE is quoting, and at the
+ * edges that is not the one on the clock. At 09:30:00 it is yesterday's close
+ * until the first trade of the morning prints. `since` is when the last price
+ * that counted was traded: after the bell the regular close is still the last
+ * trade there is, but not once something has traded after it.
  */
-async function autoMarkEtrade(pos) {
-  if (Date.now() - (pos.etMarkAt || 0) >= 4000) {
+function quoteIsNow(q, session, t, since = 0) {
+  const at = q.t > 0 ? et(new Date(q.t)) : null;
+  if (at && at.key !== t.key) return false;                    // another day's trade
+  if (q.extendedHours) return session !== "rth";
+  if (session === "rth") return !at || at.min >= RTH_OPEN_MIN;
+  return session === "post" && !!at && q.t >= since;
+}
+
+/**
+ * What a live position is worth now: the stock's last trade, as E*TRADE
+ * reports it, at BOTH desks. 0 when there is no price at all.
+ *
+ * It was IBKR's snapshot. IBKR serves this account delayed data, so that price
+ * is a quarter of an hour old in regular hours and mostly stands still outside
+ * them. The open P&L on the page was that far behind the broker's own screen,
+ * and the profit stop was worked out from it: a gain that was there fifteen
+ * minutes ago asks for a stop above where the stock is now — refused at
+ * E*TRADE, and at IBKR a sale on the spot. E*TRADE's quote is live, and a
+ * share is the same share at either desk.
+ *
+ * When E*TRADE has no trade of this session to show, the last price that did
+ * count stands: for ten minutes while it answers, for one while it does not.
+ * After that, and while E*TRADE is shut, IBKR's price takes over — once it has
+ * MOVED. An IBKR price that has not changed since is the old close, not news,
+ * and marking a trade at it invents a loss, or a peak the stop would then hang
+ * from for good.
+ */
+const MARK_EVERY_MS = 4000;
+const MARK_QUIET_MS = 10 * 60000;
+async function autoMark(pos, ib, t) {
+  const session = deskSessionNow("etrade", t);
+  const began = pos.filledAt || pos.opened || 0;
+  // Nothing read yet: what the trade itself was entered at is the last price.
+  if (!(pos.etLast > 0) && Date.now() - began < MARK_QUIET_MS) {
+    pos.etLast = pos.entry || pos.ref;
+    pos.etLastAt = pos.etTradeAt = began;
+    pos.ibSeen = pos.ibSeen || ib;
+  }
+  const ask = session && (posBroker(pos) === "etrade" || etradeSeen.connected);
+  if (ask && Date.now() - (pos.etMarkAt || 0) >= MARK_EVERY_MS) {
     pos.etMarkAt = Date.now();
     try {
-      const q = (await etrade.quotes([pos.symbol])).get(String(pos.symbol || "").toUpperCase());
-      if (q && q.last > 0) { pos.etLast = q.last; pos.etLastAt = Date.now(); }
+      const q = (await etrade.quotes([pos.symbol], 4000)).get(String(pos.symbol || "").toUpperCase());
+      if (q) pos.etSeenAt = Date.now();
+      if (q && q.last > 0 && quoteIsNow(q, session, t, pos.etTradeAt || 0)) {
+        pos.etLast = q.last;
+        pos.etLastAt = Date.now();
+        // An extended-hours price is newer than any regular one, whatever stamp
+        // it came with: from here on the regular close is old.
+        pos.etTradeAt = q.extendedHours ? Date.now() : q.t || Date.now();
+        pos.ibSeen = ib || pos.ibSeen || 0;
+      }
     } catch (_) {
-      // IBKR's price stands in. E*TRADE is asked again in half a minute, not in
-      // four seconds: a proxy that is hanging must not be waited on every pass.
+      // Asked again in half a minute, not in four seconds: a proxy that is
+      // hanging must not be waited on every pass.
       pos.etMarkAt = Date.now() + 26000;
     }
   }
-  if (pos.etLast > 0 && Date.now() - (pos.etLastAt || 0) < 60000) pos.last = pos.etLast;
+  if (pos.etLast > 0) {
+    const age = Date.now() - (pos.etLastAt || 0);
+    const answers = Date.now() - (pos.etSeenAt || 0) < 60000;
+    const hold = answers ? MARK_QUIET_MS : pos.etSeenAt ? 60000 : 0;
+    if (session && age < hold) return pos.etLast;
+    if (!(ib > 0) || ib === pos.ibSeen) return pos.etLast;
+    pos.ibSeen = 0;                    // IBKR has moved: its price is news from here on
+  }
+  return ib;
 }
+
+/** What gets a trade out, for the notices: there is no price target any more. */
+const exitRule = () => ({ minProfitUsd: state.config.autoMinProfitUsd });
 
 /**
  * Close the auto position by hand — the only loss exit this design has.
@@ -2834,10 +2942,23 @@ async function autoCloseManual(why = "manual", desk, t = et()) {
   if (!DESKS.includes(desk)) throw new Error(`Unknown desk ${desk}`);
   const pos = autoPos(desk);
   if (!pos || pos.status === "closed") throw new Error(`No open auto position at ${deskName(desk)}`);
-  if (pos.closing) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
+  if (pos.closing || closeSending.has(pos.id)) throw new Error(`Close already sent for ${pos.symbol} — waiting for the fill`);
 
   if (pos.kind === "paper") { autoClosePos(pos, pos.last, why); return pos; }
-  if (posBroker(pos) === "etrade") return autoCloseEtrade(pos, why, t);
+  // `closing` goes up only once the broker has the order, and getting there
+  // takes several reads. A second press in that gap would send a second sell
+  // for shares the first has already sold.
+  closeSending.add(pos.id);
+  try {
+    return posBroker(pos) === "etrade" ? await autoCloseEtrade(pos, why, t) : await autoCloseIbkr(pos, why, t);
+  } finally {
+    closeSending.delete(pos.id);
+  }
+}
+const closeSending = new Set();
+
+/** autoCloseManual() at IBKR. */
+async function autoCloseIbkr(pos, why, t) {
 
   // Read the real quantity BEFORE cancelling anything: if the gateway cannot
   // be reached we must not strip the exit order off a live position.
@@ -3002,8 +3123,9 @@ async function autoCloseEtrade(pos, why, t = et()) {
 /** One position, dressed for the page. */
 function autoPosView(pos) {
   if (!pos) return null;
+  const { fills, ...rest } = pos;      // the executions put by are for the books, not the page
   return {
-    ...pos,
+    ...rest,
     heldDays: Math.max(0, Math.round((Date.now() - pos.opened) / 86400000)),
     downPct: pos.entry ? round2(pos.dir * (pos.last / pos.entry - 1) * -100) : 0,
   };
@@ -3087,7 +3209,7 @@ function autoStatus(nowEt = et()) {
       ibkr: autoPosView(autoPos("ibkr")),
       etrade: autoPosView(autoPos("etrade")),
     },
-    closed: closed.slice(0, 50),
+    closed: closed.slice(0, 50).map(({ fills, ...p }) => p),
     trades: closed.length,
     wins,
     losses: closed.length - wins,
@@ -3516,6 +3638,8 @@ module.exports = {
   sessionNow, nextSessionAt, autoSession, deskSessionNow, deskOpensAt, autoDeskSession,
   // The books: what a closed trade made, read from the broker's own fills.
   settleWalk, autoReconcile, costs,
+  // What an open trade is marked at.
+  autoMark, quoteIsNow,
   _setEtradeDesk: (d) => { etrade = d; },
   _setEtradeSeen: (s) => { etradeSeen = s; },
 };
