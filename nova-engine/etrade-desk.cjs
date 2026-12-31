@@ -134,7 +134,18 @@ function createDesk({ base = BASE, fetchImpl = (...a) => fetch(...a), token = re
   async function balance() {
     const b = await call("GET", `/api/accounts/${await key()}/balance`);
     if (b == null || b.cash == null) throw new Error("E*TRADE balance carried no cash figure");
-    return { cash: n(b.cash), netValue: n(b.netAccountValue), accountType: b.accountType || null };
+    // buyingPower is BORROWED money and is only ever used when someone has
+    // deliberately switched margin on; cash is what the engine spends
+    // otherwise. It is read here either way so the page can show both, and so
+    // the choice is made in one place rather than by which figure was handy.
+    // A cash account reports no margin line, so it falls back to the cash one
+    // and the two figures simply agree.
+    return {
+      cash: n(b.cash),
+      netValue: n(b.netAccountValue),
+      buyingPower: n(b.buyingPower != null ? b.buyingPower : b.cashBuyingPower != null ? b.cashBuyingPower : b.cash),
+      accountType: b.accountType || null,
+    };
   }
 
   /**

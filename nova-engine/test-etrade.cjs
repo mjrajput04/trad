@@ -40,6 +40,10 @@ global.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, (ms || 0) / 50, ...a);
 const ibkr = { quotes: new Map(), movers: [], moversByType: {}, orders: [], scanTypes: [], info: new Map(),
   summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0,
   cancels: [], holdings: new Map(),
+  // What /portfolio/:id/summary says. A cash account by default — available
+  // funds equal to cash — so the margin switch has nothing to reach for
+  // unless a test deliberately hands it a margined account.
+  summary: { avail: 5000, excess: 5000, cash: 5000, bp: 20000, netliq: 9700 },
   // IBKR's executions, as /iserver/account/trades sends them.
   trades: [] };
 // A quote as IBKR's snapshot sends it. By default an operating company
@@ -57,6 +61,10 @@ const et = {
   state: "CONNECTED",
   cash: 30000,
   netValue: 31000,
+  // Margin buying power, as E*TRADE reports it beside the cash. Null means the
+  // proxy sends no such field, which is what a cash account looks like, and
+  // the desk then falls back to cash.
+  buyingPower: null,
   positions: [],         // { symbol, quantity }
   orders: [],            // newest last
   nextId: 100,
@@ -129,7 +137,8 @@ global.fetch = async (url, opts = {}) => {
         ibkr.summaryFail--;
         return json({ error: "xcredserv comm failed during getEvents due to Connection refused" }, 500);
       }
-      return json({ availablefunds: { amount: 5000 }, excessliquidity: { amount: 5000 }, totalcashvalue: { amount: 5000 }, buyingpower: { amount: 20000 }, netliquidation: { amount: 9700 } });
+      const sm = ibkr.summary;
+      return json({ availablefunds: { amount: sm.avail }, excessliquidity: { amount: sm.excess }, totalcashvalue: { amount: sm.cash }, buyingpower: { amount: sm.bp }, netliquidation: { amount: sm.netliq } });
     }
     return json({ error: "not found" }, 404);
   }
@@ -166,7 +175,10 @@ global.fetch = async (url, opts = {}) => {
       }
       return json(out);
     }
-    if (p === "/api/accounts/KEY1/balance") return json({ cash: et.cash, netAccountValue: et.netValue, accountType: "MARGIN" });
+    if (p === "/api/accounts/KEY1/balance") return json({
+      cash: et.cash, netAccountValue: et.netValue, accountType: "MARGIN",
+      ...(et.buyingPower == null ? {} : { buyingPower: et.buyingPower }),
+    });
     if (p === "/api/accounts/KEY1/portfolio") {
       return json(et.positions.map((x) => ({ symbol: x.symbol, securityType: "EQ", quantity: x.quantity, raw: { positionType: x.quantity < 0 ? "SHORT" : "LONG" } })));
     }
@@ -2466,6 +2478,110 @@ async function test(name, fn) {
     E.setConfig({ autoAllowShorts: false });            // and the new one
     assert.strictEqual(E.state.config.autoLongOnly, true);
     assert.strictEqual(E.autoStatus().allowShorts, false);
+  });
+
+  // ---------------------------------------------------------------- margin
+  //
+  // The switch that decides whose money a trade spends. Off, sizing comes from
+  // cash and a margin call on the position is arithmetically impossible. On,
+  // it comes from buying power, and with no stop loss anywhere in this design
+  // a forced liquidation becomes the only stop the position would ever have.
+  // These tests pin both halves, because the whole value of the default is
+  // that nothing can quietly move it.
+
+  await test("margin is off to begin with, and a restart does not invent it", async () => {
+    assert.strictEqual(E.state.config.autoUseMargin, false, "off, without anyone setting it");
+    assert.strictEqual(E.autoStatus().useMargin, false);
+    assert.strictEqual(E.autoStatus().sizing, "cash-only");
+    E.setConfig({ autoUseMargin: "yes" });              // a client sending a string
+    assert.strictEqual(E.state.config.autoUseMargin, true, "read as a boolean, not stored as a string");
+    assert.strictEqual(E.autoStatus().sizing, "margin");
+    E.setConfig({ autoUseMargin: 0 });
+    assert.strictEqual(E.state.config.autoUseMargin, false);
+    E.setConfig({ autoFundsPct: 90 });                  // any other write
+    assert.strictEqual(E.state.config.autoUseMargin, false, "and is not disturbed by one");
+  });
+
+  await test("off, a trade is sized from cash however much buying power there is", async () => {
+    E.setConfig({ autoUseMargin: false, autoAllowLongs: true, autoAllowShorts: false,
+      autoMaxNotionalUsd: 200000 });
+    shortSetup();
+    et.buyingPower = 120000;        // four times the cash, as a margin account reads
+    et.submits.length = 0;
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "AAA", "it was bought");
+    // 90% of $30,000 of cash, not 90% of $120,000 of buying power.
+    assert.ok(p.qty * p.ref < 30000, `cash-sized: $${Math.round(p.qty * p.ref)}`);
+    assert.ok(p.qty * p.ref > 25000, `and not smaller than that: $${Math.round(p.qty * p.ref)}`);
+    E.state.auto.positions.etrade = null;
+    et.buyingPower = null;
+  });
+
+  await test("on, the same trade reaches the buying power, and says so", async () => {
+    E.setConfig({ autoUseMargin: true, autoAllowLongs: true, autoAllowShorts: false,
+      autoMaxNotionalUsd: 200000 });
+    shortSetup();
+    et.buyingPower = 120000;
+    et.submits.length = 0;
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "AAA", "it was bought");
+    // 90% of $120,000. Far past the $30,000 the account actually holds, which
+    // is the entire point and the entire risk.
+    assert.ok(p.qty * p.ref > 100000, `borrowed: $${Math.round(p.qty * p.ref)}`);
+    assert.strictEqual(E.autoStatus().sizing, "margin", "and the page is told which money it is");
+    assert.strictEqual(E.autoStatus().useMargin, true);
+    E.state.auto.positions.etrade = null;
+    et.buyingPower = null;
+    E.setConfig({ autoUseMargin: false });
+  });
+
+  await test("on, a cash account borrows nothing: there is nothing there to borrow", async () => {
+    // E*TRADE sends no buying-power field for a cash account. The switch must
+    // then change nothing rather than size from whatever happens to be null.
+    E.setConfig({ autoUseMargin: true, autoAllowLongs: true, autoAllowShorts: false,
+      autoMaxNotionalUsd: 200000 });
+    shortSetup();
+    et.buyingPower = null;
+    et.submits.length = 0;
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "AAA", "it was bought");
+    assert.ok(p.qty * p.ref < 30000, `still cash-sized: $${Math.round(p.qty * p.ref)}`);
+    E.state.auto.positions.etrade = null;
+    E.setConfig({ autoUseMargin: false });
+  });
+
+  await test("on at IBKR, what IBKR itself allows still binds: no order it has refused", async () => {
+    // Buying power is not permission. availablefunds is IBKR's own statement of
+    // what may be committed and excessliquidity is the distance to a call;
+    // sizing past either would just send orders the broker has already said no
+    // to. So the switch lifts the cash constraint and nothing else.
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false, autoBroker: "ibkr",
+      autoUseMargin: true, autoAllowLongs: true, autoAllowShorts: false,
+      autoMinMovePct: 2, autoSymbolCooldownMin: 0, autoMaxNotionalUsd: 200000 });
+    E.state.config.autoEnabled = true;
+    E.state.auto.positions.ibkr = null;
+    E.state.auto.lastScanAt = {};
+    E.state.auto.lastEntryKey = {};
+    ibkr.orders.length = 0;
+    // A real margin account: $10,000 of cash, $40,000 of buying power, but
+    // IBKR will only let $12,000 of it be committed right now.
+    ibkr.summary = { avail: 12000, excess: 12000, cash: 10000, bp: 40000, netliq: 20000 };
+    fresh("BBB", 1002, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("ibkr");
+    assert.ok(p && p.symbol === "BBB", "it was bought");
+    const usd = p.qty * p.ref;
+    assert.ok(usd > 10000, `past the cash, which is what the switch does: $${Math.round(usd)}`);
+    assert.ok(usd <= 12000 * 0.9 + 30, `but not past what IBKR allows: $${Math.round(usd)}`);
+    E.state.auto.positions.ibkr = null;
+    ibkr.summary = { avail: 5000, excess: 5000, cash: 5000, bp: 20000, netliq: 9700 };
+    E.setConfig({ autoUseMargin: false, autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade" });
   });
 
   N.underwater = realUnder;

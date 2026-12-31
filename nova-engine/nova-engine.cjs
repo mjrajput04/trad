@@ -64,14 +64,19 @@ const DEFAULT_CONFIG = {
 
   // ---- AUTO mode (see the AUTO block further down) ----
   //
-  // SIZING IS CASH-ONLY, AND THAT IS THE MARGIN-CALL GUARANTEE.
+  // SIZING IS CASH-ONLY BY DEFAULT, AND THAT IS THE MARGIN-CALL GUARANTEE.
   // A long position bought with settled cash cannot be margin-called: there is
   // no loan to call. The moment sizing is allowed to borrow, a drawdown can
   // force a liquidation at the worst possible price — and this strategy holds
   // losers indefinitely, which is exactly the shape that gets liquidated. So
-  // the trade is sized from each broker's AVAILABLE FUNDS, never from buying
+  // the trade is sized from each broker's AVAILABLE FUNDS, not from buying
   // power (which is the leveraged number: IBKR showed $4,685 of buying power
   // against $1,171 actually free).
+  //
+  // autoUseMargin below lifts that guarantee, on purpose and by hand. Nothing
+  // turns it on automatically and a restart does not remember it as anything
+  // but what was last saved; it is off here so that the safe shape is what an
+  // account gets by default.
   // Equity floor before AUTO may arm. 0 = no floor, which is the default by
   // explicit request. Raise it to 25500 to have the engine enforce PDT itself.
   // Note the broker enforces FINRA 4210 regardless of what is set here.
@@ -150,6 +155,17 @@ const DEFAULT_CONFIG = {
   // off. Both off is allowed and means what it says: keep looking after what
   // is open, start nothing new. It is not the same as disarming, which also
   // stops the clock on re-entry and says so on every card.
+  // Borrowing. OFF, and switching it on changes what a losing trade can do.
+  //
+  // With it off, a trade is paid for out of cash the account actually holds:
+  // the worst case is the money put in, and a margin call on the resulting
+  // position is arithmetically impossible. With it on, the size comes from
+  // BUYING POWER, which is the broker's money as well as yours — and this
+  // engine sets NO STOP LOSS and holds a loser for as long as it takes, which
+  // is exactly the shape that ends in a forced liquidation at the broker's
+  // chosen moment and price. The two settings are not a preference between
+  // sizes; they are a choice about who decides when a bad trade ends.
+  autoUseMargin: false,
   autoAllowLongs: true,
   autoAllowShorts: true,
   autoLongOnly: false,      // derived from autoAllowShorts; kept for status readers.
@@ -286,7 +302,7 @@ if (!state.config.autoShortsV1) {
 }
 // autoLongOnly is a READING of autoAllowShorts, never a second source of
 // truth: an old saved state carries the flag but not the switch.
-for (const k of ["autoAllowLongs", "autoAllowShorts"]) {
+for (const k of ["autoUseMargin", "autoAllowLongs", "autoAllowShorts"]) {
   if (typeof state.config[k] !== "boolean") state.config[k] = DEFAULT_CONFIG[k];
 }
 state.config.autoLongOnly = !state.config.autoAllowShorts;
@@ -884,14 +900,21 @@ function autoClearRefusal(desk, symbol, dir) {
 }
 
 /**
- * How big a trade this account can actually pay for, in cash.
+ * How big a trade this account can pay for.
  *
- * Returns the dollar notional to commit, or 0 with a reason logged. The number
- * is deliberately NOT derived from buying power: buying power is the leveraged
- * figure, and spending it means borrowing. This design holds a loser for as
- * long as it takes, so a borrowed position is the one shape that can end in a
- * forced liquidation. Cash only, and a margin call becomes arithmetically
- * impossible on the resulting position.
+ * Returns the dollar notional to commit, or 0 with a reason logged.
+ *
+ * By default the figure is CASH, never buying power: buying power is the
+ * leveraged number and spending it means borrowing. This design holds a loser
+ * for as long as it takes, so a borrowed position is the one shape that can
+ * end in a forced liquidation — the broker choosing the moment and the price,
+ * which is a stop loss in all but name and the one thing the whole design
+ * avoids. Out of cash, a margin call on the resulting position is
+ * arithmetically impossible.
+ *
+ * autoUseMargin switches that off, deliberately and by hand. It is a real
+ * choice and not a sizing preference, so it is read here, in the one place it
+ * changes anything, and said out loud in every line this function logs.
  */
 async function autoCashSize(symbol, broker = "ibkr", dir = 1) {
   // Deliberately the same figure for a short as for a long, though a short
@@ -903,13 +926,18 @@ async function autoCashSize(symbol, broker = "ibkr", dir = 1) {
   const cfg = state.config;
   let room;
   let detail;
+  const margin = !!cfg.autoUseMargin;
   if (broker === "etrade") {
     // E*TRADE's "cash available for investment" is already the unborrowed
-    // figure — its margin buying power is reported separately and not used.
+    // figure; its margin buying power is reported separately, and is used only
+    // when someone has switched borrowing on.
     try {
       const b = await etrade.balance();
-      room = Math.max(b.cash, 0);
-      detail = `E*TRADE cash available for investment $${b.cash.toFixed(0)}, margin not used`;
+      const bp = b.buyingPower > 0 ? b.buyingPower : b.cash;
+      room = Math.max(margin ? bp : b.cash, 0);
+      detail = margin
+        ? `E*TRADE buying power $${bp.toFixed(0)} — BORROWED, cash is $${b.cash.toFixed(0)}`
+        : `E*TRADE cash available for investment $${b.cash.toFixed(0)}, margin not used`;
     } catch (e) {
       log("warn", `auto ${symbol}: cannot read the E*TRADE balance (${e.message}) — skipping`);
       return 0;
@@ -933,14 +961,18 @@ async function autoCashSize(symbol, broker = "ibkr", dir = 1) {
     // to a margin call; cash above zero means nothing is currently borrowed.
     // Negative cash (an existing loan) is not a reason to borrow more, so it
     // clamps to zero rather than being ignored.
-    room = Math.min(
-      Math.max(avail, 0),
-      Math.max(excess, 0),
-      Math.max(cash, 0),
-    );
+    //
+    // With borrowing switched on, cash stops being a constraint — that is the
+    // whole of what the switch does — but availablefunds and excessliquidity
+    // stay, because they are IBKR's own statement of what this account may
+    // commit and how far it is from a call. Ignoring those would not be
+    // leverage, it would be sending orders the broker has already said no to.
+    room = margin
+      ? Math.min(Math.max(avail, 0), Math.max(excess, 0), Math.max(bp, 0))
+      : Math.min(Math.max(avail, 0), Math.max(excess, 0), Math.max(cash, 0));
     detail =
       `available $${avail.toFixed(0)}, excess liq $${excess.toFixed(0)}, cash $${cash.toFixed(0)}, ` +
-      `buying power $${bp.toFixed(0)} — not used, it is borrowed money`;
+      `buying power $${bp.toFixed(0)}` + (margin ? " — IN USE, it is borrowed money" : " — not used, it is borrowed money");
   }
 
   // ...and never more than the broker has already refused to take for this
@@ -956,14 +988,16 @@ async function autoCashSize(symbol, broker = "ibkr", dir = 1) {
 
   if (notional < cfg.autoMinNotionalUsd) {
     log("warn",
-      `auto ${symbol}: only $${room.toFixed(0)} of cash free (${detail}) — ` +
+      `auto ${symbol}: only $${room.toFixed(0)} ${margin ? "of buying power" : "of cash free"} (${detail}) — ` +
       `below the $${cfg.autoMinNotionalUsd} minimum, skipping`);
     return 0;
   }
 
   log("info",
-    `auto ${symbol}: sizing $${notional.toFixed(0)} from $${room.toFixed(0)} free cash ` +
-    `at ${broker === "etrade" ? "E*TRADE" : "IBKR"} (${cfg.autoFundsPct}%), no leverage` +
+    `auto ${symbol}: sizing $${notional.toFixed(0)} from $${room.toFixed(0)} ` +
+    `${margin ? "buying power" : "free cash"} ` +
+    `at ${broker === "etrade" ? "E*TRADE" : "IBKR"} (${cfg.autoFundsPct}%), ` +
+    `${margin ? "ON MARGIN — borrowed" : "no leverage"}` +
     (Number.isFinite(cap) && cap <= notional
       ? ` — held to $${Math.round(cap)}, what ${deskName(broker)} refused last time halved`
       : ""));
@@ -1344,11 +1378,15 @@ async function flattenAll(why) {
 // What it does, and what that means:
 //
 //   size      autoFundsPct% of the broker's AVAILABLE CASH, capped at
-//             autoMaxNotionalUsd. Never buying power: that is borrowed money,
+//             autoMaxNotionalUsd. Not buying power: that is borrowed money,
 //             and a borrowed position held through a drawdown is what gets
 //             margin-called. Cash-only means a margin call cannot happen.
 //             There is no stop, so there is no stop
 //             distance to size from. Risk per trade is the WHOLE notional.
+//             autoUseMargin switches the source to buying power. It is off
+//             unless a person turns it on, and turning it on means a drawdown
+//             CAN be force-liquidated by the broker — which, with no stop of
+//             our own, is the only stop the position would ever have.
 //   entry     the same 09:45 setup the intraday engine uses (gap, own first
 //             15 minutes and SPY's first 15 minutes all agreeing) because that
 //             is the only entry in this codebase with lab evidence behind it.
@@ -3423,7 +3461,8 @@ function autoStatus(nowEt = et()) {
     giveBackUsd: cfg.autoGiveBackUsd,
     bigProfitUsd: cfg.autoBigProfitUsd,
     bigTrailPct: cfg.autoBigTrailPct,
-    sizing: "cash-only",     // stated so no UI can imply leverage is used
+    // Stated so no UI has to guess which money a trade spends.
+    sizing: cfg.autoUseMargin ? "margin" : "cash-only",
     // Where new trades go. Both desks can be on at once and each carries its
     // own position, so this is a list — `broker` is the legacy single answer.
     broker: autoDesk(),
@@ -3456,6 +3495,7 @@ function autoStatus(nowEt = et()) {
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
     pdtLine: LIVE_MIN_EQUITY,
     longOnly: !state.config.autoAllowShorts,
+    useMargin: !!state.config.autoUseMargin,
     allowLongs: !!state.config.autoAllowLongs,
     allowShorts: !!state.config.autoAllowShorts,
     // Shorting can be on and still standing down, because a long is held.
@@ -3687,6 +3727,7 @@ function setConfig(body) {
   // Each side is a switch. autoLongOnly is still accepted as the short side's
   // inverse so an older client can reach it. Both off is allowed — it means
   // "open nothing new" and autoDecide says exactly that on the card.
+  if (body.autoUseMargin !== undefined) next.autoUseMargin = !!body.autoUseMargin;
   if (body.autoAllowLongs !== undefined) next.autoAllowLongs = !!body.autoAllowLongs;
   if (body.autoAllowShorts !== undefined) next.autoAllowShorts = !!body.autoAllowShorts;
   else if (body.autoLongOnly !== undefined) next.autoAllowShorts = !body.autoLongOnly;
@@ -3838,7 +3879,7 @@ const server = http.createServer(async (req, res) => {
       state.config.autoEnabled = on;
       state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS · ${autoSidesLine()}` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's ${state.config.autoUseMargin ? "BUYING POWER per trade (ON MARGIN — borrowed)" : "free CASH per trade (no leverage)"} · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS · ${autoSidesLine()}` : ""}`);
       save();
       return send(200, status());
     }
