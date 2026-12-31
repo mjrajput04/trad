@@ -139,6 +139,20 @@ export interface AutoStatus {
   /** The inverse of paper, as the engine reports it. */
   live?: boolean;
   longOnly: boolean;
+  /**
+   * The two sides, each its own switch. An engine from before they existed
+   * sends neither, and there `longOnly` is the whole answer — hence the
+   * optional types and the fallbacks at the call sites.
+   */
+  allowLongs?: boolean;
+  allowShorts?: boolean;
+  /**
+   * Shorting can be ON and still standing down, because something is held
+   * long: a short never opens beside a long. Two different facts, and a page
+   * that showed only the switch would say "short ON" through an afternoon in
+   * which no short could be opened.
+   */
+  shortReady?: boolean;
   reentryMinutes: number;
   /**
   * When the switch was last turned on, as epoch ms. Null while it is off — and
@@ -344,6 +358,20 @@ export const setEngineAuto = (enabled: boolean, confirm?: string) =>
 export const setEngineAutoDesk = (broker: "ibkr" | "etrade", enabled: boolean) =>
   engineFetch<EngineStatus>("/config", {
     [broker === "ibkr" ? "autoDeskIbkr" : "autoDeskEtrade"]: enabled,
+  });
+
+/**
+ * Switch one SIDE on or off. Long and short are independent: either can be
+ * off, and both off means "look after what is open, start nothing new".
+ *
+ * The engine decides what happens when both are on — risers are tried first
+ * and a faller only when none of them could be traded, and never while
+ * anything is held long. None of that belongs in the browser; this sends one
+ * flag and shows back what the engine says it now is.
+ */
+export const setEngineAutoSide = (side: "long" | "short", enabled: boolean) =>
+  engineFetch<EngineStatus>("/config", {
+    [side === "long" ? "autoAllowLongs" : "autoAllowShorts"]: enabled,
   });
 
 /** Close the auto position at market — with no stop, the only exit from a loser. */
