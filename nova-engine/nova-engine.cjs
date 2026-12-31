@@ -127,21 +127,28 @@ const DEFAULT_CONFIG = {
   autoBigProfitUsd: 200,    // past this peak, switch to the percentage trail
   autoBigTrailPct: 25,      // % of peak profit given back once past autoBigProfitUsd
 
-  // Shorting. OFF, and it has to be turned on deliberately.
+  // Shorting. ON, and it needs nothing done by hand: arm AUTO and the short
+  // side is simply there, as the owner asked for it.
   //
-  // It is not symmetric with going long and the asymmetry is not a matter of
-  // taste: a long that goes wrong stops at zero, so the worst case is the
-  // notional and the account survives it. A short that goes wrong has no
-  // ceiling, and "no stop loss" does not mean "no exit" — it means the BROKER
-  // picks the exit, by margin call, at the worst available price. The lab says
-  // the same thing from the other end: see lab/auto-side.js, where the short
-  // side is worse than the long side at AUTO's own selection, and neither side
-  // shows an edge that survives changing the assumptions.
+  // It is still not symmetric with going long, and the asymmetry is not a
+  // matter of taste: a long that goes wrong stops at zero, so the worst case
+  // is the notional and the account survives it. A short that goes wrong has
+  // no ceiling, and "no stop loss" does not mean "no exit" — it means the
+  // BROKER picks the exit, by margin call, at the worst available price. The
+  // lab says the same thing from the other end: see lab/auto-side.js, where
+  // the short side is worse than the long side at AUTO's own selection, and
+  // neither side shows an edge that survives changing the assumptions.
   //
-  // So it is a switch, defaulted off, and when it is on a short may be opened
-  // only while NOTHING is held long at either desk (autoShortAllowedNow).
-  autoAllowShorts: false,
-  autoLongOnly: true,       // derived from autoAllowShorts; kept for status readers.
+  // That is why the long side keeps FIRST REFUSAL. Every pass looks at the
+  // risers first and takes the best one it can; a faller is reached only when
+  // no riser on the board could be traded (autoEnterDesk orders the shortlist
+  // longs-first), and only while NOTHING is held long at either desk
+  // (autoShortAllowedNow). So the short side is what AUTO does instead of
+  // sitting idle, never what it does in preference to a long.
+  //
+  // It remains a switch, so it can be turned off again, and off means off.
+  autoAllowShorts: true,
+  autoLongOnly: false,      // derived from autoAllowShorts; kept for status readers.
   // What "the best name" has to show in regular hours (see autoScan):
   autoMinRangePos: 0.6,     // price in the top 40% of today's range — holding the move, not fading
   autoMinRvol: 1.5,         // trading at least 1.5x its normal volume for this time of day
@@ -263,9 +270,21 @@ if (!state.config.autoSchemaV2) {
   }
 }
 
+// One-time move onto the short side. A config saved while shorting was still
+// something to turn on by hand carries autoAllowShorts:false, and a default
+// alone would never reach it — the saved value wins. The owner asked for the
+// short side to be there without anything being switched, so it is turned on
+// once, here, and after that the setting is theirs again: switch it off and it
+// stays off, because autoShortsV1 is already written.
+if (!state.config.autoShortsV1) {
+  state.config.autoShortsV1 = true;
+  state.config.autoAllowShorts = true;
+}
 // autoLongOnly is a READING of autoAllowShorts, never a second source of
 // truth: an old saved state carries the flag but not the switch.
-if (typeof state.config.autoAllowShorts !== "boolean") state.config.autoAllowShorts = false;
+if (typeof state.config.autoAllowShorts !== "boolean") {
+  state.config.autoAllowShorts = DEFAULT_CONFIG.autoAllowShorts;
+}
 state.config.autoLongOnly = !state.config.autoAllowShorts;
 
 // One-time move off the single-desk setting. A saved config that only knew
@@ -1712,8 +1731,12 @@ async function autoScan(session, t = et()) {
  *
  * Two conditions, and both have to hold.
  *
- *   1. shorting is switched on (autoAllowShorts, off by default), and
+ *   1. shorting is switched on (autoAllowShorts, on by default), and
  *   2. NOTHING is held long at either desk.
+ *
+ * This is the standing-down test, not the whole priority rule: even when it
+ * says yes, autoEnterDesk still tries every riser before any faller, so a
+ * short is what happens when the long side came up empty.
  *
  * The second is the owner's rule and it is a good one. Long and short at the
  * same time is not a hedge here — the two trades are picked independently,
@@ -1738,9 +1761,11 @@ function autoShortAllowedNow() {
  * held forever can at worst go to zero; a naked short held forever has no
  * ceiling, and a squeeze plus a margin call force-liquidates at the worst
  * available price — which is a stop loss, just one chosen by the broker
- * instead of by you. That is why shorting is a switch rather than a setting,
- * why it is off unless someone turns it on, and why it stands down whenever
- * anything is held long.
+ * instead of by you. The short side is therefore the second choice and the
+ * code says so in the only place that can enforce it: the shortlist this walks
+ * is ordered longs-first, so a faller is reached only once every riser has
+ * been tried and refused. It also stands down entirely whenever anything is
+ * held long, and it can still be switched off for good.
  */
 /**
  * Look for a trade at every desk that is switched on, flat and ready.
@@ -1854,7 +1879,9 @@ async function autoDecide(t) {
   let picks = await autoScan(session, t);
   // Longs always. Shorts only while the switch is on AND nothing is held
   // long — checked here, once the scan is back, because what is held can
-  // change between one refresh and the next.
+  // change between one refresh and the next. The fallers that survive this
+  // are still only reached after every riser has been tried: autoEnterDesk
+  // puts the longs ahead of them in the list it walks.
   const shorts = autoShortAllowedNow();
   picks = picks.filter((c) => c.dir > 0 || shorts);
   if (!picks.length) {
@@ -1982,7 +2009,16 @@ async function autoEnterDesk(t, desk, session, picks) {
   // the pick matters: picks.find takes one name and gives up, so a top-ranked
   // name this desk cannot trade used to cost it the whole cycle.
   const usable = picks.filter((c) => deskMayTake(desk, c, session));
-  const free = usable.filter((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
+  // LONGS FIRST, and the order is the whole rule: inside each side the ranking
+  // the scan produced is kept, but every riser is tried before any faller. The
+  // pick below walks this list and takes the first name it can trade, so a
+  // short is reached only when NO riser on the board could be traded — which
+  // is what "check long first, and short only if nothing went long" means in
+  // code. Ranking the two sides together on absolute move would let a 24%
+  // faller push a perfectly tradable 5% riser out of the way, and the long
+  // side is the one with the record behind it.
+  const freeAll = usable.filter((c) => !taken.has(sym(c)) && !cooling.has(sym(c)));
+  const free = [...freeAll.filter((c) => c.dir > 0), ...freeAll.filter((c) => c.dir < 0)];
   if (!free.length) {
     if (picks.length && !usable.length && session !== "rth") {
       autoSay(desk, `${picks.length} name(s) found, but ${deskName(desk)} has no two-sided quote on any of them yet`);
@@ -3650,7 +3686,7 @@ const server = http.createServer(async (req, res) => {
       state.config.autoEnabled = on;
       state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS${state.config.autoAllowShorts ? " · SHORTS ON — a short carries no ceiling on its loss and the broker, not this engine, ends one that runs" : ""}` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS${state.config.autoAllowShorts ? " · SHORTS ON — risers are tried first and a faller is only taken when none could be, and never while anything is held long; a short carries no ceiling on its loss and the broker, not this engine, ends one that runs" : " · LONG ONLY"}` : ""}`);
       save();
       return send(200, status());
     }

@@ -288,8 +288,13 @@ async function test(name, fn) {
   E.setConfig({ autoBroker: "etrade" });
   Object.assign(E.state.config, { autoEnabled: true, autoPaper: false, autoReentryMinutes: 5 });
 
-  await test("defaults: AUTO trades at E*TRADE", async () => {
+  await test("defaults: AUTO trades at E*TRADE, and shorts without being asked", async () => {
     assert.strictEqual(E.state.config.autoBroker, "etrade");
+    // Nothing has been switched by hand at this point: a fresh state runs the
+    // autoShortsV1 migration and comes up with the short side already on.
+    assert.strictEqual(E.state.config.autoAllowShorts, true, "shorting is on out of the box");
+    assert.strictEqual(E.state.config.autoLongOnly, false);
+    assert.strictEqual(E.autoStatus().shortReady, true, "and ready, nothing being held");
     assert.strictEqual(E.autoStatus().broker, "etrade");
     assert.strictEqual(E.autoStatus().etrade.engineAccess, true);
   });
@@ -579,11 +584,24 @@ async function test(name, fn) {
     assert.strictEqual(pos(), null);
   });
 
-  await test("never short: a stock falling hard is no candidate, and shorts cannot be switched on", async () => {
-    fresh("III", 1009, 90, 100); // -10%
+  await test("a faller is a short now — and switched off it is no candidate again", async () => {
+    // This used to read "never short", and the switch used to throw. Both
+    // changed on purpose. What has NOT changed is that off means off, and the
+    // rest of this file runs with it off so every test below still says what
+    // it meant to say; the short side has its own block at the end.
+    fresh("III", 1009, 90, 100, { high: 100, low: 89.5 }); // -10%, sitting on the low
     await E.autoDecide(T(600));
-    assert.strictEqual(pos(), null);
-    assert.throws(() => E.setConfig({ autoLongOnly: false }), /long-only/);
+    assert.ok(pos() && pos().symbol === "III" && pos().dir === -1, "with nothing to go long, the faller is shorted");
+
+    E.setConfig({ autoAllowShorts: false });
+    assert.strictEqual(E.autoStatus().longOnly, true);
+    fresh("III", 1009, 90, 100, { high: 100, low: 89.5 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(pos(), null, "off: a faller is nothing at all");
+
+    E.setConfig({ autoLongOnly: false });          // the old client's flag, a switch now
+    assert.strictEqual(E.autoStatus().longOnly, false);
+    E.setConfig({ autoAllowShorts: false });       // ...and left off for what follows
     assert.strictEqual(E.autoStatus().longOnly, true);
   });
 
@@ -625,13 +643,25 @@ async function test(name, fn) {
     assert.ok(rows[0].score > rows[1].score);
   });
 
-  await test("after hours: IBKR's after-hours gainers are scanned too; no losers scan at all", async () => {
+  await test("after hours: IBKR's after-hours gainers are scanned too, and the losers only with shorts on", async () => {
+    E.setConfig({ autoAllowShorts: false });
     ibkr.scanTypes.length = 0;
     fresh("LLL", 1012, 108, 100, { high: 115, low: 100 }); // the range test is a regular-hours test
     await E.autoDecide(T(17 * 60));
     assert.ok(ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"), ibkr.scanTypes.join(","));
     assert.ok(!ibkr.scanTypes.some((s) => /LOSE/.test(s)), ibkr.scanTypes.join(","));
     assert.strictEqual(pos() && pos().symbol, "LLL");
+
+    // Turning it on reaches the scan in this session too, and without waiting
+    // for the five-minute universe window: the switch is part of its key.
+    E.setConfig({ autoAllowShorts: true });
+    ibkr.scanTypes.length = 0;
+    fresh("LLL", 1012, 108, 100, { high: 115, low: 100 });
+    await E.autoDecide(T(17 * 60));
+    assert.ok(ibkr.scanTypes.includes("TOP_PERC_LOSE"), ibkr.scanTypes.join(","));
+    assert.ok(ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"), "and the gainers are still asked for");
+    assert.strictEqual(pos() && pos().symbol, "LLL", "the riser is still what gets taken");
+    E.setConfig({ autoAllowShorts: false });
   });
 
   await test("autoBroker ibkr: the old IBKR path, untouched", async () => {
@@ -1381,7 +1411,7 @@ async function test(name, fn) {
     // It is the session where the spread and move filters already cut hardest,
     // so starting from a narrower universe is exactly where it hurts most -
     // which is how two names ended up being the whole board.
-    E.setConfig({ autoBroker: "ibkr", autoSymbolCooldownMin: 0 });
+    E.setConfig({ autoBroker: "ibkr", autoSymbolCooldownMin: 0, autoAllowShorts: false });
     E.state.config.autoEnabled = true;
     E.state.auto.closed = [];
     E.autoUniverseReset && E.autoUniverseReset();
@@ -1390,7 +1420,7 @@ async function test(name, fn) {
     await E.autoDecide(T(5 * 60));        // 05:00 ET, pre-market
     assert.ok(ibkr.scanTypes.includes("TOP_AFTER_HOURS_PERC_GAIN"),
       `pre-market must see the extended movers: ${ibkr.scanTypes.join(",")}`);
-    assert.ok(!ibkr.scanTypes.some((s) => /LOSE/.test(s)), "still long only");
+    assert.ok(!ibkr.scanTypes.some((s) => /LOSE/.test(s)), "no losers scan while shorts are off");
   });
 
   await test("regular hours does NOT run the extended list", async () => {
@@ -2108,7 +2138,7 @@ async function test(name, fn) {
     ibkr.scanTypes.length = 0;
   };
 
-  await test("shorts are off out of the box: a stock falling hard is no candidate", async () => {
+  await test("switched off, off means off: a stock falling hard is no candidate", async () => {
     E.setConfig({ autoAllowShorts: false });
     shortSetup();
     assert.strictEqual(E.state.config.autoAllowShorts, false);
@@ -2238,6 +2268,33 @@ async function test(name, fn) {
     assert.ok(p && p.symbol === "GGG" && p.dir === -1);
     assert.strictEqual(ibkr.orders[ibkr.orders.length - 1].orders[0].side, "SELL", "sold to open");
     E.state.auto.positions.ibkr = null;
+  });
+
+  await test("a riser is taken ahead of a faller that has moved five times further", async () => {
+    E.setConfig({ autoAllowShorts: true });
+    shortSetup();
+    fresh("HHH", 1008, 19, 25, { high: 25, low: 18.9 });   // down 24%, flawless short
+    quote(1009, 26, 25, { high: 26, low: 24.9 });           // III, up only 4%
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "III" && p.dir === 1, "the long is taken, though it ranks lower");
+    const rows = E.state.auto.lastScan.rows;
+    assert.strictEqual(rows[0].symbol, "HHH", "the faller DID outrank it on the board");
+    assert.ok(rows[0].score > rows.find((r) => r.symbol === "III").score);
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("the faller is taken only once no riser on the board can be traded", async () => {
+    E.setConfig({ autoAllowShorts: true });
+    shortSetup();
+    fresh("HHH", 1008, 19, 25, { high: 25, low: 18.9 });   // the short, clean
+    quote(1009, 26, 25, { high: 26, low: 24.9 });           // the long...
+    et.quotes.set("III", { last: 26, bid: 23, ask: 29, prevClose: 25 });  // ...24% wide at E*TRADE
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "HHH" && p.dir === -1, "the long could not be filled, so the short is");
+    et.quotes.clear();
+    E.state.auto.positions.etrade = null;
   });
 
   await test("shorting is a switch, and autoLongOnly is read as its inverse", async () => {
