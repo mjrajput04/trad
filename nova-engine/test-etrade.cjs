@@ -2091,6 +2091,168 @@ async function test(name, fn) {
     assert.strictEqual(E.autoStatus().closed[0].fills, undefined);
   });
 
+  // -------------------------------------------------------------- shorting
+  //
+  // The engine was long-only for its whole life. Shorting is a switch now,
+  // and these are the rules it has to keep: off unless turned on, and when
+  // on, a short only while NOTHING is held long.
+
+  const shortSetup = () => {
+    E.setConfig({ autoDeskIbkr: false, autoDeskEtrade: true, autoBroker: "etrade",
+      autoMinMovePct: 2, autoSymbolCooldownMin: 0 });
+    E.state.config.autoEnabled = true;
+    E._setEtradeSeen({ state: "CONNECTED", connected: true });
+    et.quotes.clear();
+    et.cash = 30000;
+    E.state.auto.closed = [];
+    ibkr.scanTypes.length = 0;
+  };
+
+  await test("shorts are off out of the box: a stock falling hard is no candidate", async () => {
+    E.setConfig({ autoAllowShorts: false });
+    shortSetup();
+    assert.strictEqual(E.state.config.autoAllowShorts, false);
+    assert.strictEqual(E.autoStatus().longOnly, true);
+    assert.strictEqual(E.autoStatus().shortReady, false, "nothing held, and still no short");
+    fresh("CCC", 1003, 19, 25, { high: 25, low: 18.9 });   // down 24%, on its low
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "nothing was opened");
+    assert.ok(!ibkr.scanTypes.includes("TOP_PERC_LOSE"), "and the losers were never even asked for");
+    assert.strictEqual(E.state.auto.lastScan.rows.length, 0, "the faller did not reach the board");
+  });
+
+  await test("shorts on and nothing held long: the faller is sold short, priced off the bid", async () => {
+    E.setConfig({ autoAllowShorts: true });
+    shortSetup();
+    assert.strictEqual(E.autoStatus().longOnly, false);
+    assert.strictEqual(E.autoStatus().allowShorts, true);
+    assert.strictEqual(E.autoStatus().shortReady, true);
+    const from = et.submits.length;
+    fresh("CCC", 1003, 19, 25, { high: 25, low: 18.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "CCC", "a trade was opened in the faller");
+    assert.strictEqual(p.dir, -1, "short");
+    assert.ok(ibkr.scanTypes.includes("TOP_PERC_LOSE"), "today's losers were asked for");
+    assert.strictEqual(p.ref, 18.98, "the bid — the side a short has to cross");
+    const o = et.submits[from];
+    assert.strictEqual(o.action, "SELL_SHORT");
+    assert.strictEqual(o.symbol, "CCC");
+    assert.strictEqual(o.priceType, "MARKET", "regular hours: a market order, as a long gets");
+    assert.ok(p.limit < p.ref, "and the marketable limit it would use outside them sits BELOW the bid");
+  });
+
+  await test("a short carries no stop loss either, however far it runs against", async () => {
+    const p = posAt("etrade");
+    fill(p.orders.parentId, 18.98);
+    et.positions = [{ symbol: "CCC", quantity: -p.qty }];   // E*TRADE shows it SHORT
+    await manage();
+    assert.strictEqual(p.status, "open", "the short is on at the broker");
+    assert.strictEqual(p.qty, Math.floor((30000 * 0.9) / 18.98), "sized off free cash, as a long is");
+    const from = et.submits.length;
+    quote(1003, 23, 25, { high: 25, low: 18.9 });           // running hard AGAINST the short
+    await manage();
+    assert.ok(p.pnl < -5000, "deep under water");
+    assert.strictEqual(et.submits.length, from, "and nothing is sent to cut it: no stop, by design");
+    assert.ok(!p.trailArmed, "no trail either — it was never in profit");
+    // Back in profit, and only then does the profit stop appear.
+    quote(1003, 17.5, 25, { high: 25, low: 17.4 });
+    await manage();
+    assert.ok(p.pnl > 100, "a short makes money when the price falls");
+    assert.ok(et.submits.length > from, "the profit stop arms, exactly as it does for a long");
+    const s = et.submits[et.submits.length - 1];
+    assert.strictEqual(s.action, "BUY_TO_COVER", "and it covers, rather than selling");
+    assert.ok(s.stopPrice > 17.5, "a buy stop sits ABOVE the price for a short");
+    E.state.auto.positions.etrade = null;
+    et.positions = [];
+  });
+
+  await test("a short stands down while anything is held long, at either desk", async () => {
+    shortSetup();
+    fresh("DDD", 1004, 19, 25, { high: 25, low: 18.9 });
+    // A long is already on at the OTHER desk.
+    E.state.auto.positions.ibkr = { id: "auto-long-zzz", kind: "live", broker: "ibkr", symbol: "ZZZ",
+      conid: 9999, dir: 1, qty: 10, entry: 10, ref: 10, last: 10, status: "open", opened: Date.now(), orders: {} };
+    assert.strictEqual(E.autoStatus().allowShorts, true, "the switch has not moved");
+    assert.strictEqual(E.autoStatus().shortReady, false, "and shorting is standing down");
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "no short while the long is on");
+
+    // The long is let go; the same faller is taken on the next pass.
+    E.state.auto.positions.ibkr = null;
+    E.state.auto.lastScanAt = {};
+    E.state.auto.lastEntryKey = {};
+    assert.strictEqual(E.autoStatus().shortReady, true);
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "DDD" && p.dir === -1, "and taken once nothing is held long");
+  });
+
+  await test("a long still opens while a short is held: the long side keeps the right of way", async () => {
+    const short = posAt("etrade");
+    assert.ok(short && short.dir === -1, "the short from before is still on");
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: true, autoMinMovePct: 2 });
+    ibkr.holdings.clear();
+    E.state.auto.lastScanAt = {};
+    E.state.auto.lastEntryKey = {};
+    for (const m of ibkr.movers) quote(m.conid, 10, 10);
+    quote(1004, 19, 25, { high: 25, low: 18.9 });    // DDD, the short's own name, still falling
+    quote(1005, 26, 25, { high: 26, low: 24.9 });    // EEE rising
+    await E.autoDecide(T(600));
+    const long = posAt("ibkr");
+    assert.ok(long && long.symbol === "EEE" && long.dir === 1, "the riser was bought at IBKR");
+    assert.strictEqual(posAt("etrade"), short, "and the short was left alone");
+    assert.strictEqual(E.autoStatus().shortReady, false, "the long now closes the short side");
+    E.state.auto.positions.ibkr = null;
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("a faller that has bounced back up its range is fading too, and refused", async () => {
+    shortSetup();
+    // Down 24% on the day, but sitting in the TOP of today's range: the fall
+    // is being bought back. Measured against the high it would look perfect.
+    fresh("FFF", 1006, 19, 25, { high: 25, low: 10 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "not while it is coming back");
+    assert.strictEqual(E.state.auto.lastScan.rows.length, 0);
+
+    // The same name, the same fall, now pinned to the low.
+    fresh("FFF", 1006, 19, 25, { high: 25, low: 18.5 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "FFF" && p.dir === -1, "that one is a short");
+    const row = E.state.auto.lastScan.rows.find((r) => r.symbol === "FFF");
+    assert.ok(row && row.dir === -1, "and the board shows it as a short");
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("outside regular hours a short is still refused at IBKR with no book", async () => {
+    shortSetup();
+    E.setConfig({ autoDeskIbkr: true, autoDeskEtrade: false, autoBroker: "ibkr", autoPremarket: true });
+    fresh("GGG", 1007, 19, 25, { bid: 0, ask: 0 });   // no two-sided quote at IBKR
+    await E.autoDecide(T(5 * 60));                     // 05:00 ET, pre-market
+    assert.strictEqual(posAt("ibkr"), null, "nothing to cover into: refused");
+    fresh("GGG", 1007, 19, 25);                        // with a book, it goes
+    await E.autoDecide(T(5 * 60));
+    const p = posAt("ibkr");
+    assert.ok(p && p.symbol === "GGG" && p.dir === -1);
+    assert.strictEqual(ibkr.orders[ibkr.orders.length - 1].orders[0].side, "SELL", "sold to open");
+    E.state.auto.positions.ibkr = null;
+  });
+
+  await test("shorting is a switch, and autoLongOnly is read as its inverse", async () => {
+    E.setConfig({ autoLongOnly: true });
+    assert.strictEqual(E.state.config.autoAllowShorts, false);
+    assert.strictEqual(E.state.config.autoLongOnly, true);
+    assert.strictEqual(E.autoStatus().shortReady, false, "off means no short, whatever is held");
+    E.setConfig({ autoLongOnly: false });               // an older client's way in
+    assert.strictEqual(E.state.config.autoAllowShorts, true);
+    assert.strictEqual(E.state.config.autoLongOnly, false);
+    E.setConfig({ autoAllowShorts: false });            // and the new one
+    assert.strictEqual(E.state.config.autoLongOnly, true);
+    assert.strictEqual(E.autoStatus().allowShorts, false);
+  });
+
   N.underwater = realUnder;
   N.exited = realExited;
 

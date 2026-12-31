@@ -127,7 +127,21 @@ const DEFAULT_CONFIG = {
   autoBigProfitUsd: 200,    // past this peak, switch to the percentage trail
   autoBigTrailPct: 25,      // % of peak profit given back once past autoBigProfitUsd
 
-  autoLongOnly: true,       // fixed: AUTO never shorts (see autoDecide). Kept for status readers.
+  // Shorting. OFF, and it has to be turned on deliberately.
+  //
+  // It is not symmetric with going long and the asymmetry is not a matter of
+  // taste: a long that goes wrong stops at zero, so the worst case is the
+  // notional and the account survives it. A short that goes wrong has no
+  // ceiling, and "no stop loss" does not mean "no exit" — it means the BROKER
+  // picks the exit, by margin call, at the worst available price. The lab says
+  // the same thing from the other end: see lab/auto-side.js, where the short
+  // side is worse than the long side at AUTO's own selection, and neither side
+  // shows an edge that survives changing the assumptions.
+  //
+  // So it is a switch, defaulted off, and when it is on a short may be opened
+  // only while NOTHING is held long at either desk (autoShortAllowedNow).
+  autoAllowShorts: false,
+  autoLongOnly: true,       // derived from autoAllowShorts; kept for status readers.
   // What "the best name" has to show in regular hours (see autoScan):
   autoMinRangePos: 0.6,     // price in the top 40% of today's range — holding the move, not fading
   autoMinRvol: 1.5,         // trading at least 1.5x its normal volume for this time of day
@@ -249,8 +263,10 @@ if (!state.config.autoSchemaV2) {
   }
 }
 
-// AUTO is long-only whatever an older saved state says.
-state.config.autoLongOnly = true;
+// autoLongOnly is a READING of autoAllowShorts, never a second source of
+// truth: an old saved state carries the flag but not the switch.
+if (typeof state.config.autoAllowShorts !== "boolean") state.config.autoAllowShorts = false;
+state.config.autoLongOnly = !state.config.autoAllowShorts;
 
 // One-time move off the single-desk setting. A saved config that only knew
 // autoBroker had exactly one desk working and the other idle; both are turned
@@ -581,12 +597,17 @@ const SCANS = ["HIGH_OPEN_GAP", "LOW_OPEN_GAP", "TOP_PERC_GAIN", "TOP_PERC_LOSE"
 // AUTO's net, across every major US exchange (STK.US.MAJOR). The two GAP
 // scanners are left out on purpose: a gap is a fact about the opening auction,
 // so they say nothing at 05:00 or at 18:00, which are hours AUTO trades.
-// AUTO is LONG ONLY, so today's losers are not scanned at all; what is here is
-// what is rising and what the money is going into: % gainers, the most traded
+// What is rising and what the money is going into: % gainers, the most traded
 // by shares and by dollars, unusual volume and the fastest volume. After the
 // close IBKR keeps a separate after-hours gainers list, added in that session.
 const AUTO_SCANS = ["TOP_PERC_GAIN", "MOST_ACTIVE", "MOST_ACTIVE_USD", "HOT_BY_VOLUME", "TOP_VOLUME_RATE"];
 const AUTO_SCANS_POST = ["TOP_AFTER_HOURS_PERC_GAIN"];
+// Today's losers. Asked for ONLY while shorting is switched on: it is a paced
+// request per refresh and a hundred names of market-data line, spent on a side
+// that cannot be traded otherwise. MOST_ACTIVE and the volume lists already
+// carry fallers, so this adds the ones that are down hardest rather than the
+// whole other half of the market.
+const AUTO_SCANS_DOWN = ["TOP_PERC_LOSE"];
 // 120, not more: IBKR serves about 100 market-data lines at once, and the
 // gainers scan runs first, so the strongest names are always inside the cap.
 const AUTO_UNIVERSE_MAX = 120;
@@ -781,6 +802,12 @@ async function decide() {
  * impossible on the resulting position.
  */
 async function autoCashSize(symbol, broker = "ibkr") {
+  // Deliberately the same figure for a short as for a long, though a short
+  // does not SPEND cash — it posts collateral. Sizing it off free cash anyway
+  // keeps a short no larger than money actually in the account, so the loss
+  // has to pass 100% of the position before it reaches borrowed money. It is
+  // the most conservative reading available and the one that matches what the
+  // card says the trade costs.
   const cfg = state.config;
   let room;
   let detail;
@@ -1486,10 +1513,15 @@ function autoUniverseReset() { autoUniverse = { at: 0, rows: [] }; }
 
 /** The tradable universe, refreshed at most every few minutes (scanner pacing). */
 async function autoMovers(session) {
-  if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length && autoUniverse.session === session) {
+  const cfg = state.config;
+  // The switch is part of the cache key, not just the session: turning
+  // shorting on adds a scanner list, and without this the losers would not be
+  // asked for until the five-minute window happened to run out — so the first
+  // minutes after someone armed shorts would quietly behave as long-only.
+  if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length &&
+      autoUniverse.session === session && autoUniverse.shorts === !!cfg.autoAllowShorts) {
     return autoUniverse.rows;
   }
-  const cfg = state.config;
   const uni = new Map();
   const funds = new Set(); // ETFs the scanners returned, dropped by name before anything else
   // Every session outside regular hours is the same thin tape, so they all
@@ -1502,7 +1534,9 @@ async function autoMovers(session) {
   // names reached the filters in the session where the filters already cut
   // the hardest.
   const extended = session !== "rth";
-  for (const type of extended ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : AUTO_SCANS) {
+  const lists = extended ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : [...AUTO_SCANS];
+  if (cfg.autoAllowShorts) lists.push(...AUTO_SCANS_DOWN);
+  for (const type of lists) {
     const r = await gw("/iserver/scanner/run", {
       method: "POST",
       retry: true,
@@ -1523,7 +1557,7 @@ async function autoMovers(session) {
     }
     await sleep(1100); // scanner pacing: 1 req/s
   }
-  if (uni.size) autoUniverse = { at: Date.now(), session, funds: funds.size, rows: [...uni.values()].slice(0, AUTO_UNIVERSE_MAX) };
+  if (uni.size) autoUniverse = { at: Date.now(), session, shorts: !!cfg.autoAllowShorts, funds: funds.size, rows: [...uni.values()].slice(0, AUTO_UNIVERSE_MAX) };
   return autoUniverse.rows;
 }
 
@@ -1572,10 +1606,15 @@ async function autoScan(session, t = et()) {
       const q = snaps.get(m.conid);
       if (!q || !(q.last > 0) || !(q.prevClose > 0)) continue;
       if (q.last < cfg.minPrice) continue;
-      // LONG ONLY: up on the day by at least autoMinMovePct. Something falling
-      // is never a candidate, however hard it is moving.
+      // Moving by at least autoMinMovePct, either way. Up is a long; down is a
+      // short, and only when shorting is switched on — with it off, a faller
+      // is not a candidate however hard it is moving, which is what this file
+      // did unconditionally for its whole life before.
       const chgPct = (q.last / q.prevClose - 1) * 100;
-      if (chgPct < cfg.autoMinMovePct) continue;
+      const dir = chgPct >= cfg.autoMinMovePct ? 1
+        : cfg.autoAllowShorts && chgPct <= -cfg.autoMinMovePct ? -1
+        : 0;
+      if (!dir) continue;
       // A two-sided quote is required OUTSIDE regular hours — with no bid
       // there is nothing to sell into later — but WHOSE book settles that is
       // a per-desk question, so it is asked in autoEnterDesk and not here.
@@ -1595,15 +1634,19 @@ async function autoScan(session, t = et()) {
       if (ETF_RE.test(m.name || "")) { skipped.funds++; continue; }
 
       // In regular hours, where today's range and volume are real:
-      //  - holding the move: the price sits in the top part of today's range.
-      //    A stock that spiked and is handing it back is turning, not strong.
+      //  - holding the move: the price sits in the part of today's range the
+      //    move is heading for. A riser handing back its gain is turning, not
+      //    strong — and MIRRORED for a short, where "holding it" means sitting
+      //    near today's LOW. Measuring a faller against the top of its range
+      //    would reject exactly the ones that are falling hardest.
       //  - real participation: today's volume against what this stock
       //    normally trades by this time of day (relative volume).
       let rangePos = null;
       let rvol = null;
       if (session === "rth") {
         if (q.high > q.low && q.low > 0) {
-          rangePos = (q.last - q.low) / (q.high - q.low);
+          const up = (q.last - q.low) / (q.high - q.low);
+          rangePos = dir > 0 ? up : 1 - up;
           if (rangePos < cfg.autoMinRangePos) { skipped.fading++; continue; }
         }
         // No volume figures (a fresh subscription often answers without them)
@@ -1615,16 +1658,18 @@ async function autoScan(session, t = et()) {
       }
       rows.push({
         conid: m.conid, symbol: m.symbol, name: m.name, industry: q.industry,
-        dir: 1,
+        dir,
         // Whether IBKR had a book on it. Final for the IBKR desk; for the
         // E*TRADE desk it says nothing, and is re-asked at that venue.
         twoSided,
         chgPct: round2(chgPct), spreadPct: round2(spreadPct),
         rvol: rvol == null ? null : round2(rvol),
         rangePos: rangePos == null ? null : round2(rangePos),
-        // The best name: the biggest rise, weighted by how much heavier than
+        // The best name: the biggest MOVE, weighted by how much heavier than
         // normal it is trading (capped, so one freak print cannot win alone).
-        score: round2(chgPct * Math.min(rvol ?? 1, 5)),
+        // Absolute, so a 6% faller and a 6% riser rank alike and the two sides
+        // compete on the same scale.
+        score: round2(Math.abs(chgPct) * Math.min(rvol ?? 1, 5)),
         last: q.last, bid: q.bid, ask: q.ask,
       });
     }
@@ -1663,13 +1708,39 @@ async function autoScan(session, t = et()) {
 }
 
 /**
+ * May a SHORT be opened right now?
+ *
+ * Two conditions, and both have to hold.
+ *
+ *   1. shorting is switched on (autoAllowShorts, off by default), and
+ *   2. NOTHING is held long at either desk.
+ *
+ * The second is the owner's rule and it is a good one. Long and short at the
+ * same time is not a hedge here — the two trades are picked independently,
+ * from different names, so the account ends up carrying the full risk of both
+ * with the comfort of neither. It also keeps the thing legible: at any moment
+ * this engine is either long the market or short it, never arguing with
+ * itself. A long already open means the short side simply waits.
+ *
+ * Note what this does NOT say: it does not stop a long opening while a short
+ * is held. The desks fill in order and that asymmetry is deliberate — the
+ * long side is the researched one, and it keeps the right of way.
+ */
+function autoShortAllowedNow() {
+  if (!state.config.autoAllowShorts) return false;
+  return !autoOpenPositions().some((p) => p.dir > 0);
+}
+
+/**
  * Open the auto position from today's qualified candidates.
  *
- * LONG ONLY, always — not a setting. A long held forever can at worst go to
- * zero; a naked short held forever has no upper bound, and a squeeze plus a
- * margin call force-liquidates at the worst possible price — which is a stop
- * loss, just one chosen by the broker instead of by you. autoScan() only ever
- * returns risers, and this filters again so nothing upstream can change that.
+ * The asymmetry between the sides is real and is not a matter of taste. A long
+ * held forever can at worst go to zero; a naked short held forever has no
+ * ceiling, and a squeeze plus a margin call force-liquidates at the worst
+ * available price — which is a stop loss, just one chosen by the broker
+ * instead of by you. That is why shorting is a switch rather than a setting,
+ * why it is off unless someone turns it on, and why it stands down whenever
+ * anything is held long.
  */
 /**
  * Look for a trade at every desk that is switched on, flat and ready.
@@ -1781,7 +1852,11 @@ async function autoDecide(t) {
   }
 
   let picks = await autoScan(session, t);
-  picks = picks.filter((c) => c.dir > 0);
+  // Longs always. Shorts only while the switch is on AND nothing is held
+  // long — checked here, once the scan is back, because what is held can
+  // change between one refresh and the next.
+  const shorts = autoShortAllowedNow();
+  picks = picks.filter((c) => c.dir > 0 || shorts);
   if (!picks.length) {
     const n = (state.auto.lastScan && state.auto.lastScan.scanned) || 0;
     for (const desk of ready) autoSay(desk, `Scanned ${n} names — none passed the filters, it looks again shortly`);
@@ -1816,6 +1891,10 @@ function autoReentryReady(desk, t) {
  * hours neither desk needs it; both fall back to last.
  */
 function deskMayTake(desk, c, session) {
+  // Re-asked per desk, not once per scan: the desk before this one in the
+  // loop may have just opened a long, and that closes the short side for the
+  // rest of this pass.
+  if (c.dir < 0 && !autoShortAllowedNow()) return false;
   if (session === "rth") return true;
   if (desk === "etrade") return true; // decided on E*TRADE's own quote
   return c.twoSided === true;
@@ -1862,7 +1941,13 @@ async function etradePickFrom(free, session, cfg, desk) {
     // The move, re-measured at E*TRADE. A name can rank high on a stale
     // IBKR per-cent and be flat by the time the order would go in.
     const chgPct = q.prevClose > 0 ? round2((q.last / q.prevClose - 1) * 100) : c.chgPct;
-    if (chgPct < cfg.autoMinMovePct) { misses.push(`${c.symbol} up ${chgPct}%`); continue; }
+    // Direction matters here: a short's move is NEGATIVE, so comparing it
+    // against the threshold raw would refuse every short there is.
+    const moved = c.dir > 0 ? chgPct : -chgPct;
+    if (moved < cfg.autoMinMovePct) {
+      misses.push(`${c.symbol} ${c.dir > 0 ? "up" : "down"} ${Math.abs(chgPct)}%`);
+      continue;
+    }
 
     const ref = c.dir > 0 ? q.ask || q.last : q.bid || q.last;
     if (!(ref > 0)) { misses.push(`${c.symbol} has no price`); continue; }
@@ -3185,7 +3270,12 @@ function autoStatus(nowEt = et()) {
     live: autoLive(),
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
     pdtLine: LIVE_MIN_EQUITY,
-    longOnly: true,          // not a setting: AUTO never shorts
+    longOnly: !state.config.autoAllowShorts,
+    allowShorts: !!state.config.autoAllowShorts,
+    // Shorting can be on and still standing down, because a long is held.
+    // Two different facts, and a page that shows only the switch would say
+    // "shorts ON" through an afternoon in which no short could open.
+    shortReady: autoShortAllowedNow(),
     reentryMinutes: cfg.autoReentryMinutes,
     symbolCooldownMin: cfg.autoSymbolCooldownMin,
     // What is sitting out right now, so the page can say why a name that is
@@ -3408,8 +3498,11 @@ function setConfig(body) {
   for (const k of ["autoPremarket", "autoAfterHours", "autoOvernight", "autoDeskIbkr", "autoDeskEtrade"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
-  // Long only is not a switch. Asking for shorts is refused, not ignored.
-  if (body.autoLongOnly === false) throw new Error("AUTO is long-only; shorts cannot be turned on");
+  // Shorting is a switch now, and a deliberate one. autoLongOnly is still
+  // accepted as its inverse so an older client can reach it.
+  if (body.autoAllowShorts !== undefined) next.autoAllowShorts = !!body.autoAllowShorts;
+  else if (body.autoLongOnly !== undefined) next.autoAllowShorts = !body.autoLongOnly;
+  next.autoLongOnly = !next.autoAllowShorts;
   // Legacy single-desk setting. It still means what it used to — THIS desk
   // and not the other — so an older client keeps behaving the way it reads.
   // New clients send autoDeskIbkr / autoDeskEtrade and can have both.
@@ -3557,7 +3650,7 @@ const server = http.createServer(async (req, res) => {
       state.config.autoEnabled = on;
       state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS${state.config.autoAllowShorts ? " · SHORTS ON — a short carries no ceiling on its loss and the broker, not this engine, ends one that runs" : ""}` : ""}`);
       save();
       return send(200, status());
     }
