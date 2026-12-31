@@ -62,6 +62,10 @@ const et = {
   nextId: 100,
   stickyCancel: false,   // cancels stay CANCEL_REQUESTED
   submitMode: "ok",      // ok | lost-landed | lost-nothing
+  // E*TRADE's own margin requirement for one name on one side, which it
+  // applies without publishing: an order past maxUsd comes back refused.
+  // { symbol, action, price, maxUsd }
+  refuseAbove: null,
   submits: [],
   cancels: [],
   // Symbol -> { last, bid, ask, prevClose } when a test wants the two venues
@@ -179,6 +183,11 @@ global.fetch = async (url, opts = {}) => {
     }
     if (p === "/api/accounts/KEY1/orders/submit") {
       et.submits.push(body);
+      const ra = et.refuseAbove;
+      if (ra && body.symbol === ra.symbol && body.action === ra.action &&
+          body.quantity * ra.price > ra.maxUsd) {
+        return json({ error: "We cannot accept this order because there are insufficient funds in your account." }, 400);
+      }
       const order = {
         orderId: String(et.nextId++), status: "OPEN", symbol: body.symbol, action: body.action,
         priceType: body.priceType, quantity: body.quantity, filledQuantity: 0, avgExecutionPrice: 0,
@@ -2375,6 +2384,75 @@ async function test(name, fn) {
       for (const m of [...ups, ...downs]) ibkr.quotes.delete(m.conid);
       E.autoUniverseReset();
     }
+  });
+
+  await test("a size E*TRADE refuses for funds is halved and tried again, not repeated", async () => {
+    // E*TRADE's margin requirement is per security and is not published. USAR
+    // was refused as a short at $33,100 with $36,777 of cash free, in the same
+    // minute TGB was accepted as a long at exactly that size. Before this, the
+    // next pass sent the identical order, and the one after that, for ever.
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: true, autoMinNotionalUsd: 500 });
+    shortSetup();
+    E.state.auto.sizeCaps = {};
+    et.submits.length = 0;
+    // 90% of $30,000 is $27,000, which this name will not take as a short.
+    et.refuseAbove = { symbol: "III", action: "SELL_SHORT", price: 18.98, maxUsd: 20000 };
+    fresh("III", 1009, 19, 25, { high: 25, low: 18.9 });
+    await E.autoDecide(T(600));
+    // A refusal still goes through the order-book check before the slot is
+    // freed — an error on the way back is not proof the order never landed,
+    // and that caution is not relaxed just because this one reads definite.
+    assert.ok(posAt("etrade") && posAt("etrade").lostSubmit, "the slot is held while E*TRADE is asked");
+    await manage();
+    posAt("etrade").lostSubmit.at -= 91000;
+    await manage();
+    assert.strictEqual(posAt("etrade"), null, "and then freed, with nothing bought");
+    const cap = E.state.auto.sizeCaps["etrade|III|S"];
+    assert.ok(cap && cap.usd > 0, `the refusal was remembered: ${JSON.stringify(cap)}`);
+    assert.ok(cap.usd < 27000 / 2 + 1 && cap.usd > 27000 / 2 - 100, `half of what was refused, got ${cap.usd}`);
+
+    // Next pass: the smaller order, and E*TRADE takes it.
+    E.state.auto.positions.etrade = null;
+    E.state.auto.lastScanAt = {};
+    E.state.auto.lastEntryKey = {};
+    const before = et.submits.length;
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "III" && p.dir === -1, "the short went in at the smaller size");
+    const sent = et.submits.slice(before).filter((o) => o.symbol === "III");
+    assert.strictEqual(sent.length, 1, "one order, not a retry storm");
+    assert.ok(sent[0].quantity * 18.98 <= 20000, `under the broker's limit: ${sent[0].quantity} shares`);
+    assert.strictEqual(E.state.auto.sizeCaps["etrade|III|S"], undefined, "and taking it clears the memory");
+    et.refuseAbove = null;
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("only that name and that side shrink: a long in the same stock is untouched", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: true });
+    shortSetup();
+    E.state.auto.sizeCaps = { "etrade|III|S": { usd: 9000, at: Date.now() } };
+    et.submits.length = 0;
+    fresh("III", 1009, 26, 25, { high: 26, low: 24.9 });   // the same name, RISING
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "III" && p.dir === 1, "bought, as before");
+    assert.ok(p.qty * p.ref > 20000, `full size, not the short's cap: $${Math.round(p.qty * p.ref)}`);
+    E.state.auto.sizeCaps = {};
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("a name refused down past the minimum is left alone rather than asked again", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: true, autoMinNotionalUsd: 500 });
+    shortSetup();
+    E.state.auto.sizeCaps = { "etrade|III|S": { usd: 0, at: Date.now() } };
+    ibkr.scanTypes.length = 0;
+    et.submits.length = 0;
+    fresh("III", 1009, 19, 25, { high: 25, low: 18.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null);
+    assert.strictEqual(et.submits.filter((o) => o.symbol === "III").length, 0, "no order was sent at all");
+    assert.ok(E.state.auto.lastScan.rows.some((r) => r.symbol === "III"), "it is still on the board, just not taken");
+    E.state.auto.sizeCaps = {};
   });
 
   await test("shorting is a switch, and autoLongOnly is read as its inverse", async () => {

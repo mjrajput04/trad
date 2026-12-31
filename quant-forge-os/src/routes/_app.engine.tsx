@@ -455,9 +455,21 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
             </div>
           </div>
           <div className="px-5 py-2 hairline-b text-[11px] text-muted-foreground">
-            Long only · stocks only, no ETFs or funds · the whole US market (NYSE, Nasdaq, AMEX):
-            gainers, most traded, unusual volume. Best = biggest rise × how much heavier than normal
-            it trades, and in regular hours it must be holding near its high.
+            {/* Which way it may trade is a setting now, so this line asks rather
+                than asserting. It said "Long only" through an afternoon of
+                shorts. */}
+            {(() => {
+              const L = auto.allowLongs ?? true;
+              const S = auto.allowShorts ?? !auto.longOnly;
+              if (L && S) return "Risers and fallers, risers tried first";
+              if (S) return "Fallers only — it sells short, it does not buy";
+              if (L) return "Long only";
+              return "Neither side is switched on";
+            })()}
+            {" "}· stocks only, no ETFs or funds · the whole US market (NYSE, Nasdaq, AMEX):
+            gainers, most traded, unusual volume{(auto.allowShorts ?? !auto.longOnly) ? ", losers" : ""}.
+            Best = biggest move × how much heavier than normal it trades, and in regular hours it
+            must be holding the move — a riser near the day's high, a faller near its low.
             {auto.lastScan?.skipped && (
               <span className="num">
                 {" "}Last scan left out {auto.lastScan.skipped.funds} ETF/fund
@@ -509,17 +521,27 @@ function HowItWorks({ auto }: { auto: AutoStatus }) {
         than normal. It looks again every few minutes while a session is open. Stocks only: ETFs and
         funds are thrown out.</>,
     },
+    (auto.allowShorts ?? !auto.longOnly)
+      ? {
+        t: "Risers first, and a faller only when none can be traded",
+        d: <>It tries the day's risers before anything else, and reaches a faller only when not one
+          riser on the board could be traded. A short never opens while anything is held long, so it
+          is never on both sides at once. The sides are not alike: a long can at worst go to zero,
+          while a short has no ceiling on its loss — and with no stop loss set here, the broker ends
+          a short that runs, by margin call, at the worst available price. Either side can be
+          switched off above.</>,
+      }
+      : {
+        t: "It only ever buys",
+        d: <>Long only, while the short side is switched off. It never sells short, so the most a
+          trade can cost is the stock going to zero — never more than was put in.</>,
+      },
     {
-      t: "It only ever buys",
-      d: <>Long only. It never sells short, so the most a trade can cost is the stock going to zero —
-        never more than was put in.</>,
-    },
-    {
-      t: "Best = biggest rise × heaviest trading",
+      t: "Best = biggest move × heaviest trading",
       d: <>A big move on normal volume is noise; a big move on many times the normal volume is people
-        acting. In regular hours it also has to be holding near the day's high, not fading from it.
-        It needs at least +{auto.minMovePct ?? 2}% on the day and a spread no wider
-        than {auto.maxSpreadPct ?? 1}%.</>,
+        acting. In regular hours it also has to be holding the move, not fading from it — a riser
+        near the day's high, a faller near its low. It needs at least {auto.minMovePct ?? 2}% on the
+        day and a spread no wider than {auto.maxSpreadPct ?? 1}%.</>,
     },
     {
       t: "Size: free cash, never borrowed",

@@ -827,6 +827,62 @@ async function decide() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// What the broker will actually accept, learned from being refused
+// ---------------------------------------------------------------------------
+//
+// E*TRADE sets its own margin requirement per security and does not publish
+// it. USAR, a $6 miner, was refused as a SHORT at $33,100 with $36,777 of cash
+// free — in the same minute that TGB was accepted as a LONG at exactly that
+// size, and on a day USAR itself had already been bought three times. So the
+// refusal was not about the account and not about the size in general: it was
+// about shorting THAT stock.
+//
+// Before this, a refusal freed the slot and the next pass sent the identical
+// order, every few minutes, for ever. Nothing below tries to model E*TRADE's
+// rules. It remembers what was refused and asks for half of it next time, for
+// that symbol and that direction only, so one difficult name cannot shrink
+// every other trade. A size the broker accepts clears the memory, and so does
+// six hours passing.
+const SIZE_CAP_MS = 6 * 3600000;
+// What a refusal looks like when it is about money rather than the order.
+const FUNDS_REFUSED_RE = /insufficient funds|buying power|not enough (cash|funds)|exceeds? your/i;
+
+const sizeCapKey = (desk, symbol, dir) =>
+  `${desk}|${String(symbol || "").toUpperCase()}|${dir > 0 ? "L" : "S"}`;
+
+/** The most this desk may commit to this name on this side, or Infinity. */
+function autoSizeCap(desk, symbol, dir) {
+  const caps = state.auto.sizeCaps;
+  const k = sizeCapKey(desk, symbol, dir);
+  const c = caps && caps[k];
+  if (!c) return Infinity;
+  if (Date.now() - c.at > SIZE_CAP_MS) { delete caps[k]; return Infinity; }
+  return c.usd;
+}
+
+/** The broker said no for want of money: ask for half as much next time. */
+function autoRememberRefusal(desk, symbol, dir, triedUsd) {
+  const caps = state.auto.sizeCaps || (state.auto.sizeCaps = {});
+  const half = Math.floor(Math.max(0, triedUsd) / 2);
+  // Below the minimum there is no smaller order worth sending, so the cap is
+  // set to zero and deskMayTake stops offering this name on this side at all.
+  const usd = half >= state.config.autoMinNotionalUsd ? half : 0;
+  caps[sizeCapKey(desk, symbol, dir)] = { usd, at: Date.now() };
+  log("warn",
+    `AUTO ${symbol} ${dir > 0 ? "long" : "short"} at ${deskName(desk)}: ` +
+    `$${Math.round(triedUsd)} refused for want of funds — ` +
+    (usd ? `$${usd} will be tried next time` : "nothing smaller is worth trading, leaving it for now"));
+  save();
+}
+
+/** The broker took it: forget whatever it refused before. */
+function autoClearRefusal(desk, symbol, dir) {
+  const caps = state.auto.sizeCaps;
+  const k = sizeCapKey(desk, symbol, dir);
+  if (caps && caps[k]) { delete caps[k]; save(); }
+}
+
 /**
  * How big a trade this account can actually pay for, in cash.
  *
@@ -837,7 +893,7 @@ async function decide() {
  * forced liquidation. Cash only, and a margin call becomes arithmetically
  * impossible on the resulting position.
  */
-async function autoCashSize(symbol, broker = "ibkr") {
+async function autoCashSize(symbol, broker = "ibkr", dir = 1) {
   // Deliberately the same figure for a short as for a long, though a short
   // does not SPEND cash — it posts collateral. Sizing it off free cash anyway
   // keeps a short no larger than money actually in the account, so the loss
@@ -887,9 +943,15 @@ async function autoCashSize(symbol, broker = "ibkr") {
       `buying power $${bp.toFixed(0)} — not used, it is borrowed money`;
   }
 
+  // ...and never more than the broker has already refused to take for this
+  // name on this side. See autoRememberRefusal: the requirement is the
+  // broker's and is not published, so the only honest source for it is what
+  // the broker has actually said no to.
+  const cap = autoSizeCap(broker, symbol, dir);
   const notional = Math.min(
     room * (cfg.autoFundsPct / 100),
     cfg.autoMaxNotionalUsd,
+    cap,
   );
 
   if (notional < cfg.autoMinNotionalUsd) {
@@ -901,7 +963,10 @@ async function autoCashSize(symbol, broker = "ibkr") {
 
   log("info",
     `auto ${symbol}: sizing $${notional.toFixed(0)} from $${room.toFixed(0)} free cash ` +
-    `at ${broker === "etrade" ? "E*TRADE" : "IBKR"} (${cfg.autoFundsPct}%), no leverage`);
+    `at ${broker === "etrade" ? "E*TRADE" : "IBKR"} (${cfg.autoFundsPct}%), no leverage` +
+    (Number.isFinite(cap) && cap <= notional
+      ? ` — held to $${Math.round(cap)}, what ${deskName(broker)} refused last time halved`
+      : ""));
   return notional;
 }
 
@@ -1994,6 +2059,9 @@ function deskMayTake(desk, c, session) {
   // rest of this pass.
   if (c.dir > 0 && !state.config.autoAllowLongs) return false;
   if (c.dir < 0 && !autoShortAllowedNow()) return false;
+  // This desk has refused this name on this side down to nothing. Offering it
+  // again only buys another refusal and another cycle spent.
+  if (autoSizeCap(desk, c.symbol, c.dir) === 0) return false;
   if (session === "rth") return true;
   if (desk === "etrade") return true; // decided on E*TRADE's own quote
   return c.twoSided === true;
@@ -2151,7 +2219,7 @@ async function autoEnterDesk(t, desk, session, picks) {
   // Cash-only sizing. In practice mode there is no account to read, so the
   // trade is the practice size, under the same hard ceiling a real one has.
   const notional = autoLive()
-    ? await autoCashSize(p.symbol, desk)
+    ? await autoCashSize(p.symbol, desk, p.dir)
     : Math.min(cfg.autoMaxNotionalUsd, cfg.autoPaperNotionalUsd);
   if (!(notional > 0)) return;
 
@@ -2190,7 +2258,16 @@ async function autoEnterDesk(t, desk, session, picks) {
   } else {
     try {
       await autoPlace(pos);
+      // The broker took this size. Whatever it refused before is history.
+      autoClearRefusal(desk, p.symbol, p.dir);
     } catch (e) {
+      // A refusal about MONEY is the broker stating its requirement for this
+      // name, and the same order will be refused again for ever unless the
+      // size changes. Everything else is an order problem or an outage, and
+      // shrinking the trade would be the wrong answer to it.
+      if (FUNDS_REFUSED_RE.test(e.message || "")) {
+        autoRememberRefusal(desk, p.symbol, p.dir, qty * ref);
+      }
       if (desk === "etrade") {
         // An E*TRADE submit is preview -> place -> verify over HTTP, and an
         // error on the way back does not prove the order never landed. Keep
