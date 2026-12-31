@@ -126,8 +126,8 @@ export interface AutoStatus {
   bigProfitUsd: number;
   /** Percent of peak profit given back once past bigProfitUsd. */
   bigTrailPct: number;
-  /** Stated by the engine so no UI can imply leverage is used. */
-  sizing?: "cash-only";
+  /** Which money the engine sizes from, in its own word. See `useMargin`. */
+  sizing?: "cash-only" | "margin";
   /** The desk NEW trades go to. An open position keeps its own (position.broker). */
   broker?: "ibkr" | "etrade";
   /** E*TRADE as the engine sees it: session state, and whether its server token is installed. */
@@ -153,6 +153,15 @@ export interface AutoStatus {
    * which no short could be opened.
    */
   shortReady?: boolean;
+  /**
+   * Whose money a trade spends. False (the default) means sizing comes from
+   * settled cash, and a margin call on the resulting position is impossible:
+   * there is no loan to call. True means it comes from buying power — and
+   * since nothing here sets a stop loss, a forced liquidation becomes the only
+   * stop a losing position would ever have. An engine from before the switch
+   * existed sends nothing, which reads as off, which is what it was.
+   */
+  useMargin?: boolean;
   reentryMinutes: number;
   /**
   * When the switch was last turned on, as epoch ms. Null while it is off — and
@@ -373,6 +382,21 @@ export const setEngineAutoSide = (side: "long" | "short", enabled: boolean) =>
   engineFetch<EngineStatus>("/config", {
     [side === "long" ? "autoAllowLongs" : "autoAllowShorts"]: enabled,
   });
+
+/**
+ * Switch borrowing on or off.
+ *
+ * Off, every trade is sized from cash the account actually holds. On, it is
+ * sized from the broker's buying power, which is the leveraged figure, and the
+ * difference is borrowed. The engine holds a loser for as long as it takes and
+ * sets no stop loss, so a borrowed position is the one shape here that a
+ * broker can close by force, at its own moment and its own price.
+ *
+ * Open positions are not touched either way: this changes the size of the NEXT
+ * trade, nothing already on the books.
+ */
+export const setEngineAutoMargin = (enabled: boolean) =>
+  engineFetch<EngineStatus>("/config", { autoUseMargin: enabled });
 
 /** Close the auto position at market — with no stop, the only exit from a loser. */
 /**

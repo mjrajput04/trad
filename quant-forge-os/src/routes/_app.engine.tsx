@@ -3,14 +3,15 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Activity, AlertTriangle, BookOpen, Bot, Loader2, Lock, Octagon, Power, Radar,
-  TrendingDown, TrendingUp, X,
+  Activity, AlertTriangle, BookOpen, Bot, Landmark, Loader2, Lock, Octagon, Power,
+  Radar, TrendingDown, TrendingUp, Wallet, X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { isControlAccount } from "@/lib/app-flags";
 import { fmtMoney } from "@/lib/market-data";
 import {
-  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto, setEngineAutoDesk, setEngineAutoSide,
+  closeEngineAuto, getEngineStatus, killEngine, setEngineAuto, setEngineAutoDesk,
+  setEngineAutoMargin, setEngineAutoSide,
   type AutoPosition, type AutoStatus, type EngineStatus,
 } from "@/lib/api/engine";
 import { getAllBalances } from "@/lib/api/multi-broker";
@@ -173,6 +174,19 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
     },
     onError: (e: Error) => toast.error(e.message),
   });
+  // Whose money the next trade spends. Off, each trade is sized from cash the
+  // account holds, and no loan exists to be called. On, it is sized from the
+  // broker's buying power, and the part above the cash is borrowed. This page
+  // only sends the flag; the sizing, and the refusal to go past what a broker
+  // says it will allow, are the engine's.
+  const toggleMargin = useMutation({
+    mutationFn: (on: boolean) => setEngineAutoMargin(on),
+    onSuccess: (s, on) => {
+      refresh(s);
+      toast.success(on ? "Margin ON — new trades can use borrowed money" : "Cash only — nothing is borrowed");
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   // BOTH DESKS, like every other page. The auto-trader sizes from free cash,
   // so free cash is the number that decides whether it can trade at all —
@@ -311,6 +325,71 @@ function EngineDashboard({ st }: { st: EngineStatus }) {
               <div className="mt-3 rounded-lg border border-bear/40 bg-bear/10 px-3 py-2 text-[11px] text-bear font-medium flex items-center gap-2">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 Both sides off — what is open is still managed, nothing new will be opened.
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* ---- whose money it spends ----
+          One switch, and the only one on this page that changes what a LOSING
+          trade can do to the account. Off (the default), a trade is sized from
+          cash and the worst case is the money put in. On, it is sized from
+          buying power, the part above the cash is the broker's, and because
+          nothing in this engine sets a stop loss, the broker's own margin call
+          becomes the only stop the position has. */}
+      {(() => {
+        const hasMargin = auto.useMargin !== undefined;
+        const on = auto.useMargin ?? false;
+        return (
+          <div className={cn("rounded-2xl glass p-4", on && "ring-1 ring-warn/40")}>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold">Money</span>
+              <span className="text-[11px] text-muted-foreground">
+                {on
+                  ? "sized from buying power — the part above your cash is borrowed"
+                  : "sized from your own cash · nothing borrowed, so nothing can be called"}
+              </span>
+              <button
+                type="button"
+                disabled={!hasMargin || toggleMargin.isPending}
+                title={hasMargin ? undefined : "This engine build is cash-only — deploy the current nova-engine"}
+                onClick={() => {
+                  if (!on && !window.confirm(
+                    "Use MARGIN for new trades?\n\n" +
+                    "Trades are sized from buying power instead of your cash, so a trade can be several " +
+                    "times larger than the money in the account — and the loss scales with it, not with the cash.\n\n" +
+                    "This engine sets NO STOP LOSS and holds a loser for as long as it takes. On borrowed money that " +
+                    "is the one shape a broker can end itself: a margin call closes the position at the broker's " +
+                    "moment and the broker's price.\n\n" +
+                    "Cash only is the safe setting. Turn this on only if you mean it.",
+                  )) return;
+                  if (on && !window.confirm(
+                    "Back to cash only?\n\nNew trades will be sized from cash again. Anything already open stays " +
+                    "exactly as it is, borrowed money included — this changes the NEXT trade, not this one.",
+                  )) return;
+                  toggleMargin.mutate(!on);
+                }}
+                className={cn(
+                  "ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50",
+                  on
+                    ? "bg-warn/15 text-warn hover:bg-warn/25"
+                    : "bg-surface-2 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {toggleMargin.isPending
+                  ? <Loader2 className="h-3 w-3 animate-spin" />
+                  : on ? <Landmark className="h-3 w-3" /> : <Wallet className="h-3 w-3" />}
+                Margin · {on ? "on" : "off"}
+              </button>
+            </div>
+            {hasMargin && on && (
+              <div className="mt-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn font-medium flex items-start gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px" />
+                <span>
+                  Borrowed money, and no stop loss. A trade that runs against you can be closed by the broker,
+                  at its price — switch this off to go back to spending only what you hold.
+                </span>
               </div>
             )}
           </div>
