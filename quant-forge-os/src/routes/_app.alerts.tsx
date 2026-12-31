@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import {
   AlertTriangle, Loader2, Trophy, Bell, Newspaper,
-  ArrowUpRight, ArrowDownRight, Gauge, Clock, TrendingDown, Lock,
+  ArrowUpRight, ArrowDownRight, Gauge, Clock, Lock,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
 import { TRADING_DISABLED_MESSAGE, useTradingAllowed } from "@/lib/app-flags";
@@ -45,18 +45,6 @@ function sentimentColor(s?: string) {
   if (s === "Bearish") return "text-bear bg-bear/15";
   return "text-muted-foreground bg-surface-2";
 }
-
-// Inverse ETFs rise when the market falls — buying one is a bearish play
-// without a short sale (no borrow, cash account friendly). Shown when a major
-// index is red; the engine's own SHORT alerts cover single names.
-const INVERSE_ETFS = [
-  { symbol: "SH", name: "Inverse S&P 500 (1x)" },
-  { symbol: "PSQ", name: "Inverse NASDAQ-100 (1x)" },
-  { symbol: "DOG", name: "Inverse Dow 30 (1x)" },
-  { symbol: "SQQQ", name: "Inverse NASDAQ-100 (3x)" },
-  { symbol: "SPXU", name: "Inverse S&P 500 (3x)" },
-  { symbol: "SDOW", name: "Inverse Dow 30 (3x)" },
-];
 
 function Alerts() {
   const { data, isLoading, isError, error } = useQuery({
@@ -152,22 +140,17 @@ function Alerts() {
   const nowPrice = (sym: string) => quoteBySym.get(sym)?.price;
 
   // Real-time IBKR prices for EVERY symbol we render — held positions, every
-  // alert, the best trade, and the inverse ETFs. The free TradeScope/Yahoo feed periodically
+  // alert and the best trade. The free TradeScope/Yahoo feed periodically
   // FREEZES mid-session (all symbols stall for 20-30 min) which leaves every
   // card stuck on an old price; even when fresh it lags a few minutes and its
   // P&L is a separate cached snapshot (a held card once showed "Now 171.63"
   // beside "-$303" while the stock was really 174+). IBKR's snapshot is the
   // real, tradeable price and stays live through Yahoo outages — so we pull it
   // for the whole page and recompute held P&L from the SAME number.
-  // The inverse ETFs ride along in this SAME call. They used to have a poll of
-  // their own, so the gateway got two overlapping snapshot requests every few
-  // seconds for one page; one connection per request (keep-alive to the gateway
-  // is off on purpose) is exactly what makes it stall.
   const displaySyms = [...new Set([
     ...positions.filter((p) => p.quantity !== 0).map((p) => p.symbol),
     ...(data?.alerts ?? []).map((a) => a.symbol).filter(Boolean),
     ...(data?.bestTrade?.symbol ? [data.bestTrade.symbol] : []),
-    ...INVERSE_ETFS.map((e) => e.symbol),
   ])].sort();
   // The key no longer carries the symbol list. It changed on every 20s rescan,
   // and a new key is a BRAND-NEW query to React Query: no data while it loads,
@@ -185,7 +168,6 @@ function Alerts() {
     retry: 1,
     retryDelay: 400,
   });
-  const etfBySym = new Map(ibkrQuotes.map((q) => [q.symbol, q]));
   // Persistent last-known IBKR price per symbol. The brokerage session flaps
   // (snapshot 500s for a beat) and the query key changes every ~20s as alerts
   // rescan — either one blanks ibkrQuotes momentarily, and WITHOUT persistence
@@ -256,26 +238,8 @@ function Alerts() {
     });
   };
 
-  // Same silent quality-gate as buy alerts: a short play only appears while it
-  // is genuinely WORKING — the inverse ETF is up ≥0.2% AND above today's open
-  // (its index is actually falling). Nothing strong → the whole section hides.
-  // EXCEPTION: an ETF you actually HOLD stays visible until you sell it.
-  const strongEtfs = [...INVERSE_ETFS]
-    .map((e) => {
-      const q = etfBySym.get(e.symbol);
-      const anchor = q?.open || q?.prevClose || 0;
-      const strong = !!q && q.last > 0 && (q.changePct ?? 0) >= 0.2 && anchor > 0 && q.last >= anchor;
-      return { ...e, q, strong, owned: ownedBySym.get(e.symbol) ?? 0 };
-    })
-    .filter((x) => x.strong || x.owned !== 0)
-    .sort((a, b) => (b.q?.changePct ?? 0) - (a.q?.changePct ?? 0));
-
   const INDEX_SYMS = ["SPY", "QQQ", "DIA", "IWM"];
   const indices = (quotesData?.quotes ?? []).filter((q) => INDEX_SYMS.includes(q.symbol));
-
-  // Market direction from the major indices — used to surface downside plays.
-  const indexAvg = indices.length ? indices.reduce((a, q) => a + (q.changePct || 0), 0) / indices.length : 0;
-  const marketDown = indices.length > 0 && indexAvg < -0.05;
 
   // Defensive locals + validity: only keep alerts/best-trade with real levels
   // (the engine occasionally emits an empty best-trade → "Score NaN / $0.00").
@@ -324,8 +288,10 @@ function Alerts() {
     (p) =>
       p.quantity !== 0 &&
       p.assetClass === "STK" &&
-      !cardSyms.has(p.symbol) &&
-      !INVERSE_ETFS.some((e) => e.symbol === p.symbol)
+      // No exclusion for inverse ETFs any more. They used to be left out
+      // because they had a section of their own; with that gone, one you hold
+      // would have appeared nowhere on the page.
+      !cardSyms.has(p.symbol)
   );
 
   const rawBest = data?.bestTrade;
@@ -402,85 +368,6 @@ function Alerts() {
               pos={livePos(bestTrade.symbol)}
               {...cardActions(bestTrade)}
             />
-          )}
-
-          {/* ---- Inverse-ETF plays — ONLY while genuinely strong, else hidden ---- */}
-          {strongEtfs.length > 0 && (
-          <section className="rounded-2xl glass p-5 border border-bear/30">
-            <div className="flex items-center gap-2">
-              <TrendingDown className="h-4 w-4 text-bear" />
-              <h2 className="text-sm font-semibold">
-                {strongEtfs.some((e) => e.strong)
-                  ? <>Market falling{marketDown ? ` (${indexAvg.toFixed(2)}%)` : ""} — {strongEtfs.filter((e) => e.strong).length} inverse-ETF play{strongEtfs.filter((e) => e.strong).length > 1 ? "s" : ""} working</>
-                  : <>Your inverse-ETF holdings</>}
-              </h2>
-            </div>
-            <p className="text-[11px] text-muted-foreground mt-1 mb-3">
-              Bearish without shorting: these go UP when the market falls, so buying one bets the market DOWN with no borrow
-              (all {brokerInfo().short}-tradable). Single-stock shorts come as SHORT alerts below. 3x versions move faster and are riskier.
-            </p>
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-              {strongEtfs
-                .map((e) => {
-                  const q = e.q;
-                  const now = q?.last || nowPrice(e.symbol) || 0;
-                  const chg = q?.changePct;
-                  const active = e.strong;
-                  const owned = e.owned;
-                  // Play levels anchored to today's open: target +3%, stop -2% —
-                  // the same defaults the trade popup suggests.
-                  const base = q?.open || q?.prevClose || now;
-                  const entry = base > 0 ? +base.toFixed(2) : 0;
-                  const target = entry > 0 ? +(entry * 1.03).toFixed(2) : 0;
-                  const stopL = entry > 0 ? +(entry * 0.98).toFixed(2) : 0;
-                  return (
-                    <div key={e.symbol} className={`rounded-2xl p-4 flex flex-col gap-3 ${active ? "glass border border-bull/25" : "glass"}`}>
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Link to="/stock/$symbol" params={{ symbol: e.symbol }} className="text-lg font-bold hover:text-primary transition" title="Open chart">
-                            {e.symbol}
-                          </Link>
-                          {active && <span className="rounded bg-bull/15 text-bull text-[9px] font-bold px-1.5 py-0.5">ACTIVE</span>}
-                          <PosBadge qty={owned} />
-                        </div>
-                        {chg != null && (
-                          <span className={`text-xs num font-semibold ${chg >= 0 ? "text-bull" : "text-bear"}`}>{pct(chg)}</span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-muted-foreground -mt-2">{e.name}</div>
-
-                      {entry > 0 ? (
-                        <>
-                          <div className="flex gap-2">
-                            <Level label="Entry" value={entry} tone="info" />
-                            <Level label="Target" value={target} sub="+3.00%" tone="bull" />
-                            <Level label="Stop" value={stopL} sub="-2.00%" tone="bear" />
-                          </div>
-                          <LevelBar entry={entry} target={target} stop={stopL} now={now || undefined} />
-                          <YourPosition pos={livePos(e.symbol)} />
-                          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                            <span>Bearish play · rises when the market falls</span>
-                            {now > 0 && <span className="num">Now {money(now)}</span>}
-                          </div>
-                        </>
-                      ) : (
-                        <div className="text-[11px] text-muted-foreground py-2">Log in to {brokerInfo().short} for live levels.</div>
-                      )}
-
-                      <TradeButtons
-                        qty={owned}
-                        onBuy={() =>
-                          owned < 0
-                            ? openCover(e.symbol)
-                            : setTrade({ symbol: e.symbol, side: "BUY", defaults: now > 0 ? { price: now, stop: +(now * 0.98).toFixed(2), takeProfit: +(now * 1.03).toFixed(2) } : undefined })
-                        }
-                        onSell={() => openSell(e.symbol)}
-                      />
-                    </div>
-                  );
-                })}
-            </div>
-          </section>
           )}
 
           {/* ---- Stock Alerts (long and short) ---- */}
