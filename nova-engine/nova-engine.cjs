@@ -183,6 +183,20 @@ const DEFAULT_CONFIG = {
   // and MP the same way. Each round trip pays the spread twice and re-enters
   // higher, which is how a profitable exit becomes a worse position.
   autoSymbolCooldownMin: 0,
+  // How many times one name may be entered in an ET day.
+  //
+  // It was effectively 1: traded once, blocked until tomorrow. That is too
+  // blunt on a day when the whole board is five names and the engine has
+  // already been right about all five — 2026-12-31 ended with TGB, HBM, YOU,
+  // USAR and IONQ all closed in profit, all five still the only qualifying
+  // names on the board, and the desk sitting flat for the rest of the session
+  // because of a rule meant to stop churn.
+  //
+  // The second go has to be EARNED, and that is the other half of this rule
+  // (see autoCoolingSymbols): a name that lost is finished for the day, first
+  // trade or not. Re-entering a loser is the churn the original rule existed
+  // to stop; re-entering a name the engine read correctly is not.
+  autoMaxEntriesPerDay: 2,
   autoWarnPct: 5,           // warn by push+mail when an open auto trade is this far down
 
   // ---- when AUTO may trade -------------------------------------------
@@ -218,7 +232,7 @@ const LIMITS = {
   autoMinProfitUsd: [10, 5000], autoGiveBackUsd: [5, 2000],
   autoBigProfitUsd: [50, 20000], autoBigTrailPct: [5, 60],
   autoReentryMinutes: [0, 240], autoWarnPct: [1, 50],
-  autoSymbolCooldownMin: [0, 1440],
+  autoSymbolCooldownMin: [0, 1440], autoMaxEntriesPerDay: [1, 5],
   autoMinMovePct: [0.2, 30], autoMaxSpreadPct: [0.05, 5], autoLimitSlipPct: [0.05, 3],
   autoMinRangePos: [0, 1], autoMinRvol: [0, 20],
 };
@@ -306,6 +320,19 @@ for (const k of ["autoUseMargin", "autoAllowLongs", "autoAllowShorts"]) {
   if (typeof state.config[k] !== "boolean") state.config[k] = DEFAULT_CONFIG[k];
 }
 state.config.autoLongOnly = !state.config.autoAllowShorts;
+
+// A count, not a flag, and it decides how often money is put at risk in one
+// name — so it is clamped to its bounds here rather than trusted. A saved
+// config written before it existed has nothing to clamp and keeps the default.
+{
+  const [lo, hi] = LIMITS.autoMaxEntriesPerDay;
+  // Number(), not num(): this runs at load time and num is declared further
+  // down the file, so reaching for it here is a reference error at boot.
+  const n = Math.round(Number(state.config.autoMaxEntriesPerDay));
+  state.config.autoMaxEntriesPerDay = Number.isFinite(n) && n >= lo && n <= hi
+    ? n
+    : DEFAULT_CONFIG.autoMaxEntriesPerDay;
+}
 
 // One-time move off the single-desk setting. A saved config that only knew
 // autoBroker had exactly one desk working and the other idle; both are turned
@@ -1475,29 +1502,58 @@ const autoHeldSymbols = () =>
   new Set(autoOpenPositions().map((p) => String(p.symbol || "").toUpperCase()));
 
 /**
- * Names AUTO has already traded and should leave alone for now.
+ * Names AUTO should leave alone for now, and why.
  *
  * Built from state.auto.closed rather than a separate list, so it survives a
  * restart for free and cannot drift out of step with what was actually
- * traded. Both desks share one set: buying a name at E*TRADE because IBKR
+ * traded. Both desks share one count: buying a name at E*TRADE because IBKR
  * just sold it is the same round trip wearing a different hat.
  *
- * autoSymbolCooldownMin = 0 means the rest of the ET day, matching the same
- * convention autoReentryMinutes already uses.
+ * Three ways a name goes on this list, and they are not the same rule:
+ *
+ *   lost     it closed down today. Finished for the day whatever the count
+ *            says. The engine read that name wrong once and the board is
+ *            ranked by movement, so the loser is usually still near the top
+ *            of it — this is the rule that stops the same wrong read being
+ *            paid for twice.
+ *   count    it has been entered autoMaxEntriesPerDay times today (2). A
+ *            correct read earns a second go and nothing earns a third.
+ *   waiting  autoSymbolCooldownMin is set and the last exit is inside that
+ *            window. A plain timer, and it applies on top of the above, not
+ *            instead: "no more than twice a day" holds at any cooldown.
+ *
+ * Returns a Map of symbol -> "lost" | "count" | "waiting" so a caller can say
+ * which it was; a Set would make a name the engine is finished with look
+ * identical to one it is merely waiting on.
  */
-function autoCoolingSymbols(t = et()) {
+function autoCoolingReasons(t = et()) {
   const mins = state.config.autoSymbolCooldownMin;
-  const out = new Set();
+  const max = Math.max(1, Math.round(num(state.config.autoMaxEntriesPerDay) || 1));
+  const out = new Map();
+  const today = new Map();   // symbol -> { n, lost }
   for (const p of state.auto.closed) {
     const sym = String(p.symbol || "").toUpperCase();
     if (!sym || !p.closed) continue;
-    if (mins > 0) {
-      if (p.closed >= Date.now() - mins * 60000) out.add(sym);
-    } else if (et(new Date(p.closed)).key === t.key) {
-      out.add(sym);
-    }
+    // A plain timer, measured from the exit, whatever day it falls in.
+    if (mins > 0 && p.closed >= Date.now() - mins * 60000) out.set(sym, "waiting");
+    if (et(new Date(p.closed)).key !== t.key) continue;
+    const e = today.get(sym) || { n: 0, lost: false };
+    e.n += 1;
+    // Scratch counts as lost: a second go is for a read that was RIGHT, and
+    // a round trip that made nothing was not. pnl is already net of costs.
+    if (!(num(p.pnl) > 0)) e.lost = true;
+    today.set(sym, e);
+  }
+  for (const [sym, e] of today) {
+    if (e.lost) out.set(sym, "lost");
+    else if (e.n >= max && out.get(sym) !== "lost") out.set(sym, "count");
   }
   return out;
+}
+
+/** Just the names, for the callers that only need to exclude them. */
+function autoCoolingSymbols(t = et()) {
+  return new Set(autoCoolingReasons(t).keys());
 }
 
 /** Is the auto-trader allowed to open something right now? */
@@ -2175,11 +2231,14 @@ async function autoEnterDesk(t, desk, session, picks) {
   // bigger position with extra steps, and it doubles the concentration that
   // one-trade-at-a-time exists to limit.
   //
-  // And nothing already traded today: see autoCoolingSymbols. The scan is
+  // And nothing the day is finished with: see autoCoolingReasons. The scan is
   // ranked by how far a name has moved, so the stock just sold is usually
   // still top of the list — left to itself the engine buys it straight back.
+  // Twice is allowed and only after a win, which is the difference between
+  // taking the same good read again and paying for the same bad one twice.
   const taken = autoHeldSymbols();
-  const cooling = autoCoolingSymbols(t);
+  const coolingWhy = autoCoolingReasons(t);
+  const cooling = new Set(coolingWhy.keys());
   const sym = (c) => String(c.symbol || "").toUpperCase();
   // Only the names THIS desk could trade. The IBKR desk needs IBKR's book
   // outside regular hours; the E*TRADE desk is answered by E*TRADE's own
@@ -2204,10 +2263,22 @@ async function autoEnterDesk(t, desk, session, picks) {
     }
     // Say which it was, or a desk that is deliberately standing down looks
     // identical to one that found nothing at all.
+    // Say which rule held each one back. "Already traded today" covered three
+    // different situations and made a name that is finished look the same as
+    // one that is merely waiting on a clock.
     const blocked = usable.filter((c) => cooling.has(sym(c))).map(sym);
     if (blocked.length) {
       const mins = state.config.autoSymbolCooldownMin;
-      autoSay(desk, `${blocked.join(", ")} already traded ${mins > 0 ? `in the last ${mins} min` : "today"} — waiting for a different name`);
+      const max = state.config.autoMaxEntriesPerDay;
+      const pick = (r) => blocked.filter((x) => coolingWhy.get(x) === r);
+      const parts = [];
+      const lost = pick("lost");
+      const count = pick("count");
+      const waiting = pick("waiting");
+      if (lost.length) parts.push(`${lost.join(", ")} lost today — done with ${lost.length > 1 ? "them" : "it"} until tomorrow`);
+      if (count.length) parts.push(`${count.join(", ")} already traded ${max}× today`);
+      if (waiting.length) parts.push(`${waiting.join(", ")} traded in the last ${mins} min`);
+      autoSay(desk, `${parts.join(" · ")} — waiting for a different name`);
     }
     return;
   }
@@ -3443,6 +3514,9 @@ function autoPosView(pos) {
 // hour other than this one — which is how they are tested, and the only way a
 // difference that only shows up at 02:00 can be checked at all.
 function autoStatus(nowEt = et()) {
+  // Walked once: this status is polled by every open page, several times a
+  // minute, and it reads the whole closed list.
+  const coolingWhy = autoCoolingReasons(nowEt);
   // `pos` is kept for clients that still read a single position — the Flutter
   // app, and anything else written before the desks became independent. It is
   // whichever one is open, or the first of two. Everything current reads
@@ -3504,9 +3578,13 @@ function autoStatus(nowEt = et()) {
     shortReady: autoShortAllowedNow(),
     reentryMinutes: cfg.autoReentryMinutes,
     symbolCooldownMin: cfg.autoSymbolCooldownMin,
+    // How many times one name may be entered in a day, and why each name
+    // currently on the list is on it: "lost" | "count" | "waiting".
+    maxEntriesPerDay: cfg.autoMaxEntriesPerDay,
+    coolingWhy: Object.fromEntries(coolingWhy),
     // What is sitting out right now, so the page can say why a name that is
     // clearly top of the scan is not being bought.
-    cooling: [...autoCoolingSymbols(nowEt)],
+    cooling: [...coolingWhy.keys()],
     // When it may trade, and what it hunts for. The page shows these rather
     // than the old 09:36 / 09:45 / 15:55 schedule, which AUTO no longer uses.
     premarket: !!cfg.autoPremarket,
@@ -3953,7 +4031,7 @@ module.exports = {
   autoDecide, autoManage, autoCloseManual, autoStatus, setConfig, autoScan, autoSayState,
   // The trail level, exported so the "never exits at a loss" rule can be
   // tested on the arithmetic itself rather than inferred from a position.
-  autoTrailLevelUsd, autoCoolingSymbols, autoUniverseReset,
+  autoTrailLevelUsd, autoCoolingSymbols, autoCoolingReasons, autoUniverseReset,
   // The session clock: it decides when real orders may be sent, so it is tested.
   // deskSessionNow / deskOpensAt are the per-desk half of it — the two desks
   // keep different hours and every entry, stop and status line turns on that.

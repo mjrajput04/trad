@@ -1428,8 +1428,8 @@ async function test(name, fn) {
     quote(1002, 104, 95);         // BBB moving again, and BBB is cooling
     await E.autoDecide(T(600));
     assert.strictEqual(posAt("ibkr"), null);
-    assert.match(noteFor("ibkr").text, /already traded/,
-      `the card must name the reason: ${noteFor("ibkr").text}`);
+    assert.match(noteFor("ibkr").text, /BBB traded in the last 60 min/,
+      `the card must name the stock and the rule: ${noteFor("ibkr").text}`);
     E.setConfig({ autoSymbolCooldownMin: 0 });
   });
 
@@ -2478,6 +2478,119 @@ async function test(name, fn) {
     E.setConfig({ autoAllowShorts: false });            // and the new one
     assert.strictEqual(E.state.config.autoLongOnly, true);
     assert.strictEqual(E.autoStatus().allowShorts, false);
+  });
+
+  // ------------------------------------------------- twice a day, once earned
+  //
+  // The old rule was: traded once, blocked until tomorrow. 2026-12-31 is the
+  // case against it — five names on the whole board, all five closed in
+  // profit, and the desk flat for the rest of the session with nothing left it
+  // was allowed to touch. The new rule lets a name be taken a second time and
+  // only a second time, and only when the first one was right.
+
+  // An exit "today", where today is the fake clock's day: T(600) is
+  // 2026-12-21 at 10:00 ET, which is 15:00 UTC. Reading the real wall clock
+  // here would put these trades on a different ET day from the one the engine
+  // is being told it is, and every count would come back zero.
+  const closedToday = (hourEt = 10) => Date.UTC(2026, 11, 21, hourEt + 5, 0, 0);
+  const closedDaysAgo = (n) => Date.UTC(2026, 11, 21 - n, 15, 0, 0);
+
+  await test("a winner may be taken a second time the same day", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 2, autoMaxNotionalUsd: 50000 });
+    shortSetup();
+    E.state.auto.closed = [{ symbol: "AAA", closed: closedToday(9), pnl: 92.22 }];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "AAA", "the name the engine read right is taken again");
+    E.state.auto.positions.etrade = null;
+    E.state.auto.closed = [];
+  });
+
+  await test("and not a third time, however well both went", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 2 });
+    shortSetup();
+    E.state.auto.closed = [
+      { symbol: "AAA", closed: closedToday(9), pnl: 92.22 },
+      { symbol: "AAA", closed: closedToday(10), pnl: 140.5 },
+    ];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "two is the limit");
+    assert.match(noteFor("etrade").text, /AAA already traded 2× today/,
+      `and the card says so: ${noteFor("etrade").text}`);
+    E.state.auto.closed = [];
+  });
+
+  await test("a loser is finished for the day on the first trade, not the second", async () => {
+    // BILI, -$672.20. The board is ranked by movement, so a name that just
+    // went wrong is usually still near the top of it; letting the count alone
+    // decide would buy the same wrong read straight back.
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 2 });
+    shortSetup();
+    E.state.auto.closed = [{ symbol: "AAA", closed: closedToday(9), pnl: -672.2 }];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "one loss and the name is done");
+    assert.match(noteFor("etrade").text, /AAA lost today/,
+      `and the card says which rule it was: ${noteFor("etrade").text}`);
+    assert.strictEqual(E.autoCoolingReasons(T(600)).get("AAA"), "lost");
+    E.state.auto.closed = [];
+  });
+
+  await test("a win then a loss closes the name too, with one entry left unused", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 3 });
+    shortSetup();
+    E.state.auto.closed = [
+      { symbol: "AAA", closed: closedToday(9), pnl: 92.22 },
+      { symbol: "AAA", closed: closedToday(10), pnl: -310 },
+    ];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "the loss ends it, not the count");
+    assert.strictEqual(E.autoCoolingReasons(T(600)).get("AAA"), "lost", "and 'lost' is what it reports");
+    E.setConfig({ autoMaxEntriesPerDay: 2 });
+    E.state.auto.closed = [];
+  });
+
+  await test("a scratch is not a win: nothing was read right, so there is no second go", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 2 });
+    shortSetup();
+    E.state.auto.closed = [{ symbol: "AAA", closed: closedToday(9), pnl: 0 }];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "a round trip that made nothing earns nothing");
+    E.state.auto.closed = [];
+  });
+
+  await test("the minute cooldown still holds on top: twice a day is not twice a minute", async () => {
+    shortSetup();                      // this resets the cooldown, so set it after
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoMaxEntriesPerDay: 2,
+      autoSymbolCooldownMin: 60 });
+    E.state.auto.closed = [{ symbol: "AAA", closed: Date.now() - 5 * 60000, pnl: 92.22 }];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "a second go is allowed, but not five minutes later");
+    assert.strictEqual(E.autoCoolingReasons(T(600)).get("AAA"), "waiting");
+    E.setConfig({ autoSymbolCooldownMin: 0 });
+    E.state.auto.closed = [];
+  });
+
+  await test("yesterday's loss is yesterday's: the day starts clean", async () => {
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: false, autoSymbolCooldownMin: 0,
+      autoMaxEntriesPerDay: 2, autoMaxNotionalUsd: 50000 });
+    shortSetup();
+    E.state.auto.closed = [{ symbol: "AAA", closed: closedDaysAgo(3), pnl: -672.2 }];
+    fresh("AAA", 1001, 26, 25, { high: 26, low: 24.9 });
+    await E.autoDecide(T(600));
+    assert.ok(posAt("etrade") && posAt("etrade").symbol === "AAA", "a new day, and nothing is held against it");
+    E.state.auto.positions.etrade = null;
+    E.state.auto.closed = [];
   });
 
   // ---------------------------------------------------------------- margin
