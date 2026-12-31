@@ -37,7 +37,7 @@ const realSetTimeout = global.setTimeout;
 global.setTimeout = (fn, ms, ...a) => realSetTimeout(fn, (ms || 0) / 50, ...a);
 
 // ------------------------------------------------------------------ fake IBKR
-const ibkr = { quotes: new Map(), movers: [], orders: [], scanTypes: [], info: new Map(),
+const ibkr = { quotes: new Map(), movers: [], moversByType: {}, orders: [], scanTypes: [], info: new Map(),
   summaryFail: 0, summaryCalls: 0, portfolioPrimed: 0, rejectStopOutsideRth: false, stopRejects: 0,
   cancels: [], holdings: new Map(),
   // IBKR's executions, as /iserver/account/trades sends them.
@@ -84,7 +84,10 @@ global.fetch = async (url, opts = {}) => {
     if (p === "/iserver/accounts") return json({ selectedAccount: "U1", accounts: ["U1"] });
     if (p === "/iserver/scanner/run") {
       ibkr.scanTypes.push(body.type);
-      return json({ contracts: ibkr.movers.map((m) => ({ con_id: m.conid, symbol: m.symbol, company_name: m.name || m.symbol + " Corp", sec_type: "STK" })) });
+      // Every list answers with the same names unless a test gives one its
+      // own, which is how the universe cap can be made to bite one side.
+      const list = ibkr.moversByType[body.type] || ibkr.movers;
+      return json({ contracts: list.map((m) => ({ con_id: m.conid, symbol: m.symbol, company_name: m.name || m.symbol + " Corp", sec_type: "STK" })) });
     }
     const info = p.match(/^\/iserver\/contract\/(\d+)\/info$/);
     if (info) return json(ibkr.info.get(Number(info[1])) || { instrument_type: "STK" });
@@ -143,7 +146,10 @@ global.fetch = async (url, opts = {}) => {
       for (const s of want) {
         const own = et.quotes.get(s);
         if (own) { out.push({ symbol: s, quoteStatus: "REALTIME", ...own }); continue; }
-        const m = (ibkr.movers || []).find((x) => String(x.symbol).toUpperCase() === s);
+        // Every name IBKR's scanners know about, not just the default list:
+        // a test that gives one scan its own names still needs them quoted.
+        const known = [].concat(ibkr.movers || [], ...Object.values(ibkr.moversByType || {}));
+        const m = known.find((x) => String(x.symbol).toUpperCase() === s);
         const q = m && ibkr.quotes.get(m.conid);
         if (!q) continue;
         const last = Number(q[31]);
@@ -2295,6 +2301,80 @@ async function test(name, fn) {
     assert.ok(p && p.symbol === "HHH" && p.dir === -1, "the long could not be filled, so the short is");
     et.quotes.clear();
     E.state.auto.positions.etrade = null;
+  });
+
+  await test("longs switched off: a riser is no candidate, and the gainers are not asked for", async () => {
+    E.setConfig({ autoAllowLongs: false, autoAllowShorts: true });
+    shortSetup();
+    assert.strictEqual(E.autoStatus().allowLongs, false);
+    fresh("CCC", 1003, 26, 25, { high: 26, low: 24.9 });   // up 4%, flawless long
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null, "nothing was bought");
+    assert.ok(!ibkr.scanTypes.includes("TOP_PERC_GAIN"), `gainers were asked for: ${ibkr.scanTypes.join(",")}`);
+    assert.ok(ibkr.scanTypes.includes("MOST_ACTIVE"), "but the lists both sides use still are");
+  });
+
+  await test("short only: the faller is taken while the riser beside it is ignored", async () => {
+    E.setConfig({ autoAllowLongs: false, autoAllowShorts: true });
+    shortSetup();
+    fresh("CCC", 1003, 26, 25, { high: 26, low: 24.9 });    // the riser
+    quote(1004, 19, 25, { high: 25, low: 18.9 });            // DDD, the faller
+    await E.autoDecide(T(600));
+    const p = posAt("etrade");
+    assert.ok(p && p.symbol === "DDD" && p.dir === -1, "the short, with the long switched off");
+    assert.ok(!E.state.auto.lastScan.rows.some((r) => r.symbol === "CCC"), "the riser never reached the board");
+    E.state.auto.positions.etrade = null;
+  });
+
+  await test("both sides off: no scan is run at all, and the card says which it is", async () => {
+    E.setConfig({ autoAllowLongs: false, autoAllowShorts: false });
+    shortSetup();
+    fresh("CCC", 1003, 26, 25, { high: 26, low: 24.9 });
+    quote(1004, 19, 25, { high: 25, low: 18.9 });
+    await E.autoDecide(T(600));
+    assert.strictEqual(posAt("etrade"), null);
+    assert.strictEqual(ibkr.scanTypes.length, 0, `the scanner was called: ${ibkr.scanTypes.join(",")}`);
+    const note = E.autoStatus().desks.find((d) => d.id === "etrade").note;
+    assert.ok(/both switched off/i.test(note.text), note.text);
+  });
+
+  await test("the losers get a reserved share of the universe, or the short side gets nothing", async () => {
+    // The lists are asked for in order and the first AUTO_UNIVERSE_MAX names
+    // kept; the losers list is asked for LAST. With enough risers ahead of it
+    // its names fell off the end of the universe and were never even quoted,
+    // so shorting was on, the scan dutifully asked, and the board stayed empty.
+    E.setConfig({ autoAllowLongs: true, autoAllowShorts: true });
+    shortSetup();
+    const ups = Array.from({ length: 130 }, (_, i) => ({ conid: 5001 + i, symbol: `UP${i + 1}` }));
+    const downs = Array.from({ length: 10 }, (_, i) => ({ conid: 6001 + i, symbol: `DN${i + 1}` }));
+    ibkr.moversByType.TOP_PERC_GAIN = ups;
+    for (const m of ups) quote(m.conid, 10, 10);                         // flat: none of them qualifies
+    for (const m of downs) quote(m.conid, 19, 25, { high: 25, low: 18.9 });
+    try {
+      // First, the old behaviour: the losers list simply not reached.
+      ibkr.moversByType.TOP_PERC_LOSE = downs;
+      E.state.auto.positions.ibkr = null;
+      E.state.auto.positions.etrade = null;
+      E.state.auto.lastScanAt = {};
+      E.state.auto.lastEntryKey = {};
+      E.autoUniverseReset();
+      await E.autoDecide(T(600));
+      const board = E.state.auto.lastScan.rows.map((r) => r.symbol);
+      assert.ok(board.some((sb) => /^DN/.test(sb)),
+        `130 risers ahead of them and the fallers still reached the board, got: ${board.join(",") || "(empty)"}`);
+      // The reservation is a floor, not a split: the rest keep every place the
+      // fallers do not need, so the universe is still full at 120.
+      assert.strictEqual(E.state.auto.lastScan.scanned, 120);
+      assert.strictEqual(board.filter((sb) => /^DN/.test(sb)).length, 10, "all ten of them, not a token few");
+      const p = posAt("etrade");
+      assert.ok(p && /^DN/.test(p.symbol) && p.dir === -1, "and one of them was traded");
+      E.state.auto.positions.etrade = null;
+    } finally {
+      delete ibkr.moversByType.TOP_PERC_GAIN;
+      delete ibkr.moversByType.TOP_PERC_LOSE;
+      for (const m of [...ups, ...downs]) ibkr.quotes.delete(m.conid);
+      E.autoUniverseReset();
+    }
   });
 
   await test("shorting is a switch, and autoLongOnly is read as its inverse", async () => {

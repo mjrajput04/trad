@@ -146,7 +146,11 @@ const DEFAULT_CONFIG = {
   // (autoShortAllowedNow). So the short side is what AUTO does instead of
   // sitting idle, never what it does in preference to a long.
   //
-  // It remains a switch, so it can be turned off again, and off means off.
+  // Both sides are switches, so either can be turned off again, and off means
+  // off. Both off is allowed and means what it says: keep looking after what
+  // is open, start nothing new. It is not the same as disarming, which also
+  // stops the clock on re-entry and says so on every card.
+  autoAllowLongs: true,
   autoAllowShorts: true,
   autoLongOnly: false,      // derived from autoAllowShorts; kept for status readers.
   // What "the best name" has to show in regular hours (see autoScan):
@@ -282,8 +286,8 @@ if (!state.config.autoShortsV1) {
 }
 // autoLongOnly is a READING of autoAllowShorts, never a second source of
 // truth: an old saved state carries the flag but not the switch.
-if (typeof state.config.autoAllowShorts !== "boolean") {
-  state.config.autoAllowShorts = DEFAULT_CONFIG.autoAllowShorts;
+for (const k of ["autoAllowLongs", "autoAllowShorts"]) {
+  if (typeof state.config[k] !== "boolean") state.config[k] = DEFAULT_CONFIG[k];
 }
 state.config.autoLongOnly = !state.config.autoAllowShorts;
 
@@ -616,20 +620,33 @@ const SCANS = ["HIGH_OPEN_GAP", "LOW_OPEN_GAP", "TOP_PERC_GAIN", "TOP_PERC_LOSE"
 // AUTO's net, across every major US exchange (STK.US.MAJOR). The two GAP
 // scanners are left out on purpose: a gap is a fact about the opening auction,
 // so they say nothing at 05:00 or at 18:00, which are hours AUTO trades.
-// What is rising and what the money is going into: % gainers, the most traded
-// by shares and by dollars, unusual volume and the fastest volume. After the
-// close IBKR keeps a separate after-hours gainers list, added in that session.
-const AUTO_SCANS = ["TOP_PERC_GAIN", "MOST_ACTIVE", "MOST_ACTIVE_USD", "HOT_BY_VOLUME", "TOP_VOLUME_RATE"];
-const AUTO_SCANS_POST = ["TOP_AFTER_HOURS_PERC_GAIN"];
-// Today's losers. Asked for ONLY while shorting is switched on: it is a paced
-// request per refresh and a hundred names of market-data line, spent on a side
-// that cannot be traded otherwise. MOST_ACTIVE and the volume lists already
-// carry fallers, so this adds the ones that are down hardest rather than the
-// whole other half of the market.
+//
+// Split by which side can use them, because each side can now be switched off
+// and a list only one side can trade is a wasted paced request when that side
+// is off.
+//
+//   UP      — risers only. Nothing in these can ever be a short.
+//   NEUTRAL — "what the money is in": heaviest by shares and by dollars,
+//             unusual volume, fastest volume. These carry risers AND fallers,
+//             so both sides use them.
+//   DOWN    — today's losers, the mirror of TOP_PERC_GAIN.
+const AUTO_SCANS_UP = ["TOP_PERC_GAIN"];
+const AUTO_SCANS_NEUTRAL = ["MOST_ACTIVE", "MOST_ACTIVE_USD", "HOT_BY_VOLUME", "TOP_VOLUME_RATE"];
+// After the close IBKR keeps a separate after-hours gainers list, added in
+// that session. There is no after-hours losers list to mirror it with.
+const AUTO_SCANS_UP_POST = ["TOP_AFTER_HOURS_PERC_GAIN"];
 const AUTO_SCANS_DOWN = ["TOP_PERC_LOSE"];
-// 120, not more: IBKR serves about 100 market-data lines at once, and the
-// gainers scan runs first, so the strongest names are always inside the cap.
+// 120, not more: IBKR serves about 100 market-data lines at once.
 const AUTO_UNIVERSE_MAX = 120;
+// ...of which the losers list is GUARANTEED this many whenever both sides are
+// on. Without a reservation the short side got nothing at all: the lists are
+// asked for in order and the first 120 names kept, the losers scan runs last,
+// and the four or five lists ahead of it already fill the cap on their own. So
+// shorting was switched on, the scan dutifully asked for the losers, and every
+// name it returned fell off the end of the universe before it was ever quoted.
+// A third of the budget is enough to rank a short side against and still
+// leaves the long side the 80 names it had before any of this.
+const AUTO_UNIVERSE_DOWN_MIN = 40;
 
 // Share of a normal day's volume traded by each minute of the regular session
 // (09:30 = 0). Volume is U-shaped — heavy at the open and the close — so a
@@ -1533,12 +1550,13 @@ function autoUniverseReset() { autoUniverse = { at: 0, rows: [] }; }
 /** The tradable universe, refreshed at most every few minutes (scanner pacing). */
 async function autoMovers(session) {
   const cfg = state.config;
-  // The switch is part of the cache key, not just the session: turning
-  // shorting on adds a scanner list, and without this the losers would not be
-  // asked for until the five-minute window happened to run out — so the first
-  // minutes after someone armed shorts would quietly behave as long-only.
+  // The two switches are part of the cache key, not just the session: each one
+  // decides which scanner lists are asked for, and without this a side turned
+  // on would not be scanned for until the five-minute window happened to run
+  // out — so the first minutes after the change would quietly ignore it.
+  const sides = `${cfg.autoAllowLongs ? "L" : ""}${cfg.autoAllowShorts ? "S" : ""}`;
   if (Date.now() - autoUniverse.at < 5 * 60000 && autoUniverse.rows.length &&
-      autoUniverse.session === session && autoUniverse.shorts === !!cfg.autoAllowShorts) {
+      autoUniverse.session === session && autoUniverse.sides === sides) {
     return autoUniverse.rows;
   }
   const uni = new Map();
@@ -1553,8 +1571,14 @@ async function autoMovers(session) {
   // names reached the filters in the session where the filters already cut
   // the hardest.
   const extended = session !== "rth";
-  const lists = extended ? [...AUTO_SCANS, ...AUTO_SCANS_POST] : [...AUTO_SCANS];
+  const lists = [];
+  if (cfg.autoAllowLongs) lists.push(...AUTO_SCANS_UP);
+  lists.push(...AUTO_SCANS_NEUTRAL);
+  if (cfg.autoAllowLongs && extended) lists.push(...AUTO_SCANS_UP_POST);
+  // Last, and on purpose: it is the one list whose names cannot be reached by
+  // any other, so it is also the one given a reserved share of the cap below.
   if (cfg.autoAllowShorts) lists.push(...AUTO_SCANS_DOWN);
+  const downOnly = new Set(AUTO_SCANS_DOWN);
   for (const type of lists) {
     const r = await gw("/iserver/scanner/run", {
       method: "POST",
@@ -1572,12 +1596,34 @@ async function autoMovers(session) {
       const conid = Number(c.con_id || c.conidex);
       if (!conid || c.sec_type !== "STK") continue;
       if (ETF_RE.test(c.company_name || "")) { funds.add(conid); continue; }
-      if (!uni.has(conid)) uni.set(conid, { conid, symbol: c.symbol, name: c.company_name || "" });
+      // down: this name was reached ONLY by the losers list. A faller that is
+      // also one of the day's most active is already in, and keeps its place.
+      if (!uni.has(conid)) uni.set(conid, { conid, symbol: c.symbol, name: c.company_name || "", down: downOnly.has(type) });
     }
     await sleep(1100); // scanner pacing: 1 req/s
   }
-  if (uni.size) autoUniverse = { at: Date.now(), session, shorts: !!cfg.autoAllowShorts, funds: funds.size, rows: [...uni.values()].slice(0, AUTO_UNIVERSE_MAX) };
+  if (uni.size) {
+    autoUniverse = { at: Date.now(), session, sides, funds: funds.size, rows: autoUniverseTrim([...uni.values()], cfg) };
+  }
   return autoUniverse.rows;
+}
+
+/**
+ * Cut the universe to the market-data budget, without starving a side.
+ *
+ * Plain truncation keeps whichever names were found first, and the losers list
+ * is asked for last, so with both sides on the short side could be handed an
+ * empty board while the scan log cheerfully said it had looked. When only one
+ * side is on there is nothing to protect and the order already is the ranking,
+ * so the plain cut is the right one.
+ */
+function autoUniverseTrim(rows, cfg) {
+  if (rows.length <= AUTO_UNIVERSE_MAX) return rows;
+  if (!(cfg.autoAllowLongs && cfg.autoAllowShorts)) return rows.slice(0, AUTO_UNIVERSE_MAX);
+  const down = rows.filter((r) => r.down);
+  const rest = rows.filter((r) => !r.down);
+  const keepDown = Math.min(down.length, AUTO_UNIVERSE_DOWN_MIN);
+  return [...rest.slice(0, AUTO_UNIVERSE_MAX - keepDown), ...down.slice(0, keepDown)];
 }
 
 // An operating company has an industry; an ETF, ETN or fund has none (IBKR
@@ -1630,7 +1676,7 @@ async function autoScan(session, t = et()) {
       // is not a candidate however hard it is moving, which is what this file
       // did unconditionally for its whole life before.
       const chgPct = (q.last / q.prevClose - 1) * 100;
-      const dir = chgPct >= cfg.autoMinMovePct ? 1
+      const dir = cfg.autoAllowLongs && chgPct >= cfg.autoMinMovePct ? 1
         : cfg.autoAllowShorts && chgPct <= -cfg.autoMinMovePct ? -1
         : 0;
       if (!dir) continue;
@@ -1754,6 +1800,21 @@ function autoShortAllowedNow() {
   return !autoOpenPositions().some((p) => p.dir > 0);
 }
 
+/** Which sides are switched on, for the ARM line and the log. */
+function autoSidesLine() {
+  const c = state.config;
+  if (c.autoAllowLongs && c.autoAllowShorts) {
+    return "LONG and SHORT — risers are tried first and a faller is only taken when none could be, " +
+      "and never while anything is held long; a short carries no ceiling on its loss and the broker, " +
+      "not this engine, ends one that runs";
+  }
+  if (c.autoAllowLongs) return "LONG ONLY";
+  if (c.autoAllowShorts) {
+    return "SHORT ONLY — nothing will be bought, and a short carries no ceiling on its loss";
+  }
+  return "BOTH SIDES OFF — what is open is still managed, nothing new is opened";
+}
+
 /**
  * Open the auto position from today's qualified candidates.
  *
@@ -1871,6 +1932,16 @@ async function autoDecide(t) {
   }
   if (!ready.length) return;
 
+  // Both sides switched off. Nothing a scan could find would be tradable, so
+  // it is not run — five paced scanner requests and a hundred market-data
+  // lines every refresh, for a list nothing may be taken from. The card says
+  // which it is, because "both sides off" and "nothing qualified" look
+  // identical from the page and mean completely different things.
+  if (!cfg.autoAllowLongs && !cfg.autoAllowShorts) {
+    for (const desk of ready) autoSay(desk, "Long and short are both switched off — nothing new will be opened");
+    return;
+  }
+
   for (const desk of ready) {
     state.auto.lastScanAt[desk] = Date.now();
     autoSay(desk, "Scanning the market…");
@@ -1883,7 +1954,7 @@ async function autoDecide(t) {
   // are still only reached after every riser has been tried: autoEnterDesk
   // puts the longs ahead of them in the list it walks.
   const shorts = autoShortAllowedNow();
-  picks = picks.filter((c) => c.dir > 0 || shorts);
+  picks = picks.filter((c) => (c.dir > 0 ? cfg.autoAllowLongs : shorts));
   if (!picks.length) {
     const n = (state.auto.lastScan && state.auto.lastScan.scanned) || 0;
     for (const desk of ready) autoSay(desk, `Scanned ${n} names — none passed the filters, it looks again shortly`);
@@ -1921,6 +1992,7 @@ function deskMayTake(desk, c, session) {
   // Re-asked per desk, not once per scan: the desk before this one in the
   // loop may have just opened a long, and that closes the short side for the
   // rest of this pass.
+  if (c.dir > 0 && !state.config.autoAllowLongs) return false;
   if (c.dir < 0 && !autoShortAllowedNow()) return false;
   if (session === "rth") return true;
   if (desk === "etrade") return true; // decided on E*TRADE's own quote
@@ -3307,6 +3379,7 @@ function autoStatus(nowEt = et()) {
     minEquityUsd: cfg.minEquityUsd,   // 0 = no floor; the broker still enforces PDT
     pdtLine: LIVE_MIN_EQUITY,
     longOnly: !state.config.autoAllowShorts,
+    allowLongs: !!state.config.autoAllowLongs,
     allowShorts: !!state.config.autoAllowShorts,
     // Shorting can be on and still standing down, because a long is held.
     // Two different facts, and a page that shows only the switch would say
@@ -3534,8 +3607,10 @@ function setConfig(body) {
   for (const k of ["autoPremarket", "autoAfterHours", "autoOvernight", "autoDeskIbkr", "autoDeskEtrade"]) {
     if (body[k] !== undefined) next[k] = !!body[k];
   }
-  // Shorting is a switch now, and a deliberate one. autoLongOnly is still
-  // accepted as its inverse so an older client can reach it.
+  // Each side is a switch. autoLongOnly is still accepted as the short side's
+  // inverse so an older client can reach it. Both off is allowed — it means
+  // "open nothing new" and autoDecide says exactly that on the card.
+  if (body.autoAllowLongs !== undefined) next.autoAllowLongs = !!body.autoAllowLongs;
   if (body.autoAllowShorts !== undefined) next.autoAllowShorts = !!body.autoAllowShorts;
   else if (body.autoLongOnly !== undefined) next.autoAllowShorts = !body.autoLongOnly;
   next.autoLongOnly = !next.autoAllowShorts;
@@ -3686,7 +3761,7 @@ const server = http.createServer(async (req, res) => {
       state.config.autoEnabled = on;
       state.auto.armedAt = on ? Date.now() : null;
       state.autoDisarmedOnBoot = false;
-      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS${state.config.autoAllowShorts ? " · SHORTS ON — risers are tried first and a faller is only taken when none could be, and never while anything is held long; a short carries no ceiling on its loss and the broker, not this engine, ends one that runs" : " · LONG ONLY"}` : ""}`);
+      log("warn", `AUTO → ${on ? "ARMED" : "OFF"} (by ${email})${on ? `${autoLive() ? "" : " · PRACTICE MODE, no real orders"} · trades at ${deskList()} · one trade per desk · ${state.config.autoFundsPct}% of each desk's free CASH per trade (no leverage) · profit stop arms at +$${state.config.autoMinProfitUsd} then trails · NO STOP LOSS · ${autoSidesLine()}` : ""}`);
       save();
       return send(200, status());
     }
